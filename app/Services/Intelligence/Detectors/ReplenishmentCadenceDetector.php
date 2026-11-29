@@ -69,7 +69,14 @@ class ReplenishmentCadenceDetector implements OpportunityDetectorInterface
         $targetRole = $config['default_owner_role'] ?? 'growth_marketer';
 
         $baselines = $analysisService->getDerivedClientBaselines($client);
-        if (! $baselines['has_data']) {
+        if (! $baselines['has_data'] || empty($baselines['historical_coverage']['is_verified'])) {
+            return collect();
+        }
+
+        // Enforce verified historical baseline depth (default 30 days for account replenishment cadence)
+        $minClientHistoryDays = (int) ($thresholds['min_client_history_days'] ?? 30);
+        $clientHistoryDepth = (int) ($baselines['history_depth_days'] ?? 0);
+        if ($clientHistoryDepth < $minClientHistoryDays) {
             return collect();
         }
 
@@ -132,10 +139,10 @@ class ReplenishmentCadenceDetector implements OpportunityDetectorInterface
                 1
             ));
 
-            $title = "Replenishment Reorder Opportunity: {$accountLabel} ({$statusText})";
-            $description = "Account {$accountLabel} is a regular repeat buyer (median interval: {$medianInterval}d, cv: {$cadence['variance_cv']}). Last ordered {$daysSinceLastOrder} days ago. Expected cycle timing indicates reorder opportunity at historical AOV of \${$aov}.";
+            $title = "Recurring Reorder Cadence Opportunity: {$accountLabel} ({$statusText})";
+            $description = "Account {$accountLabel} is a regular repeat buyer (median order-header interval: {$medianInterval}d, cv: {$cadence['variance_cv']}). Last ordered {$daysSinceLastOrder} days ago. Order-header cadence indicates an expected reorder window at historical AOV of \${$aov} (product-level consumption not verified).";
 
-            $action = "Trigger personalized replenishment notification, reorder email reminder, or direct sales follow-up before order goes to a competitor.";
+            $action = "Trigger timely account reorder check-in or reminder aligned with this buyer's recurring order interval; review past order history before referencing specific products.";
 
             $findings->push(new OpportunityFindingData(
                 detectorKey: self::KEY,
@@ -154,6 +161,8 @@ class ReplenishmentCadenceDetector implements OpportunityDetectorInterface
                 impactNature: 'historical_reorder_value',
                 impactAssumptions: [
                     'model_type'                  => 'historical_reorder_value',
+                    'cadence_basis'               => 'account_level_order_headers',
+                    'has_product_level_evidence'  => false,
                     'detector_version'            => self::VERSION,
                     'evaluated_at'                => $referenceDate->toIso8601String(),
                     'cadence_threshold_days'      => $medianInterval,
@@ -168,25 +177,29 @@ class ReplenishmentCadenceDetector implements OpportunityDetectorInterface
                     'lag_window_days'             => $lagWindowDays,
                     'is_guaranteed'               => false,
                     'is_incremental_pipeline'     => false,
-                    'explanation'                 => "Opportunity assumes timely reorder of regular consumable basket at verified historical AOV of \${$aov}.",
+                    'explanation'                 => "Opportunity models timely account-level reorder based on recurring order-header purchasing intervals at verified historical AOV of \${$aov} (product-level SKU consumption not verified).",
                 ],
                 evidence: [
-                    'detector_version'       => self::VERSION,
-                    'evaluated_at'           => $referenceDate->toIso8601String(),
-                    'cadence_threshold_days' => $medianInterval,
-                    'effective_min_dormancy' => $medianInterval,
-                    'days_since_last_purchase' => $daysSinceLastOrder,
-                    'days_overdue'           => max(0, $daysDelta),
-                    'account_identity_hash'  => $fact->customer_identity_hash,
-                    'is_registered'          => $profile['is_registered'],
-                    'order_count'            => $profile['order_count'],
-                    'median_interval_days'   => $medianInterval,
-                    'variance_cv'            => $cadence['variance_cv'],
-                    'regularity'             => $cadence['regularity'],
-                    'days_since_last_order'  => $daysSinceLastOrder,
-                    'days_overdue_or_lead'   => $daysDelta,
-                    'historical_aov'         => $aov,
-                    'lifetime_spend'         => $lifetimeSpend,
+                    'detector_version'           => self::VERSION,
+                    'evaluated_at'               => $referenceDate->toIso8601String(),
+                    'cadence_basis'              => 'account_level_order_headers',
+                    'has_product_level_evidence' => false,
+                    'cadence_threshold_days'     => $medianInterval,
+                    'effective_min_dormancy'     => $medianInterval,
+                    'days_since_last_purchase'   => $daysSinceLastOrder,
+                    'days_overdue'               => max(0, $daysDelta),
+                    'account_identity_hash'      => $fact->customer_identity_hash,
+                    'canonical_account_id'       => $fact->canonical_account_id,
+                    'is_registered'              => $profile['is_registered'],
+                    'order_count'                => $profile['order_count'],
+                    'latest_order_at'            => $profile['latest_order_at'],
+                    'median_interval_days'       => $medianInterval,
+                    'variance_cv'                => $cadence['variance_cv'],
+                    'regularity'                 => $cadence['regularity'],
+                    'days_since_last_order'      => $daysSinceLastOrder,
+                    'days_overdue_or_lead'       => $daysDelta,
+                    'historical_aov'             => $aov,
+                    'lifetime_spend'             => $lifetimeSpend,
                 ],
                 metadata: [
                     'client_id'        => $client->id,

@@ -1,0 +1,568 @@
+<?php
+
+namespace Tests\Feature\Intelligence;
+
+use App\Enums\ClientStatus;
+use App\Enums\FindingCategory;
+use App\Enums\FindingExecutionStatus;
+use App\Enums\FindingOutcomeStatus;
+use App\Enums\FindingPillar;
+use App\Enums\FindingSeverity;
+use App\Enums\FindingStatus;
+use App\Enums\SyncStatus;
+use App\Models\Client;
+use App\Models\ClientFindingConfiguration;
+use App\Models\CommerceCustomerIdentityMapping;
+use App\Models\CommerceCustomerPurchaseFact;
+use App\Models\CommerceOrder;
+use App\Models\DetectorExecutionLog;
+use App\Models\Finding;
+use App\Models\FindingStatusTransition;
+use App\Models\Integration;
+use App\Models\PmConnection;
+use App\Models\SyncLog;
+use App\Models\User;
+use App\Services\Intelligence\BusinessOpportunityEngine;
+use App\Services\Intelligence\CustomerPurchaseAnalysisService;
+use App\Services\Intelligence\DataQualification\HistoricalCoverageEvaluator;
+use App\Services\Intelligence\DetectorExecutionTracker;
+use App\Services\Intelligence\Detectors\AccountContractionDetector;
+use App\Services\Intelligence\Detectors\B2bAccountReactivationDetector;
+use App\Services\Intelligence\Detectors\LongTermWinbackDetector;
+use App\Services\Intelligence\Detectors\ReplenishmentCadenceDetector;
+use App\Services\Intelligence\DTOs\OpportunityFindingData;
+use App\Services\Intelligence\OpportunityExplanationService;
+use Carbon\Carbon;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class IntelligenceExecutionAndSchedulingTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private Carbon $now;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->now = Carbon::parse('2026-11-29 12:00:00', 'UTC');
+        Carbon::setTestNow($this->now);
+        DetectorExecutionTracker::resetSchemaCache();
+        app(CustomerPurchaseAnalysisService::class)->clearCache();
+    }
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+        parent::tearDown();
+    }
+
+    private function createCommerceClient(string $name, array $monitoringConfig = []): array
+    {
+        $client = Client::create([
+            'name'              => $name,
+            'industry'          => 'industrial_supply',
+            'platform_type'     => 'Magento',
+            'status'            => ClientStatus::Active,
+            'timezone'          => 'America/New_York',
+            'monitoring_config' => $monitoringConfig,
+        ]);
+
+        $integration = Integration::create([
+            'client_id'        => $client->id,
+            'integration_type' => 'adobe_commerce',
+            'status'           => 'active',
+            'config_json'      => [],
+        ]);
+
+        return [$client, $integration];
+    }
+
+    private function seedSyncLog(
+        Integration $integration,
+        Carbon $from,
+        Carbon $to,
+        SyncStatus $status = SyncStatus::Success
+    ): SyncLog {
+        return SyncLog::create([
+            'integration_id' => $integration->id,
+            'status'         => $status,
+            'started_at'     => $to->copy()->subMinutes(5),
+            'completed_at'   => $to->copy(),
+            'metadata_json'  => [
+                'date_range' => [
+                    'created_from' => $from->toDateString(),
+                    'to'           => $to->toDateString(),
+                ],
+            ],
+        ]);
+    }
+
+    private function seedOrderAndFact(
+        Client $client,
+        Integration $integration,
+        string $hash,
+        ?string $canonicalId,
+        array $daysAgoList,
+        float $perOrderNet = 350.0,
+        bool $isRegistered = true
+    ): CommerceCustomerPurchaseFact {
+        sort($daysAgoList); // ascending daysAgo -> desc chronological
+        $daysChrono = array_reverse($daysAgoList);
+
+        $firstAt = $this->now->copy()->subDays($daysChrono[0]);
+        $latestAt = $this->now->copy()->subDays(end($daysChrono));
+
+        foreach ($daysChrono as $idx => $daysAgo) {
+            CommerceOrder::create([
+                'client_id'              => $client->id,
+                'integration_id'         => $integration->id,
+                'source'                 => 'magento',
+                'source_order_id'        => "ord_{$client->id}_" . substr($hash, 0, 8) . "_{$idx}_{$daysAgo}",
+                'customer_identity_hash' => $hash,
+                'canonical_account_id'   => $canonicalId,
+                'registered_customer_id' => $canonicalId ? str_replace('cid_', '', $canonicalId) : null,
+                'order_date'             => $this->now->copy()->subDays($daysAgo),
+                'net_revenue'            => $perOrderNet,
+                'is_valid'               => true,
+            ]);
+        }
+
+        return CommerceCustomerPurchaseFact::create([
+            'client_id'                  => $client->id,
+            'customer_identity_hash'     => $hash,
+            'canonical_account_id'       => $canonicalId,
+            'customer_id'                => $canonicalId ? str_replace('cid_', '', $canonicalId) : null,
+            'first_valid_order_at'       => $firstAt,
+            'latest_valid_order_at'      => $latestAt,
+            'lifetime_valid_order_count' => count($daysChrono),
+            'lifetime_net_revenue'       => round(count($daysChrono) * $perOrderNet, 2),
+            'is_registered_customer'     => $isRegistered,
+        ]);
+    }
+
+    public function test_sparse_historical_orders_across_ingestion_gap_do_not_unlock_180d_or_365d_detectors(): void
+    {
+        [$client, $integration] = $this->createCommerceClient('Transpart Regression Test');
+
+        // Only recent 121 days are verified in SyncLogs
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(121), $this->now->copy()->subHours(2));
+
+        // Seed 22 filler buyers within recent 120d coverage
+        for ($i = 1; $i <= 22; $i++) {
+            $h = hash('sha256', "tp_filler_{$i}");
+            $this->seedOrderAndFact($client, $integration, $h, "cid_{$i}", [95, 65, 35, 10], 250.0);
+        }
+
+        // Add 5 sparse legacy orders 2019-2023 across a ~990-day unverified ingestion gap
+        for ($s = 1; $s <= 5; $s++) {
+            $sh = hash('sha256', "tp_sparse_{$s}");
+            $this->seedOrderAndFact($client, $integration, $sh, "cid_sparse_{$s}", [1100 + ($s * 250)], 400.0);
+        }
+
+        // Account overdue for replenishment inside verified 120d window (~21d median, 31d since last -> overdue, maxDormancy 52d)
+        $repHash = hash('sha256', 'tp_replenish_candidate');
+        $this->seedOrderAndFact($client, $integration, $repHash, 'cid_rep_1', [115, 94, 73, 52, 31], 600.0);
+
+        $evaluator = app(HistoricalCoverageEvaluator::class);
+        $coverage = $evaluator->evaluate($client, $this->now);
+
+        $this->assertTrue($coverage['is_verified']);
+        $this->assertTrue($coverage['has_ingestion_gaps']);
+        $this->assertLessThan(180, $coverage['verified_coverage_days']);
+        $this->assertGreaterThan(1000, $coverage['raw_order_span_days']);
+
+        $engine = app(BusinessOpportunityEngine::class);
+        $result = $engine->evaluateClient($client, true);
+
+        $byKey = collect($result['detector_summaries'])->keyBy('detector_key');
+
+        // 30d Replenishment runs and detects our account-level reorder candidate
+        $this->assertSame('success', $byKey[ReplenishmentCadenceDetector::KEY]['status']);
+        $this->assertGreaterThanOrEqual(1, $byKey[ReplenishmentCadenceDetector::KEY]['raw_count']);
+
+        // 180d & 365d detectors MUST skip due to < 180d / < 365d verified coverage despite 2019 orders
+        $this->assertSame('skipped', $byKey[B2bAccountReactivationDetector::KEY]['status']);
+        $this->assertStringContainsString('insufficient_verified_coverage', (string) $byKey[B2bAccountReactivationDetector::KEY]['skip_reason']);
+
+        $this->assertSame('skipped', $byKey[AccountContractionDetector::KEY]['status']);
+        $this->assertStringContainsString('insufficient_verified_coverage', (string) $byKey[AccountContractionDetector::KEY]['skip_reason']);
+
+        $this->assertSame('skipped', $byKey[LongTermWinbackDetector::KEY]['status']);
+        $this->assertStringContainsString('insufficient_verified_coverage', (string) $byKey[LongTermWinbackDetector::KEY]['skip_reason']);
+    }
+
+    public function test_verified_continuous_sync_coverage_with_quiet_zero_order_period_passes_180d_gate(): void
+    {
+        [$client, $integration] = $this->createCommerceClient('Quiet Period Wholesale');
+
+        // Sync verified continuously across 215 days
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(215), $this->now->copy()->subHours(1));
+
+        // Orders only in recent 100 days (legitimate zero-order quiet period earlier in the 215d window)
+        for ($i = 1; $i <= 22; $i++) {
+            $this->seedOrderAndFact($client, $integration, hash('sha256', "qp_{$i}"), "cid_qp_{$i}", [95, 60, 20], 300.0);
+        }
+
+        $result = app(BusinessOpportunityEngine::class)->evaluateClient($client, true);
+        $this->assertSame('completed', $result['status']);
+        $this->assertGreaterThanOrEqual(180, $result['historical_coverage']['verified_coverage_days']);
+
+        $byKey = collect($result['detector_summaries'])->keyBy('detector_key');
+        $this->assertSame('success', $byKey[B2bAccountReactivationDetector::KEY]['status']);
+        $this->assertSame('success', $byKey[AccountContractionDetector::KEY]['status']);
+        $this->assertSame('skipped', $byKey[LongTermWinbackDetector::KEY]['status']); // Needs 365d
+    }
+
+    public function test_unverified_zero_coverage_client_fails_closed(): void
+    {
+        [$client] = $this->createCommerceClient('Unverified Store');
+
+        // Zero orders and zero verified backfill/sync history (e.g. non-commerce USG/Create Pharmacy)
+        $result = app(BusinessOpportunityEngine::class)->evaluateClient($client, false, [
+            'enforce_sync_freshness' => false,
+            'record_execution_log'   => true,
+        ]);
+
+        $this->assertSame('skipped_insufficient_data', $result['status']);
+        $this->assertFalse($result['historical_coverage']['is_verified']);
+        $this->assertDatabaseHas('detector_execution_logs', [
+            'client_id'    => $client->id,
+            'detector_key' => ReplenishmentCadenceDetector::KEY,
+            'status'       => 'skipped',
+            'skip_reason'  => 'insufficient_data_or_unverified_coverage',
+        ]);
+    }
+
+    public function test_account_level_replenishment_framing_never_asserts_product_depletion(): void
+    {
+        [$client, $integration] = $this->createCommerceClient('Replenishment Copy Test');
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(140), $this->now->copy()->subHours(1));
+
+        for ($i = 1; $i <= 22; $i++) {
+            $this->seedOrderAndFact($client, $integration, hash('sha256', "rc_f_{$i}"), "cid_rc_f_{$i}", [90, 60, 30, 5], 250.0);
+        }
+        $targetHash = hash('sha256', 'rc_target_account');
+        $this->seedOrderAndFact($client, $integration, $targetHash, 'cid_rc_target', [110, 88, 66, 44, 30], 750.0);
+
+        $result = app(BusinessOpportunityEngine::class)->evaluateClient($client, true);
+        $rep = collect($result['findings'])->firstWhere('detector_key', ReplenishmentCadenceDetector::KEY);
+
+        $this->assertNotNull($rep);
+        $this->assertFalse($rep['evidence']['has_product_level_evidence']);
+        $this->assertSame('account_level_order_headers', $rep['evidence']['cadence_basis']);
+        $this->assertStringNotContainsStringIgnoringCase('inventory', $rep['title'] . ' ' . $rep['description']);
+        $this->assertStringNotContainsStringIgnoringCase('depleted', $rep['title'] . ' ' . $rep['description']);
+
+        $finding = new Finding([
+            'client_id'                => $client->id,
+            'finding_type'             => 'opportunity',
+            'source_id'                => ReplenishmentCadenceDetector::KEY,
+            'finding_pillar'           => FindingPillar::GrowthOpportunity,
+            'finding_category'         => FindingCategory::Revenue,
+            'severity'                 => FindingSeverity::Medium,
+            'title'                    => $rep['title'],
+            'description'              => $rep['description'],
+            'estimated_revenue_impact' => $rep['estimated_revenue_impact'],
+            'impact_assumptions_json'  => $rep['impact_assumptions'],
+            'evidence_json'            => $rep['evidence'],
+            'metadata_json'            => $rep['metadata'],
+        ]);
+
+        $explanation = app(OpportunityExplanationService::class)->explainFinding($finding);
+        $this->assertSame('Recurring Account Reorder Cadence', $explanation['opportunity_type']);
+        $this->assertStringContainsString('account-level order cadence', $explanation['concise_explanation']);
+        $this->assertStringContainsString('product-level SKU replenishment not verified', $explanation['concise_explanation']);
+        $this->assertFalse($explanation['expandable_details']['has_product_level_evidence']);
+        $this->assertSame('account_level_order_headers', $explanation['expandable_details']['cadence_basis']);
+        $this->assertStringContainsString('does not assert specific product SKU depletion', $explanation['expandable_details']['cadence_methodology']);
+    }
+
+    public function test_frequency_scheduling_and_sync_freshness_safeguards(): void
+    {
+        [$client, $integration] = $this->createCommerceClient('Frequency Gate Store');
+
+        ClientFindingConfiguration::create([
+            'client_id'          => $client->id,
+            'version'            => 1,
+            'schema_version'     => '2.0',
+            'status'             => 'active',
+            'rules_count'        => 0,
+            'configuration_json' => [
+                'schema_version'        => '2.0',
+                'rules'                 => [],
+                'opportunity_detectors' => [
+                    ['key' => ReplenishmentCadenceDetector::KEY, 'name' => 'Replenishment', 'enabled' => true, 'evaluation_frequency' => 'daily'],
+                    ['key' => B2bAccountReactivationDetector::KEY, 'name' => 'Reactivation', 'enabled' => true, 'evaluation_frequency' => 'weekly'],
+                    ['key' => AccountContractionDetector::KEY, 'name' => 'Contraction', 'enabled' => true, 'evaluation_frequency' => 'monthly'],
+                    ['key' => LongTermWinbackDetector::KEY, 'name' => 'Winback', 'enabled' => true, 'evaluation_frequency' => 'monthly'],
+                ],
+            ],
+        ]);
+
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(400), $this->now->copy()->subHours(2), SyncStatus::Success);
+        for ($i = 1; $i <= 22; $i++) {
+            $this->seedOrderAndFact($client, $integration, hash('sha256', "fq_{$i}"), "cid_fq_{$i}", [390, 200, 30], 300.0);
+        }
+
+        // Seed yesterday live success for daily, 2 days ago for weekly/monthly
+        DetectorExecutionLog::create([
+            'client_id'            => $client->id,
+            'detector_key'         => ReplenishmentCadenceDetector::KEY,
+            'detector_group'       => 'business_opportunity',
+            'execution_mode'       => 'live',
+            'evaluation_frequency' => 'daily',
+            'status'               => 'success',
+            'started_at'           => $this->now->copy()->subDay(),
+            'completed_at'         => $this->now->copy()->subDay(),
+        ]);
+        DetectorExecutionLog::create([
+            'client_id'            => $client->id,
+            'detector_key'         => B2bAccountReactivationDetector::KEY,
+            'detector_group'       => 'business_opportunity',
+            'execution_mode'       => 'live',
+            'evaluation_frequency' => 'weekly',
+            'status'               => 'success',
+            'started_at'           => $this->now->copy()->subDays(2),
+            'completed_at'         => $this->now->copy()->subDays(2),
+        ]);
+        DetectorExecutionLog::create([
+            'client_id'            => $client->id,
+            'detector_key'         => AccountContractionDetector::KEY,
+            'detector_group'       => 'business_opportunity',
+            'execution_mode'       => 'live',
+            'evaluation_frequency' => 'monthly',
+            'status'               => 'success',
+            'started_at'           => $this->now->copy()->subDays(10),
+            'completed_at'         => $this->now->copy()->subDays(10),
+        ]);
+
+        $res = app(BusinessOpportunityEngine::class)->evaluateClient($client, false, [
+            'respect_frequency'      => true,
+            'enforce_sync_freshness' => true,
+            'publish_new_candidates' => false,
+            'record_execution_log'   => true,
+        ]);
+
+        $byKey = collect($res['detector_summaries'])->keyBy('detector_key');
+        $this->assertSame('success', $byKey[ReplenishmentCadenceDetector::KEY]['status']);
+        $this->assertSame('skipped', $byKey[B2bAccountReactivationDetector::KEY]['status']);
+        $this->assertStringContainsString('frequency_weekly_not_due', (string) $byKey[B2bAccountReactivationDetector::KEY]['skip_reason']);
+        $this->assertSame('skipped', $byKey[AccountContractionDetector::KEY]['status']);
+        $this->assertStringContainsString('frequency_monthly_not_due', (string) $byKey[AccountContractionDetector::KEY]['skip_reason']);
+        $this->assertSame('success', $byKey[LongTermWinbackDetector::KEY]['status']);
+
+        // Failed latest sync must block scheduled execution when enforce_sync_freshness = true
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(1), $this->now->copy()->subMinutes(10), SyncStatus::Failed);
+        $blocked = app(BusinessOpportunityEngine::class)->evaluateClient($client, false, [
+            'respect_frequency'      => true,
+            'enforce_sync_freshness' => true,
+            'publish_new_candidates' => false,
+            'record_execution_log'   => true,
+        ]);
+
+        $this->assertSame('skipped_stale_or_failed_sync', $blocked['status']);
+        $this->assertDatabaseHas('detector_execution_logs', [
+            'client_id'    => $client->id,
+            'detector_key' => LongTermWinbackDetector::KEY,
+            'status'       => 'skipped',
+            'skip_reason'  => 'latest_commerce_sync_failed',
+        ]);
+    }
+
+    public function test_canonical_lifecycle_preserves_approvals_jira_and_handles_reorders_and_dismissals(): void
+    {
+        $manager = User::create([
+            'name'     => 'Reviewer',
+            'email'    => 'reviewer@technopath.test',
+            'password' => bcrypt('secret-test-pw'),
+            'role'     => 'admin',
+        ]);
+
+        [$client, $integration] = $this->createCommerceClient('Cambro Lifecycle Test');
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(450), $this->now->copy()->subHour());
+
+        for ($i = 1; $i <= 22; $i++) {
+            $this->seedOrderAndFact($client, $integration, hash('sha256', "lc_f_{$i}"), "cid_lc_f_{$i}", [390, 260, 120, 15], 200.0);
+        }
+
+        // 1. Existing Approved/Jira-linked finding with legacy pre-HMAC hash mapped to cid_existing via mapping table
+        $newHmacExisting = hash('sha256', 'hmac_existing_account');
+        $legacyHashExisting = hash('sha256', 'legacy_email_hash_existing');
+        $this->seedOrderAndFact($client, $integration, $newHmacExisting, 'cid_existing', [300, 270, 240, 120], 2000.0);
+
+        CommerceCustomerIdentityMapping::create([
+            'client_id'            => $client->id,
+            'canonical_account_id' => 'cid_existing',
+            'identity_type'        => 'source_identity_hash',
+            'identity_value'       => $legacyHashExisting,
+            'is_active'            => true,
+            'confidence_score'     => 1.0,
+        ]);
+
+        $approvedFinding = Finding::create([
+            'client_id'                => $client->id,
+            'finding_type'             => 'opportunity',
+            'finding_pillar'           => FindingPillar::GrowthOpportunity,
+            'finding_category'         => FindingCategory::Revenue,
+            'source_type'              => 'detector',
+            'source_id'                => B2bAccountReactivationDetector::KEY,
+            'fingerprint'              => 'legacy_fp_existing_1',
+            'account_identity_hash'    => $legacyHashExisting,
+            'title'                    => 'Legacy Approved Reactivation',
+            'description'              => 'Original finding',
+            'severity'                 => FindingSeverity::High,
+            'confidence_score'         => 0.85,
+            'priority_score'           => 75.0,
+            'estimated_revenue_impact' => 1800.0,
+            'status'                   => FindingStatus::Approved,
+            'approved_by_user_id'      => $manager->id,
+            'approved_at'              => $this->now->copy()->subDays(5),
+            'responsible_user_id'      => $manager->id,
+            'metadata_json'            => ['jira_issue_key' => 'OPS-42'],
+            'evidence_json'            => ['days_since_last_order' => 105, 'latest_order_at' => $this->now->copy()->subDays(110)->toDateTimeString()],
+            'detected_at'              => $this->now->copy()->subDays(10),
+        ]);
+
+        // 2. Open finding whose customer reordered 2 days ago (like Cambro #267)
+        $reorderedHash = hash('sha256', 'hmac_reordered_account');
+        $this->seedOrderAndFact($client, $integration, $reorderedHash, 'cid_reordered', [300, 250, 150, 2], 1200.0);
+
+        $reorderedFinding = Finding::create([
+            'client_id'                => $client->id,
+            'finding_type'             => 'opportunity',
+            'finding_pillar'           => FindingPillar::GrowthOpportunity,
+            'finding_category'         => FindingCategory::Revenue,
+            'source_type'              => 'detector',
+            'source_id'                => B2bAccountReactivationDetector::KEY,
+            'fingerprint'              => 'fp_reordered_account',
+            'account_identity_hash'    => $reorderedHash,
+            'title'                    => 'Reordered Account Finding',
+            'description'              => 'Placed new order post detection',
+            'severity'                 => FindingSeverity::High,
+            'confidence_score'         => 0.85,
+            'priority_score'           => 70.0,
+            'estimated_revenue_impact' => 1200.0,
+            'status'                   => FindingStatus::UnderReview,
+            'metadata_json'            => [],
+            'evidence_json'            => ['days_since_last_order' => 148, 'latest_order_at' => $this->now->copy()->subDays(150)->toDateTimeString()],
+            'detected_at'              => $this->now->copy()->subDays(20),
+        ]);
+
+        // 3. Manually dismissed finding for an account that still qualifies on same episode (no newer order) -> MUST stay suppressed
+        $dismissedHash = hash('sha256', 'hmac_dismissed_same_ep');
+        $this->seedOrderAndFact($client, $integration, $dismissedHash, 'cid_dismissed', [300, 270, 240, 115], 2000.0);
+        $dismissedFp = app(\App\Services\Intelligence\OpportunityCoordinator::class)
+            ->generateFingerprint($client->id, B2bAccountReactivationDetector::KEY, $dismissedHash);
+
+        Finding::create([
+            'client_id'                => $client->id,
+            'finding_type'             => 'opportunity',
+            'finding_pillar'           => FindingPillar::GrowthOpportunity,
+            'finding_category'         => FindingCategory::Revenue,
+            'source_type'              => 'detector',
+            'source_id'                => B2bAccountReactivationDetector::KEY,
+            'fingerprint'              => $dismissedFp,
+            'account_identity_hash'    => $dismissedHash,
+            'title'                    => 'Manually Dismissed Same Episode',
+            'description'              => 'Dismissed by sales',
+            'severity'                 => FindingSeverity::Medium,
+            'confidence_score'         => 0.80,
+            'priority_score'           => 65.0,
+            'estimated_revenue_impact' => 1600.0,
+            'status'                   => FindingStatus::Dismissed,
+            'dismissed_by_user_id'     => $manager->id,
+            'dismissed_at'             => $this->now->copy()->subDays(30),
+            'dismissed_reason'         => 'not_applicable_to_account',
+            'evidence_json'            => ['latest_order_at' => $this->now->copy()->subDays(115)->toDateTimeString()],
+            'detected_at'              => $this->now->copy()->subDays(35),
+        ]);
+
+        // 4. Held newly qualifying candidate (publish_new_candidates = false should hold it)
+        $newQualHash = hash('sha256', 'hmac_brand_new_qual');
+        $this->seedOrderAndFact($client, $integration, $newQualHash, 'cid_brand_new', [330, 300, 270, 95], 1700.0);
+
+        $engine = app(BusinessOpportunityEngine::class);
+        $res = $engine->evaluateClient($client, false, [
+            'respect_frequency'      => false,
+            'enforce_sync_freshness' => true,
+            'publish_new_candidates' => false,
+            'record_execution_log'   => true,
+        ]);
+
+        // Approved finding refreshed WITHOUT touching approval/assignment/Jira or duplicating
+        $approvedFinding->refresh();
+        $this->assertSame(FindingStatus::Approved, $approvedFinding->status);
+        $this->assertSame($manager->id, $approvedFinding->approved_by_user_id);
+        $this->assertSame($manager->id, $approvedFinding->responsible_user_id);
+        $this->assertSame('OPS-42', $approvedFinding->metadata_json['jira_issue_key']);
+        $this->assertTrue($approvedFinding->evidence_json['observation_refreshed']);
+        $this->assertSame('cid_existing', $approvedFinding->evidence_json['canonical_account_id']);
+
+        // Reordered finding auto-closed via Dismissed + FindingStatusTransition (not recovered revenue)
+        $reorderedFinding->refresh();
+        $this->assertSame(FindingStatus::Dismissed, $reorderedFinding->status);
+        $this->assertSame('customer_reordered_naturally', $reorderedFinding->dismissed_reason);
+        $this->assertSame(FindingOutcomeStatus::Dismissed, $reorderedFinding->outcome_status);
+        $this->assertDatabaseHas('finding_status_transitions', [
+            'finding_id'        => $reorderedFinding->id,
+            'to_status'         => FindingStatus::Dismissed->value,
+            'transition_source' => 'system_lifecycle_revalidation',
+            'notes'             => 'customer_reordered_naturally',
+        ]);
+
+        // Same-episode manual dismissal stays suppressed; new backlog candidate held unpublished
+        $this->assertGreaterThanOrEqual(1, $res['suppressed_count']);
+        $this->assertSame(0, $res['created_count']);
+        $this->assertGreaterThanOrEqual(1, $res['held_new_count']);
+        $this->assertDatabaseMissing('findings', ['account_identity_hash' => $newQualHash]);
+
+        // 5. Legitimate future recurrence: cid_dismissed places a newer order, then lapses past cadence again + cooldown
+        $newerOrderAt = $this->now->copy()->subDays(95);
+        CommerceOrder::create([
+            'client_id'              => $client->id,
+            'integration_id'         => $integration->id,
+            'source'                 => 'magento',
+            'source_order_id'        => 'ord_future_recurrence_after_dismissal',
+            'customer_identity_hash' => $dismissedHash,
+            'canonical_account_id'   => 'cid_dismissed',
+            'registered_customer_id' => 'dismissed',
+            'order_date'             => $newerOrderAt,
+            'net_revenue'            => 1600.0,
+            'is_valid'               => true,
+        ]);
+        CommerceCustomerPurchaseFact::where('client_id', $client->id)
+            ->where('customer_identity_hash', $dismissedHash)
+            ->update([
+                'latest_valid_order_at'      => $newerOrderAt,
+                'lifetime_valid_order_count' => 5,
+                'lifetime_net_revenue'       => 8000.0,
+            ]);
+        app(CustomerPurchaseAnalysisService::class)->clearCache();
+
+        $resRecur = $engine->evaluateClient($client, false, [
+            'respect_frequency'      => false,
+            'enforce_sync_freshness' => true,
+            'publish_new_candidates' => true,
+            'record_execution_log'   => false,
+        ]);
+
+        $this->assertGreaterThanOrEqual(1, $resRecur['created_count']);
+        $this->assertSame(2, Finding::where('client_id', $client->id)->where('account_identity_hash', $dismissedHash)->count());
+    }
+
+    public function test_pm_connection_fails_closed_on_undecryptable_tempo_token(): void
+    {
+        [$client] = $this->createCommerceClient('PM Guard Client');
+
+        $pm = PmConnection::create([
+            'client_id'          => $client->id,
+            'provider'           => 'jira',
+            'name'               => 'Jira + Tempo',
+            'configuration_json' => ['tempo_api_token' => 'eyJpdiI6fakeInvalidCiphertextPayload'],
+            'is_active'          => true,
+        ]);
+
+        $this->assertNull($pm->tempo_api_token);
+    }
+}

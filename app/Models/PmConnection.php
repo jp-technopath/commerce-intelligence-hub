@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Log;
 
 class PmConnection extends Model
 {
@@ -151,6 +152,15 @@ class PmConnection extends Model
             try {
                 return Crypt::decryptString($encrypted);
             } catch (\Throwable $e) {
+                $raw = trim((string) $encrypted);
+                if (str_starts_with($raw, 'eyJpdiI6')) {
+                    Log::warning('PmConnection: tempo_api_token cannot be decrypted; failing closed', [
+                        'pm_connection_id' => $this->id,
+                    ]);
+
+                    return null;
+                }
+
                 // If stored plaintext during migration or testing
                 return (string) $encrypted;
             }

@@ -165,10 +165,12 @@ class EditClient extends EditRecord
                         $active = ClientFindingConfiguration::where('client_id', $client->id)->active()->first();
                         $previewer = new FindingRulePreviewer();
                         $preview = $active ? $previewer->generatePreview($active->configuration_json) : [];
+                        $detectorStatuses = app(\App\Services\Intelligence\DetectorExecutionTracker::class)->getClientDetectorStatusSummary($client);
 
                         return view('filament.components.finding-rules-preview', [
-                            'preview' => $preview,
-                            'config'  => $active,
+                            'preview'          => $preview,
+                            'config'           => $active,
+                            'detectorStatuses' => $detectorStatuses,
                         ]);
                     }),
 

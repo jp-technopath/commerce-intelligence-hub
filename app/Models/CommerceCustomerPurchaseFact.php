@@ -13,6 +13,7 @@ class CommerceCustomerPurchaseFact extends Model
     protected $fillable = [
         'client_id',
         'customer_identity_hash',
+        'canonical_account_id',
         'customer_id',
         'customer_email',
         'customer_name',

@@ -251,11 +251,36 @@ class OpportunityExplanationServiceTest extends TestCase
 
         $explanation = $this->service->explainFinding($finding);
 
-        $this->assertSame('Consumable Replenishment', $explanation['opportunity_type']);
+        $this->assertSame('Recurring Account Reorder Cadence', $explanation['opportunity_type']);
+        $this->assertFalse($explanation['expandable_details']['has_product_level_evidence']);
         $this->assertCount(3, $explanation['supporting_metrics']);
         $metricLabels = array_column($explanation['supporting_metrics'], 'label');
         $this->assertSame(['Replenishment Cycle', 'Cycle Timing', 'Expected Reorder'], $metricLabels);
         $this->assertStringContainsString('Alice Cooper', $explanation['recommended_action']);
+
+        // When product-level evidence IS verified, label distinguishes it cleanly
+        $productFinding = new Finding();
+        $productFinding->forceFill([
+            'id' => 1031,
+            'source_id' => 'opportunity.replenishment_cadence',
+            'title' => 'Verified Product Replenishment: Acme Industrial',
+            'status' => FindingStatus::New,
+            'outcome_status' => FindingOutcomeStatus::PendingExecution,
+            'customer_name' => 'Alice Cooper',
+            'customer_email' => 'alice@acme.com',
+            'company_name' => 'Acme Industrial',
+            'evidence_json' => [
+                'days_since_last_order' => 45,
+                'cadence_days' => 28,
+                'historical_aov' => 1250.00,
+                'lifetime_orders' => 18,
+                'variance_cv' => 0.22,
+                'has_product_level_evidence' => true,
+            ],
+        ]);
+        $productExplanation = $this->service->explainFinding($productFinding);
+        $this->assertSame('Verified Product Replenishment', $productExplanation['opportunity_type']);
+        $this->assertTrue($productExplanation['expandable_details']['has_product_level_evidence']);
     }
 
     public function test_explain_finding_account_contraction(): void

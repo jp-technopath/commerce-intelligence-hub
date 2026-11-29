@@ -1144,8 +1144,16 @@ class InitiativeAggregationService
                 $summary = "{$accountCount} commercial " . Str::plural('account', $accountCount) . " recorded significant trailing spending declines compared to prior baseline run rates{$relClause}.";
                 $nextStep = 'Schedule account health reviews with primary buyers to address spending contraction.';
             } elseif ($strategicGoal === 'Consumable Reorder Capture') {
-                $summary = "{$accountCount} recurring consumable " . Str::plural('account', $accountCount) . " have passed their regular replenishment cycle intervals without reordering{$relClause}.";
-                $nextStep = 'Confirm buyer contacts and send timely replenishment reminders based on past baskets.';
+                $hasSkuEvidence = $findings->contains(function (Finding $f) {
+                    $ev = is_array($f->evidence_json) ? $f->evidence_json : (json_decode($f->evidence_json ?? '[]', true) ?: []);
+                    return ! empty($ev['has_product_level_evidence']) || ! empty($ev['has_line_item_sku_data']);
+                });
+                $summary = $hasSkuEvidence
+                    ? "{$accountCount} recurring " . Str::plural('account', $accountCount) . " have entered their verified product replenishment window without reordering{$relClause}."
+                    : "{$accountCount} regular repeat " . Str::plural('account', $accountCount) . " are inside their account-level reorder interval window{$relClause} (order-header cadence; SKUs not verified).";
+                $nextStep = $hasSkuEvidence
+                    ? 'Confirm buyer contacts and send timely product replenishment reminders.'
+                    : 'Confirm buyer contacts and send account reorder reminders aligned with historical purchasing intervals.';
             } else {
                 $summary = "{$accountCount} commercial " . Str::plural('account', $accountCount) . " require account review under {$strategicGoal}{$relClause}.";
                 $nextStep = 'Confirm active buyer contacts and review individual account histories before outreach.';
@@ -1405,7 +1413,7 @@ class InitiativeAggregationService
         return match ($goal) {
             'B2B Wholesale Retention' => "{$accountCount} high-value wholesale accounts have exceeded their established purchasing cadence without reordering, representing recoverable baseline revenue.",
             'Key Account Churn Prevention' => "{$accountCount} key commercial accounts show verified spending declines of 25%+ against historical run rates, requiring targeted retention intervention.",
-            'Consumable Reorder Capture' => "{$accountCount} recurring consumable buyers are overdue for routine replenishment based on proven repeat cadence intervals.",
+            'Consumable Reorder Capture' => "{$accountCount} regular repeat buyers are within or approaching their established account-level reorder interval based on order-header cadence.",
             'Enterprise Winback Campaign' => "{$accountCount} historically significant enterprise accounts have reached long-term dormancy, warranting structured executive outreach.",
             'Data & Technical Health Governance' => "{$accountCount} technical or data pipeline anomalies have been detected requiring engineering validation.",
             default => "{$accountCount} qualifying accounts identified under strategic goal '{$goal}'.",
@@ -1466,7 +1474,7 @@ class InitiativeAggregationService
         return match ($goal) {
             'B2B Wholesale Retention' => "These accounts have verified historical order patterns and high lifetime values. Recovering reorders across this cohort represents {$formattedValue} in {$financialLabel}.",
             'Key Account Churn Prevention' => "Without immediate intervention, spending erosion across these accounts represents {$formattedValue} in {$financialLabel} compared to prior baselines.",
-            'Consumable Reorder Capture' => "These buyers follow predictable consumable replenishment cadences. Timely engagement recaptures {$formattedValue} in {$financialLabel}.",
+            'Consumable Reorder Capture' => "These buyers follow predictable account-level reorder cadences (product-level SKU consumption not verified). Timely outreach helps capture {$formattedValue} in {$financialLabel}.",
             'Enterprise Winback Campaign' => "Proven enterprise buyers with significant historical spend represent {$formattedValue} in {$financialLabel} across relationship restoration opportunities.",
             default => "Commercial impact evaluates to {$formattedValue} categorized strictly as {$financialLabel}.",
         };
@@ -1519,7 +1527,7 @@ class InitiativeAggregationService
         return match ($goal) {
             'B2B Wholesale Retention' => "Assign {$roleLabel} to initiate direct outbound re-engagement with personalized quotes reflecting past purchasing baskets.",
             'Key Account Churn Prevention' => "Conduct an executive account health review and schedule quarterly business review (QBR) calls to resolve contract or satisfaction friction.",
-            'Consumable Reorder Capture' => "Deploy automated 1-click reorder reminders and targeted replenishment email campaigns timed to buyer cycle intervals.",
+            'Consumable Reorder Capture' => "Deploy account-level reorder check-ins and reminders timed to buyer order intervals after reviewing prior order history.",
             'Enterprise Winback Campaign' => "Executive sales outreach to past primary decision-makers with re-onboarding incentives and volume tier pricing.",
             default => "Have {$roleLabel} review qualifying accounts and execute appropriate client engagement playbooks.",
         };

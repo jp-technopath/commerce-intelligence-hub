@@ -33,6 +33,11 @@ Schedule::job(new RunNightlyAnalysis())
     ->name('nightly-intelligence-analysis')
     ->withoutOverlapping(60);
 
+Schedule::job(new \App\Jobs\RunBusinessOpportunitiesJob())
+    ->dailyAt(config('intelligence.opportunity_execution.run_time', '02:15'))
+    ->name('nightly-business-opportunities')
+    ->withoutOverlapping(60);
+
 // Stage 2 Shadow Parallel Evaluation — 14-day live observation alongside production
 // Scheduled at 06:00 UTC (01:00 AM EST) after America/New_York day close (05:00 UTC) and daily syncs
 Schedule::command('forge:shadow-daily --client=5')

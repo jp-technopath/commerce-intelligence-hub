@@ -593,11 +593,35 @@ class OpportunityExplanationService
         $daysSince = (int) ($evidence['days_since_last_purchase'] ?? $evidence['days_since_last_order'] ?? $fact?->days_since_last_order ?? 0);
         $cadenceDays = (int) ($evidence['cadence_threshold_days'] ?? $evidence['median_interval_days'] ?? $evidence['cadence_days'] ?? $evidence['cadence'] ?? 30);
         $daysOverdue = isset($evidence['days_overdue']) ? (int) $evidence['days_overdue'] : max(0, $daysSince - $cadenceDays);
+        $daysLeadOrOverdue = isset($evidence['days_overdue_or_lead']) ? (int) $evidence['days_overdue_or_lead'] : ($daysSince - $cadenceDays);
         $aov = (float) ($evidence['historical_aov'] ?? $finding->estimated_revenue_impact ?? 0.0);
         $orders = (int) ($evidence['lifetime_orders'] ?? $evidence['order_count'] ?? $fact?->lifetime_valid_order_count ?? 0);
         $cv = isset($evidence['variance_cv']) ? round((float) $evidence['variance_cv'], 2) : (isset($evidence['cv']) ? round((float) $evidence['cv'], 2) : 0.25);
 
-        $explanation = "{$customerName} is {$daysOverdue} days past their established {$cadenceDays}-day consumable replenishment cycle (last ordered {$daysSince} days ago). Historical reorders average $" . number_format($aov, 2) . ".";
+        $hasProductEvidence = ! empty($evidence['has_product_level_evidence'])
+            || ! empty($evidence['has_line_item_sku_data'])
+            || ! empty($evidence['verified_product_skus']);
+
+        if ($daysLeadOrOverdue < 0) {
+            $leadDays = abs($daysLeadOrOverdue);
+            $timingPhrase = "within {$leadDays} days of their established {$cadenceDays}-day";
+            $timingMetricValue = "Due in {$leadDays}d";
+        } else {
+            $timingPhrase = "{$daysOverdue} days past their established {$cadenceDays}-day";
+            $timingMetricValue = "+{$daysOverdue}d overdue";
+        }
+
+        if ($hasProductEvidence) {
+            $opportunityType = 'Verified Product Replenishment';
+            $relationshipTier = 'Recurring Product Replenishment Buyer';
+            $explanation = "{$customerName} is {$timingPhrase} verified product replenishment cycle (last ordered {$daysSince} days ago). Historical reorders average $" . number_format($aov, 2) . ".";
+            $methodology = "Regularity confirmed via product-level SKU history and low purchasing variance (cv: {$cv} <= 0.50) with {$cadenceDays}-day median interval.";
+        } else {
+            $opportunityType = 'Recurring Account Reorder Cadence';
+            $relationshipTier = 'Regular Repeat Buyer (Account-Level Order Cadence)';
+            $explanation = "{$customerName} is {$timingPhrase} account-level order cadence (last ordered {$daysSince} days ago; product-level SKU replenishment not verified). Historical reorders average $" . number_format($aov, 2) . ".";
+            $methodology = "Account-level cadence confirmed from order-header intervals (cv: {$cv} <= 0.50, {$cadenceDays}-day median); does not assert specific product SKU depletion.";
+        }
 
         $supportingMetrics = [
             [
@@ -608,7 +632,7 @@ class OpportunityExplanationService
             ],
             [
                 'label'   => 'Cycle Timing',
-                'value'   => "+{$daysOverdue}d overdue",
+                'value'   => $timingMetricValue,
                 'subtext' => "{$daysSince}d since last order",
                 'color'   => 'amber',
             ],
@@ -621,17 +645,19 @@ class OpportunityExplanationService
         ];
 
         return [
-            'opportunity_type'     => 'Consumable Replenishment',
+            'opportunity_type'     => $opportunityType,
             'concise_explanation' => $explanation,
             'supporting_metrics'   => $supportingMetrics,
             'recommended_action'   => $contact['recommended_action'],
             'outcome_presentation' => $this->buildOutcomePresentation($finding),
             'expandable_details'   => [
-                'opportunity_type'      => 'Consumable Replenishment',
-                'relationship_tier'     => 'Regular Consumable Purchaser',
-                'cadence_methodology'   => "Regularity confirmed via low purchasing variance (cv: {$cv} <= 0.50) with {$cadenceDays}-day median interval.",
+                'opportunity_type'           => $opportunityType,
+                'relationship_tier'          => $relationshipTier,
+                'cadence_basis'              => $hasProductEvidence ? 'verified_product_level' : 'account_level_order_headers',
+                'has_product_level_evidence' => $hasProductEvidence,
+                'cadence_methodology'        => $methodology,
                 'financial_definitions' => [
-                    'Historical Reorder Value' => "$" . number_format($aov, 2) . ": Historical average order value for routine replenishment.",
+                    'Historical Reorder Value' => "$" . number_format($aov, 2) . ": Historical average order value based on repeat account order cadence.",
                 ],
                 'contact_status'        => $contact['status_label'] ?? $contact['contact_label'],
                 'contact_verification'  => $contact['reason'],

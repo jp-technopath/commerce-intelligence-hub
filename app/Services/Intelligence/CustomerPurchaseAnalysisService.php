@@ -6,6 +6,7 @@ use App\Models\Client;
 use App\Models\CommerceCustomerIdentityMapping;
 use App\Models\CommerceCustomerPurchaseFact;
 use App\Models\CommerceOrder;
+use App\Services\Intelligence\DataQualification\HistoricalCoverageEvaluator;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -32,6 +33,8 @@ class CustomerPurchaseAnalysisService
             $facts = collect();
         }
 
+        $coverage = (new HistoricalCoverageEvaluator())->evaluate($client);
+
         if ($facts->isEmpty()) {
             $this->baselinesCache[$client->id] = [
                 'has_data'               => false,
@@ -41,6 +44,9 @@ class CustomerPurchaseAnalysisService
                 'spend_percentiles'      => ['p50' => 0, 'p70' => 0, 'p80' => 0, 'p90' => 0, 'max' => 0],
                 'cohort_intervals'       => ['median' => 0, 'q1' => 0, 'q3' => 0, 'iqr' => 0],
                 'client_aov'             => 0.0,
+                'history_depth_days'     => (int) ($coverage['verified_coverage_days'] ?? 0),
+                'raw_order_span_days'    => (int) ($coverage['raw_order_span_days'] ?? 0),
+                'historical_coverage'    => $coverage,
             ];
             return $this->baselinesCache[$client->id];
         }
@@ -65,15 +71,11 @@ class CustomerPurchaseAnalysisService
         $totalOrders = CommerceOrder::where('client_id', $client->id)->where('is_valid', true)->count();
         $clientAov = $totalOrders > 0 ? round((float) $totalRevenue / $totalOrders, 2) : 0.0;
 
-        // Calculate client transaction history depth
-        $orderDates = CommerceOrder::where('client_id', $client->id)
-            ->where('is_valid', true)
-            ->selectRaw('MIN(order_date) as earliest_order, MAX(order_date) as latest_order')
-            ->first();
-
-        $earliestOrder = $orderDates?->earliest_order ? Carbon::parse($orderDates->earliest_order) : null;
-        $latestOrder = $orderDates?->latest_order ? Carbon::parse($orderDates->latest_order) : null;
-        $historyDepthDays = ($earliestOrder && $latestOrder) ? (int) $earliestOrder->diffInDays($latestOrder) : 0;
+        $earliestOrder = ! empty($coverage['oldest_recorded_order_at']) ? Carbon::parse($coverage['oldest_recorded_order_at']) : null;
+        $latestOrder = ! empty($coverage['latest_recorded_order_at']) ? Carbon::parse($coverage['latest_recorded_order_at']) : null;
+        $historyDepthDays = ($coverage['is_verified'] ?? false)
+            ? (int) ($coverage['verified_coverage_days'] ?? 0)
+            : 0;
 
         $this->baselinesCache[$client->id] = [
             'has_data'               => true,
@@ -90,6 +92,8 @@ class CustomerPurchaseAnalysisService
             'cohort_intervals'       => $cohortIntervals,
             'client_aov'             => $clientAov,
             'history_depth_days'     => $historyDepthDays,
+            'raw_order_span_days'    => (int) ($coverage['raw_order_span_days'] ?? 0),
+            'historical_coverage'    => $coverage,
             'earliest_order_at'      => $earliestOrder?->toIso8601String(),
             'latest_order_at'        => $latestOrder?->toIso8601String(),
         ];
@@ -135,7 +139,11 @@ class CustomerPurchaseAnalysisService
             ->where('is_valid', true);
 
         if (! empty($fact->canonical_account_id)) {
-            $ordersQuery->where('canonical_account_id', $fact->canonical_account_id);
+            $ordersQuery->where(function ($q) use ($fact, $customerIdentityHash) {
+                $q->where('canonical_account_id', $fact->canonical_account_id)
+                    ->orWhere('customer_identity_hash', $fact->customer_identity_hash)
+                    ->orWhere('customer_identity_hash', $customerIdentityHash);
+            });
         } else {
             $ordersQuery->where('customer_identity_hash', $customerIdentityHash);
         }

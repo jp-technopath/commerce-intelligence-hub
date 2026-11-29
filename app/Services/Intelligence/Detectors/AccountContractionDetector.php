@@ -68,7 +68,7 @@ class AccountContractionDetector implements OpportunityDetectorInterface
         $targetRole = $config['default_owner_role'] ?? 'account_manager';
 
         $baselines = $analysisService->getDerivedClientBaselines($client);
-        if (! $baselines['has_data']) {
+        if (! $baselines['has_data'] || empty($baselines['historical_coverage']['is_verified'])) {
             return collect();
         }
 
@@ -193,6 +193,8 @@ class AccountContractionDetector implements OpportunityDetectorInterface
                     'days_since_last_purchase' => $profile['days_since_last_order'],
                     'days_overdue'           => max(0, $profile['days_since_last_order'] - $contraction['eval_window_days']),
                     'account_identity_hash'  => $fact->customer_identity_hash,
+                    'canonical_account_id'   => $profile['canonical_account_id'] ?? $fact->canonical_account_id,
+                    'latest_order_at'        => $profile['latest_order_at'],
                     'is_registered'          => $profile['is_registered'],
                     'lifetime_spend'         => $lifetimeSpend,
                     'historical_aov'         => $profile['historical_aov'],

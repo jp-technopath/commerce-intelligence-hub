@@ -291,10 +291,24 @@ return [
     |--------------------------------------------------------------------------
     */
     'commerce_sync' => [
-        'checkpoint_overlap_minutes'   => (int) env('COMMERCE_SYNC_OVERLAP_MINUTES', 120),
+        'checkpoint_overlap_minutes'    => (int) env('COMMERCE_SYNC_OVERLAP_MINUTES', 120),
         'initial_updated_lookback_days' => (int) env('COMMERCE_SYNC_INITIAL_UPDATED_DAYS', 30),
-        'retry_max_attempts'           => (int) env('COMMERCE_SYNC_RETRY_ATTEMPTS', 3),
-        'retry_base_delay_ms'          => (int) env('COMMERCE_SYNC_RETRY_BASE_DELAY_MS', 1000),
+        'retry_max_attempts'            => (int) env('COMMERCE_SYNC_RETRY_ATTEMPTS', 3),
+        'retry_base_delay_ms'           => (int) env('COMMERCE_SYNC_RETRY_BASE_DELAY_MS', 1000),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Automated Business Opportunity Scheduling & Publication Safeguards
+    |--------------------------------------------------------------------------
+    | publish_new_candidates defaults to false until the initial shadow backlog
+    | has been reviewed and approved for publication; existing active findings
+    | still undergo lifecycle revalidation and evidence refresh.
+    */
+    'opportunity_execution' => [
+        'enabled'                => env('OPPORTUNITY_EXECUTION_ENABLED', true),
+        'run_time'               => env('OPPORTUNITY_NIGHTLY_RUN_TIME', '02:15'),
+        'publish_new_candidates' => env('OPPORTUNITY_PUBLISH_NEW_CANDIDATES', false),
     ],
 
 ];

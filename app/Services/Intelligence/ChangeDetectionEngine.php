@@ -7,6 +7,7 @@ use App\Enums\FindingSeverity;
 use App\Enums\FindingStatus;
 use App\Models\BehavioralMetric;
 use App\Models\Client;
+use App\Models\ClientFindingConfiguration;
 use App\Models\CommerceMetric;
 use App\Models\Finding;
 use App\Services\Intelligence\DataQualification\DataQualificationService;
@@ -85,6 +86,26 @@ class ChangeDetectionEngine
         }
 
         $newFindings = 0;
+        $tracker = app(DetectorExecutionTracker::class);
+        $startedAt = now();
+        $nextDailyDue = $tracker->computeNextDueAt('daily', $startedAt, $startedAt);
+
+        $builtinKeys = [
+            'attribution.platform_variance',
+            'technical.script_error',
+            'traffic.volume_surge',
+        ];
+        $builtinStats = [];
+        foreach ($builtinKeys as $key) {
+            $builtinStats[$key] = [
+                'status'      => 'success',
+                'skip_reason' => null,
+                'qualifying'  => 0,
+                'persisted'   => 0,
+                'updated'     => 0,
+                'suppressed'  => 0,
+            ];
+        }
 
         try {
             $now = now();
@@ -118,7 +139,13 @@ class ChangeDetectionEngine
                     ['orders' => (int) $adobeOrders, 'revenue' => $adobeRevenue]
                 );
 
+                if (! $qual['is_qualified']) {
+                    $builtinStats['attribution.platform_variance']['status'] = 'skipped';
+                    $builtinStats['attribution.platform_variance']['skip_reason'] = $qual['reason'] ?? 'qualification_failed';
+                }
+
                 if ($variancePct >= 20.0 && $qual['is_qualified']) {
+                    $builtinStats['attribution.platform_variance']['qualifying'] = 1;
                     $recon = (new RevenueReconciler())->summarizeReadOnly($client, $sharedStart, $sharedEnd);
                     $authGa4 = $recon['ga4_tracked_revenue'] > 0 ? $recon['ga4_tracked_revenue'] : $ga4Revenue;
                     $authAdobe = $recon['adobe_net_revenue'] > 0 ? $recon['adobe_net_revenue'] : $adobeRevenue;
@@ -177,7 +204,13 @@ class ChangeDetectionEngine
 
                 $errorRateIncrease = $priorRate > 0 ? round((($errorRate - $priorRate) / $priorRate) * 100, 1) : null;
 
+                if ($clarityTraffic <= 0) {
+                    $builtinStats['technical.script_error']['status'] = 'skipped';
+                    $builtinStats['technical.script_error']['skip_reason'] = 'no_clarity_traffic_in_window';
+                }
+
                 if ($scriptErrors > 0 && $clarityTraffic > 0 && (($errorRateIncrease !== null && $errorRateIncrease >= 50.0) || $errorRate >= 1.0)) {
+                    $builtinStats['technical.script_error']['qualifying'] = 1;
                     $title = ($errorRateIncrease !== null && $errorRateIncrease > 0)
                         ? sprintf('Storewide JavaScript error rate increased (+%.1f%% per monitored session)', $errorRateIncrease)
                         : sprintf('Elevated storewide JavaScript error rate (%.2f errors per monitored session)', $errorRate);
@@ -248,7 +281,10 @@ class ChangeDetectionEngine
                     ->whereBetween('date', [$trafficPrevStart->toDateString(), $trafficPrevEnd->toDateString()])
                     ->get();
 
-                if ($ga4Curr->isNotEmpty() && $ga4Prev->isNotEmpty()) {
+                if ($ga4Curr->isEmpty() || $ga4Prev->isEmpty()) {
+                    $builtinStats['traffic.volume_surge']['status'] = 'skipped';
+                    $builtinStats['traffic.volume_surge']['skip_reason'] = 'insufficient_ga4_baseline_window';
+                } else {
                     $extractChannel = function (Collection $rows, string $channel): array {
                         $sess = 0;
                         $tx = 0;
@@ -274,6 +310,7 @@ class ChangeDetectionEngine
                         $directSharePct = round(($currDirect['sessions'] / $currTotalSessions) * 100, 1);
 
                         if ($surgePct >= 100.0) {
+                            $builtinStats['traffic.volume_surge']['qualifying'] = 1;
                             $currCvr = round(($currTotalOrders / $currTotalSessions) * 100, 3);
                             $prevCvr = $prevTotalSessions > 0 ? round(($prevTotalOrders / $prevTotalSessions) * 100, 3) : 0.0;
 
@@ -348,7 +385,7 @@ class ChangeDetectionEngine
                     $fingerprint = strlen($rawFingerprint) > 64 ? hash('sha256', $rawFingerprint) : $rawFingerprint;
                     $baseScopeKey = $incident['base_scope_key'] ?? sprintf('%d:%s:%s:%s', $client->id, $incident['family'], $incident['scope_type'], $incident['scope_target']);
 
-                    DB::transaction(function () use ($client, $incident, $rawFingerprint, $fingerprint, $baseScopeKey, $now, &$newFindings) {
+                    DB::transaction(function () use ($client, $incident, $rawFingerprint, $fingerprint, $baseScopeKey, $now, &$newFindings, &$builtinStats) {
                         $existing = Finding::where('client_id', $client->id)
                             ->openForDeduplication()
                             ->where(function ($q) use ($rawFingerprint, $fingerprint, $baseScopeKey, $incident) {
@@ -423,6 +460,9 @@ class ChangeDetectionEngine
                                 'evidence_json'  => array_merge($primaryEvidence, ['observation_refreshed' => true]),
                                 'metadata_json'  => $mergedMeta,
                             ]);
+                            if (isset($builtinStats[$incident['family']])) {
+                                $builtinStats[$incident['family']]['updated']++;
+                            }
                             return;
                         }
 
@@ -480,17 +520,89 @@ class ChangeDetectionEngine
                         ]);
 
                         $newFindings++;
+                        if (isset($builtinStats[$incident['family']])) {
+                            $builtinStats[$incident['family']]['persisted']++;
+                        }
                     });
                 }
             } else {
+                foreach ($builtinKeys as $key) {
+                    $builtinStats[$key]['status'] = 'skipped';
+                    $builtinStats[$key]['skip_reason'] = 'disable_builtin_detectors_enabled';
+                }
                 Log::info('ChangeDetectionEngine: Built-in detectors disabled for client; running custom finding rules only', [
                     'client_id' => $client->id,
                 ]);
             }
 
+            $completedBuiltins = now();
+            foreach ($builtinStats as $detectorKey => $stat) {
+                $tracker->record([
+                    'client_id'              => $client->id,
+                    'detector_key'           => $detectorKey,
+                    'detector_group'         => 'stage2_builtin',
+                    'execution_mode'         => 'live',
+                    'status'                 => $stat['status'],
+                    'evaluation_frequency'   => 'daily',
+                    'skip_reason'            => $stat['skip_reason'],
+                    'qualifying_count'       => $stat['qualifying'],
+                    'suppressed_count'       => $stat['suppressed'],
+                    'persisted_count'        => $stat['persisted'],
+                    'updated_existing_count' => $stat['updated'],
+                    'dequalified_count'      => 0,
+                    'started_at'             => $startedAt,
+                    'completed_at'           => $completedBuiltins,
+                    'next_due_at'            => $nextDailyDue,
+                ]);
+            }
+
             // Also evaluate client-specific custom finding rules
-            $newFindings += (new FindingRuleEvaluator())->evaluate($client);
+            $customStartedAt = now();
+            $activeCustomConfig = ClientFindingConfiguration::forClient($client->id)->active()->first();
+            $enabledCustomRulesCount = $activeCustomConfig
+                ? count(array_filter($activeCustomConfig->configuration_json['rules'] ?? [], fn ($r) => ! empty($r['enabled'])))
+                : 0;
+            $customNewFindings = (new FindingRuleEvaluator())->evaluate($client);
+            $newFindings += $customNewFindings;
+            $customCompletedAt = now();
+
+            $tracker->record([
+                'client_id'              => $client->id,
+                'detector_key'           => 'custom_json_rules',
+                'detector_group'         => 'custom_json_rule',
+                'execution_mode'         => 'live',
+                'status'                 => $enabledCustomRulesCount > 0 ? 'success' : 'skipped',
+                'evaluation_frequency'   => 'daily',
+                'skip_reason'            => $enabledCustomRulesCount > 0 ? null : 'no_active_custom_rules_configured',
+                'qualifying_count'       => $customNewFindings,
+                'suppressed_count'       => 0,
+                'persisted_count'        => $customNewFindings,
+                'updated_existing_count' => 0,
+                'dequalified_count'      => 0,
+                'started_at'             => $customStartedAt,
+                'completed_at'           => $customCompletedAt,
+                'next_due_at'            => $nextDailyDue,
+                'metadata_json'          => [
+                    'active_config_id'    => $activeCustomConfig?->id,
+                    'enabled_rules_count' => $enabledCustomRulesCount,
+                ],
+            ]);
         } catch (\Exception $e) {
+            $failedAt = now();
+            foreach ($builtinKeys as $detectorKey) {
+                $tracker->record([
+                    'client_id'            => $client->id,
+                    'detector_key'         => $detectorKey,
+                    'detector_group'       => 'stage2_builtin',
+                    'execution_mode'       => 'live',
+                    'status'               => 'failed',
+                    'evaluation_frequency' => 'daily',
+                    'error_message'        => mb_substr($e->getMessage(), 0, 500),
+                    'started_at'           => $startedAt,
+                    'completed_at'         => $failedAt,
+                    'next_due_at'          => $nextDailyDue,
+                ]);
+            }
             Log::error('ChangeDetectionEngine: Stage 2 error for client', [
                 'client_id' => $client->id,
                 'message'   => $e->getMessage(),

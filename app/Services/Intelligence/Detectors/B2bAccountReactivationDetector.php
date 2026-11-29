@@ -70,7 +70,7 @@ class B2bAccountReactivationDetector implements OpportunityDetectorInterface
         $targetRole = $config['default_owner_role'] ?? 'account_manager';
 
         $baselines = $analysisService->getDerivedClientBaselines($client);
-        if (! $baselines['has_data']) {
+        if (! $baselines['has_data'] || empty($baselines['historical_coverage']['is_verified'])) {
             return collect();
         }
 
@@ -236,6 +236,7 @@ class B2bAccountReactivationDetector implements OpportunityDetectorInterface
                     'days_since_last_purchase' => $daysSinceLastOrder,
                     'days_overdue'           => max(0, $daysSinceLastOrder - $dormancyThresholdDays),
                     'account_identity_hash'  => $fact->customer_identity_hash,
+                    'canonical_account_id'   => $profile['canonical_account_id'] ?? $fact->canonical_account_id,
                     'is_registered'          => $profile['is_registered'],
                     'order_count'            => $orderCount,
                     'first_order_at'         => $profile['first_order_at'],

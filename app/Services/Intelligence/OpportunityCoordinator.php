@@ -4,6 +4,8 @@ namespace App\Services\Intelligence;
 
 use App\Enums\FindingStatus;
 use App\Models\Client;
+use App\Models\CommerceCustomerIdentityMapping;
+use App\Models\CommerceCustomerPurchaseFact;
 use App\Models\Finding;
 use App\Services\Intelligence\Detectors\AccountContractionDetector;
 use App\Services\Intelligence\Detectors\B2bAccountReactivationDetector;
@@ -17,9 +19,16 @@ class OpportunityCoordinator
 {
     public const EPISODE_DORMANCY_DAYS = 14;
 
+    public const SYSTEM_PREMATURE_DISMISS_REASONS = [
+        'cadence_not_exceeded',
+        'active_purchaser_suppressed',
+        'no_longer_qualifies_current_evaluation',
+    ];
+
     /**
      * Coordinate and de-conflict raw findings across detectors for a client.
-     * Prevents redundant actions, double-counted revenue, and competing recommendations.
+     * Groups by canonical account identity where resolved to prevent duplicate
+     * outreach when guest/registered hashes map to the same canonical customer.
      *
      * @param  Collection<OpportunityFindingData>  $rawFindings
      * @return Collection<OpportunityFindingData>
@@ -30,14 +39,16 @@ class OpportunityCoordinator
             return collect();
         }
 
-        // 1. Group findings by account identity hash
-        $grouped = $rawFindings->groupBy(fn (OpportunityFindingData $f) => $f->accountIdentityHash ?? 'cohort_general');
+        $grouped = $rawFindings->groupBy(function (OpportunityFindingData $f) use ($client) {
+            $canonicalId = $this->resolveCanonicalAccountId($client->id, $f->accountIdentityHash, $f->evidence);
+
+            return $canonicalId ?: ($f->accountIdentityHash ?? 'cohort_general');
+        });
 
         $coordinated = collect();
 
-        foreach ($grouped as $accountHash => $findingsForAccount) {
-            if ($accountHash === 'cohort_general' || $findingsForAccount->count() === 1) {
-                // No conflict, push directly
+        foreach ($grouped as $accountGroupKey => $findingsForAccount) {
+            if ($accountGroupKey === 'cohort_general' || $findingsForAccount->count() === 1) {
                 foreach ($findingsForAccount as $item) {
                     $item->fingerprint = $this->generateFingerprint($client->id, $item->detectorKey, $item->accountIdentityHash);
                     $coordinated->push($item);
@@ -45,8 +56,7 @@ class OpportunityCoordinator
                 continue;
             }
 
-            // Conflict resolution for accounts with multiple detector hits
-            $resolved = $this->resolveAccountConflicts($client, $accountHash, $findingsForAccount);
+            $resolved = $this->resolveAccountConflicts($client, $accountGroupKey, $findingsForAccount);
             foreach ($resolved as $item) {
                 $item->fingerprint = $this->generateFingerprint($client->id, $item->detectorKey, $item->accountIdentityHash);
                 $coordinated->push($item);
@@ -81,35 +91,30 @@ class OpportunityCoordinator
             $daysSinceLastOrder = $hasReactivation->evidence['days_since_last_order'] ?? 0;
             $medianInterval = $hasReactivation->evidence['median_interval_days'] ?? 30;
 
-            // If account is heavily dormant (> 60 days and > 1.5x median), primary issue is Reactivation
             if ($daysSinceLastOrder >= max(60, $medianInterval * 1.5)) {
-                // Enrich Reactivation finding with verified contraction drop context
                 $hasReactivation->description .= " Note: Account experienced a verified revenue drop of -\${$hasContraction->estimatedRevenueImpact} prior to becoming dormant.";
                 $hasReactivation->evidence['prior_contraction_drop'] = $hasContraction->estimatedRevenueImpact;
                 $hasReactivation->evidence['prior_contraction_pct'] = $hasContraction->evidence['contraction_pct'] ?? null;
                 $hasReactivation->priorityScore = min(100.0, $hasReactivation->priorityScore + 10.0);
 
-                // Reactivation takes precedence; suppress redundant contraction finding to avoid duplicate outreach
                 return collect([$hasReactivation]);
-            } else {
-                // Account is still relatively recent, primary issue is Contraction
-                $hasContraction->description .= " Note: Account is also overdue past its regular order interval ({$daysSinceLastOrder}d vs {$medianInterval}d median).";
-                $hasContraction->priorityScore = min(100.0, $hasContraction->priorityScore + 8.0);
-                return collect([$hasContraction]);
             }
+
+            $hasContraction->description .= " Note: Account is also overdue past its regular order interval ({$daysSinceLastOrder}d vs {$medianInterval}d median).";
+            $hasContraction->priorityScore = min(100.0, $hasContraction->priorityScore + 8.0);
+
+            return collect([$hasContraction]);
         }
 
         // Case 2: Account qualifies for both Reactivation and Replenishment
         if ($hasReactivation && $hasReplenishment) {
-            // Dormancy past the replenishment window takes precedence
             return collect([$hasReactivation]);
         }
 
         // Case 3: Account qualifies for both Replenishment and Contraction
         if ($hasReplenishment && $hasContraction) {
-            // Unify recommendation: Account is due for replenishment, but has contracted
-            $hasReplenishment->title = "Replenishment Outreach (Contraction Risk): {$hasReplenishment->accountLabel}";
-            $hasReplenishment->description .= " Account has contracted by {$hasContraction->evidence['contraction_pct']}% (-\${$hasContraction->estimatedRevenueImpact}). Use this upcoming replenishment window to address reduced basket size.";
+            $hasReplenishment->title = "Recurring Reorder Cadence (Contraction Risk): {$hasReplenishment->accountLabel}";
+            $hasReplenishment->description .= " Account has contracted by {$hasContraction->evidence['contraction_pct']}% (-\${$hasContraction->estimatedRevenueImpact}). Use this upcoming reorder window to address reduced basket size.";
             $hasReplenishment->evidence['contraction_context'] = [
                 'revenue_drop'    => $hasContraction->estimatedRevenueImpact,
                 'contraction_pct' => $hasContraction->evidence['contraction_pct'] ?? null,
@@ -119,8 +124,245 @@ class OpportunityCoordinator
             return collect([$hasReplenishment]);
         }
 
-        // Fallback: return highest priority finding
         return collect([$findings->sortByDesc('priorityScore')->first()]);
+    }
+
+    /**
+     * Resolve canonical_account_id for an account hash / evidence pair when available.
+     */
+    public function resolveCanonicalAccountId(int $clientId, ?string $accountHash, ?array $evidence = null): ?string
+    {
+        if (! empty($evidence['canonical_account_id'])) {
+            return (string) $evidence['canonical_account_id'];
+        }
+
+        if (empty($accountHash)) {
+            return null;
+        }
+
+        $factCanonical = CommerceCustomerPurchaseFact::where('client_id', $clientId)
+            ->where('customer_identity_hash', $accountHash)
+            ->value('canonical_account_id');
+
+        if (! empty($factCanonical)) {
+            return (string) $factCanonical;
+        }
+
+        $mapped = CommerceCustomerIdentityMapping::where('client_id', $clientId)
+            ->where('identity_type', 'source_identity_hash')
+            ->where('identity_value', $accountHash)
+            ->where('is_active', true)
+            ->value('canonical_account_id');
+
+        return ! empty($mapped) ? (string) $mapped : null;
+    }
+
+    /**
+     * Load existing opportunity findings for a client indexed by detector, canonical ID, hash, and fingerprint.
+     *
+     * @return array{
+     *   open_by_key: array<string, Finding>,
+     *   closed_by_key: array<string, array<int, Finding>>,
+     *   canonical_by_finding_id: array<int, ?string>,
+     *   all_open_findings: Collection<int, Finding>
+     * }
+     */
+    public function buildLifecycleIndex(int $clientId): array
+    {
+        $allFindings = Finding::where('client_id', $clientId)
+            ->where(function ($q) {
+                $q->where('finding_type', 'opportunity')
+                    ->orWhereIn('source_id', [
+                        B2bAccountReactivationDetector::KEY,
+                        ReplenishmentCadenceDetector::KEY,
+                        AccountContractionDetector::KEY,
+                        LongTermWinbackDetector::KEY,
+                    ]);
+            })
+            ->orderBy('id')
+            ->get();
+
+        $hashes = $allFindings->pluck('account_identity_hash')->filter()->unique()->values()->all();
+        $hashToCanonical = [];
+
+        if (! empty($hashes)) {
+            $factsMap = CommerceCustomerPurchaseFact::where('client_id', $clientId)
+                ->whereIn('customer_identity_hash', $hashes)
+                ->whereNotNull('canonical_account_id')
+                ->pluck('canonical_account_id', 'customer_identity_hash')
+                ->all();
+
+            foreach ($factsMap as $h => $can) {
+                $hashToCanonical[$h] = (string) $can;
+            }
+
+            $mappingsMap = CommerceCustomerIdentityMapping::where('client_id', $clientId)
+                ->where('identity_type', 'source_identity_hash')
+                ->whereIn('identity_value', $hashes)
+                ->where('is_active', true)
+                ->pluck('canonical_account_id', 'identity_value')
+                ->all();
+
+            foreach ($mappingsMap as $h => $can) {
+                $hashToCanonical[$h] ??= (string) $can;
+            }
+        }
+
+        $openStatuses = array_merge(FindingStatus::deduplicationOpenValues(), ['open', 'in_progress']);
+        $openByKey = [];
+        $closedByKey = [];
+        $canonicalByFindingId = [];
+        $allOpenFindings = collect();
+
+        foreach ($allFindings as $finding) {
+            $ev = is_array($finding->evidence_json) ? $finding->evidence_json : [];
+            $meta = is_array($finding->metadata_json) ? $finding->metadata_json : [];
+            $canId = $ev['canonical_account_id']
+                ?? $meta['canonical_account_id']
+                ?? ($finding->account_identity_hash ? ($hashToCanonical[$finding->account_identity_hash] ?? null) : null);
+
+            $canonicalByFindingId[$finding->id] = $canId ? (string) $canId : null;
+            $detKey = (string) ($finding->source_id ?: '');
+            $statusVal = $finding->status instanceof FindingStatus ? $finding->status->value : (string) $finding->status;
+            $isOpen = in_array($statusVal, $openStatuses, true);
+
+            $lookupKeys = array_filter([
+                $finding->fingerprint ? 'fp:' . $finding->fingerprint : null,
+                ($detKey && $canId) ? "can:{$detKey}:{$canId}" : null,
+                ($detKey && $finding->account_identity_hash) ? "hash:{$detKey}:{$finding->account_identity_hash}" : null,
+            ]);
+
+            if ($isOpen) {
+                $allOpenFindings->push($finding);
+                foreach ($lookupKeys as $lk) {
+                    $openByKey[$lk] ??= $finding;
+                }
+            } else {
+                foreach ($lookupKeys as $lk) {
+                    $closedByKey[$lk][] = $finding;
+                }
+            }
+        }
+
+        return [
+            'open_by_key'             => $openByKey,
+            'closed_by_key'           => $closedByKey,
+            'canonical_by_finding_id' => $canonicalByFindingId,
+            'all_open_findings'       => $allOpenFindings,
+        ];
+    }
+
+    /**
+     * Evaluate lifecycle disposition for a coordinated candidate against existing open/closed findings.
+     *
+     * @return array{
+     *   disposition: string,
+     *   existing_finding: ?Finding,
+     *   canonical_account_id: ?string,
+     *   persistence_fingerprint: string,
+     *   suppression_reason: ?string
+     * }
+     */
+    public function classifyCandidateLifecycle(
+        int $clientId,
+        OpportunityFindingData $candidate,
+        array $lifecycleIndex,
+        ?Carbon $referenceNow = null
+    ): array {
+        $now = ($referenceNow ?? Carbon::now())->copy();
+        $dormancyCutoff = $now->copy()->subDays(self::EPISODE_DORMANCY_DAYS);
+
+        $detKey = $candidate->detectorKey;
+        $canId = $this->resolveCanonicalAccountId($clientId, $candidate->accountIdentityHash, $candidate->evidence);
+        $baseFingerprint = $candidate->fingerprint ?: $this->generateFingerprint($clientId, $detKey, $candidate->accountIdentityHash);
+        $currentLatestOrder = ! empty($candidate->evidence['latest_order_at'])
+            ? substr((string) $candidate->evidence['latest_order_at'], 0, 10)
+            : null;
+
+        $lookupKeys = array_values(array_filter([
+            'fp:' . $baseFingerprint,
+            $canId ? "can:{$detKey}:{$canId}" : null,
+            $candidate->accountIdentityHash ? "hash:{$detKey}:{$candidate->accountIdentityHash}" : null,
+        ]));
+
+        // 1. Existing open finding (preserve status, approvals, assignments, Jira linkage; refresh evidence)
+        foreach ($lookupKeys as $lk) {
+            if (! empty($lifecycleIndex['open_by_key'][$lk])) {
+                return [
+                    'disposition'             => 'existing_qualifying',
+                    'existing_finding'        => $lifecycleIndex['open_by_key'][$lk],
+                    'canonical_account_id'    => $canId,
+                    'persistence_fingerprint' => $lifecycleIndex['open_by_key'][$lk]->fingerprint ?: $baseFingerprint,
+                    'suppression_reason'      => null,
+                ];
+            }
+        }
+
+        // 2. Closed / dismissed findings check: suppress cooldown & same-episode dismissals; allow new post-dismissal purchase recurrences
+        $matchedClosed = collect();
+        foreach ($lookupKeys as $lk) {
+            foreach ($lifecycleIndex['closed_by_key'][$lk] ?? [] as $cf) {
+                $matchedClosed->put($cf->id, $cf);
+            }
+        }
+
+        $fingerprintOccupied = false;
+        if ($matchedClosed->isNotEmpty()) {
+            $sortedClosed = $matchedClosed->sortByDesc(function (Finding $cf) {
+                return ($cf->dismissed_at ?? $cf->updated_at ?? $cf->detected_at)?->timestamp ?? 0;
+            })->values();
+
+            /** @var Finding $latestClosed */
+            $latestClosed = $sortedClosed->first();
+            $fingerprintOccupied = $sortedClosed->contains(fn (Finding $cf) => $cf->fingerprint === $baseFingerprint);
+
+            $closedAt = $latestClosed->dismissed_at ?? $latestClosed->updated_at ?? $latestClosed->detected_at;
+            if ($closedAt && $closedAt->greaterThanOrEqualTo($dormancyCutoff)) {
+                return [
+                    'disposition'             => 'suppressed',
+                    'existing_finding'        => $latestClosed,
+                    'canonical_account_id'    => $canId,
+                    'persistence_fingerprint' => $baseFingerprint,
+                    'suppression_reason'      => 'recent_episode_cooldown_14d',
+                ];
+            }
+
+            $isSystemPremature = $latestClosed->dismissed_by_user_id === null
+                && in_array((string) $latestClosed->dismissed_reason, self::SYSTEM_PREMATURE_DISMISS_REASONS, true);
+
+            if (! $isSystemPremature) {
+                $closedEpisodeAnchor = ! empty($latestClosed->evidence_json['latest_order_at'])
+                    ? substr((string) $latestClosed->evidence_json['latest_order_at'], 0, 10)
+                    : ($latestClosed->detected_at ? $latestClosed->detected_at->toDateString() : null);
+
+                // Same purchasing episode (no newer valid order placed since the closed finding) -> remain suppressed
+                if (! $currentLatestOrder || ! $closedEpisodeAnchor || strcmp($currentLatestOrder, $closedEpisodeAnchor) <= 0) {
+                    return [
+                        'disposition'             => 'suppressed',
+                        'existing_finding'        => $latestClosed,
+                        'canonical_account_id'    => $canId,
+                        'persistence_fingerprint' => $baseFingerprint,
+                        'suppression_reason'      => 'previously_closed_same_episode',
+                    ];
+                }
+            }
+        }
+
+        // Legitimate new episode or future recurrence after a newer order
+        $persistenceFingerprint = $baseFingerprint;
+        if ($fingerprintOccupied || Finding::where('fingerprint', $baseFingerprint)->exists()) {
+            $episodeSuffix = $currentLatestOrder ?: $now->toDateString();
+            $entityKey = $canId ?: ($candidate->accountIdentityHash ?? 'general');
+            $persistenceFingerprint = hash('sha256', "client:{$clientId}:opp:{$detKey}:{$entityKey}:ep:{$episodeSuffix}");
+        }
+
+        return [
+            'disposition'             => 'newly_qualifying',
+            'existing_finding'        => null,
+            'canonical_account_id'    => $canId,
+            'persistence_fingerprint' => $persistenceFingerprint,
+            'suppression_reason'      => null,
+        ];
     }
 
     /**

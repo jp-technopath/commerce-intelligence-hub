@@ -66,7 +66,7 @@ class LongTermWinbackDetector implements OpportunityDetectorInterface
         $targetRole = $config['default_owner_role'] ?? 'executive_sales';
 
         $baselines = $analysisService->getDerivedClientBaselines($client);
-        if (! $baselines['has_data']) {
+        if (! $baselines['has_data'] || empty($baselines['historical_coverage']['is_verified'])) {
             return collect();
         }
 
