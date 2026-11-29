@@ -133,9 +133,16 @@ class ApplyKeyRotationEnvelopeJob implements ShouldQueue
                                 throw new \RuntimeException("Decoded credentials array invalid for connected_account {$id}.");
                             }
 
-                            $ca = ConnectedAccount::findOrFail($id);
-                            $ca->credentials_json = $decoded;
-                            $ca->save();
+                            $updated = DB::table('connected_accounts')
+                                ->where('id', $id)
+                                ->update([
+                                    'credentials_json' => Crypt::encryptString(json_encode($decoded, JSON_UNESCAPED_SLASHES)),
+                                    'updated_at'       => now(),
+                                ]);
+
+                            if ($updated < 1 && ! DB::table('connected_accounts')->where('id', $id)->exists()) {
+                                throw new \RuntimeException("ConnectedAccount {$id} not found during key rotation.");
+                            }
 
                             $freshCa = ConnectedAccount::findOrFail($id);
                             if (! is_array($freshCa->credentials_json) || empty($freshCa->credentials_json)) {

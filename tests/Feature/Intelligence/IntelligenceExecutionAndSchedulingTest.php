@@ -3,6 +3,7 @@
 namespace Tests\Feature\Intelligence;
 
 use App\Enums\ClientStatus;
+use App\Enums\ConnectedAccountStatus;
 use App\Enums\FindingCategory;
 use App\Enums\FindingExecutionStatus;
 use App\Enums\FindingOutcomeStatus;
@@ -10,11 +11,14 @@ use App\Enums\FindingPillar;
 use App\Enums\FindingSeverity;
 use App\Enums\FindingStatus;
 use App\Enums\SyncStatus;
+use App\Jobs\Security\ApplyKeyRotationEnvelopeJob;
+use App\Jobs\Security\PrepareKeyRotationEnvelopeJob;
 use App\Models\Client;
 use App\Models\ClientFindingConfiguration;
 use App\Models\CommerceCustomerIdentityMapping;
 use App\Models\CommerceCustomerPurchaseFact;
 use App\Models\CommerceOrder;
+use App\Models\ConnectedAccount;
 use App\Models\DetectorExecutionLog;
 use App\Models\Finding;
 use App\Models\FindingStatusTransition;
@@ -22,6 +26,10 @@ use App\Models\Integration;
 use App\Models\PmConnection;
 use App\Models\SyncLog;
 use App\Models\User;
+use Illuminate\Encryption\Encrypter;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use App\Services\Intelligence\BusinessOpportunityEngine;
 use App\Services\Intelligence\CustomerPurchaseAnalysisService;
 use App\Services\Intelligence\DataQualification\HistoricalCoverageEvaluator;
@@ -564,5 +572,96 @@ class IntelligenceExecutionAndSchedulingTest extends TestCase
         ]);
 
         $this->assertNull($pm->tempo_api_token);
+    }
+
+    public function test_apply_key_rotation_envelope_job_rotates_foreign_key_ciphertexts_without_dirty_check_crash(): void
+    {
+        $foreignEncrypter = new Encrypter(random_bytes(32), 'AES-256-CBC');
+
+        $hmacPlain = bin2hex(random_bytes(32));
+        $tempoPlain = 'tempo_tok_' . bin2hex(random_bytes(16));
+        $oauthPlain = ['access_token' => 'jira_tok_' . bin2hex(random_bytes(8)), 'refresh_token' => 'ref_123'];
+
+        $client = Client::create([
+            'name'              => 'Key Rotation Client',
+            'industry'          => 'industrial_supply',
+            'platform_type'     => 'Magento',
+            'status'            => ClientStatus::Active,
+            'timezone'          => 'UTC',
+            'monitoring_config' => ['identity_hmac_key' => $foreignEncrypter->encryptString($hmacPlain)],
+        ]);
+
+        $pm = PmConnection::create([
+            'client_id'          => $client->id,
+            'provider'           => 'jira',
+            'name'               => 'Jira + Tempo',
+            'configuration_json' => ['tempo_api_token' => $foreignEncrypter->encryptString($tempoPlain)],
+            'is_active'          => true,
+        ]);
+
+        $user = User::create([
+            'name'     => 'Key Rotation User',
+            'email'    => 'kr_user@technopath.test',
+            'password' => bcrypt('secret-test-pw'),
+            'role'     => 'admin',
+        ]);
+
+        $caId = DB::table('connected_accounts')->insertGetId([
+            'user_id'          => $user->id,
+            'provider'         => 'jira',
+            'credentials_json' => $foreignEncrypter->encryptString(json_encode($oauthPlain, JSON_UNESCAPED_SLASHES)),
+            'status'           => ConnectedAccountStatus::Active->value,
+            'created_at'       => now(),
+            'updated_at'       => now(),
+        ]);
+
+        // Pre-rotation fails closed on unreadable ConnectedAccount and Tempo token under current APP_KEY
+        $this->assertNull(PmConnection::findOrFail($pm->id)->tempo_api_token);
+
+        $envelopeId = 'env-test-rotation-001';
+        (new PrepareKeyRotationEnvelopeJob($envelopeId))->handle();
+
+        $envelope = Cache::get("forge:key_reencrypt_envelope:{$envelopeId}");
+        $this->assertIsArray($envelope);
+        $pubKey = base64_decode($envelope['public_key'], true);
+
+        $sampleCid = '4242';
+        $expectedHash = hash_hmac('sha256', 'cid:' . $sampleCid, $hmacPlain);
+
+        $sealedItems = [
+            [
+                'type'          => 'client_hmac',
+                'id'            => $client->id,
+                'sealed_b64'    => base64_encode(sodium_crypto_box_seal($hmacPlain, $pubKey)),
+                'verify_cid'    => $sampleCid,
+                'expected_hash' => $expectedHash,
+            ],
+            [
+                'type'       => 'pm_tempo_token',
+                'id'         => $pm->id,
+                'sealed_b64' => base64_encode(sodium_crypto_box_seal($tempoPlain, $pubKey)),
+            ],
+            [
+                'type'       => 'connected_account_array',
+                'id'         => $caId,
+                'sealed_b64' => base64_encode(sodium_crypto_box_seal(json_encode($oauthPlain, JSON_UNESCAPED_SLASHES), $pubKey)),
+            ],
+        ];
+
+        $job = new ApplyKeyRotationEnvelopeJob($envelopeId, $sealedItems);
+        $job->handle(
+            app(\App\Services\Configuration\ClientConfigurationManager::class),
+            app(\App\Services\Security\CustomerIdentityHasher::class)
+        );
+
+        $receipt = Cache::get("forge:key_reencrypt_result:{$envelopeId}");
+        $this->assertSame('success', $receipt['status']);
+        $this->assertSame(['client_hmac' => 1, 'pm_tempo_token' => 1, 'connected_account_array' => 1], $receipt['counts']);
+        $this->assertSame([$client->id], $receipt['hmac_hash_verified_clients']);
+
+        $freshClient = Client::findOrFail($client->id);
+        $this->assertSame($hmacPlain, Crypt::decryptString($freshClient->monitoring_config['identity_hmac_key']));
+        $this->assertSame($tempoPlain, PmConnection::findOrFail($pm->id)->tempo_api_token);
+        $this->assertSame($oauthPlain, ConnectedAccount::findOrFail($caId)->credentials_json);
     }
 }
