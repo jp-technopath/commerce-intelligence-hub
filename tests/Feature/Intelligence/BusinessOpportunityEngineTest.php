@@ -7,12 +7,14 @@ use App\Enums\FindingCategory;
 use App\Enums\FindingPillar;
 use App\Enums\FindingSeverity;
 use App\Enums\FindingStatus;
+use App\Enums\SyncStatus;
 use App\Models\Client;
 use App\Models\ClientFindingConfiguration;
 use App\Models\CommerceCustomerPurchaseFact;
 use App\Models\CommerceOrder;
 use App\Models\Finding;
 use App\Models\Integration;
+use App\Models\SyncLog;
 use App\Services\Intelligence\BusinessOpportunityEngine;
 use App\Services\Intelligence\CustomerPurchaseAnalysisService;
 use App\Services\Intelligence\Detectors\AccountContractionDetector;
@@ -50,6 +52,19 @@ class BusinessOpportunityEngineTest extends TestCase
             'integration_type' => 'adobe_commerce',
             'status'           => 'active',
             'config_json'      => [],
+        ]);
+
+        SyncLog::create([
+            'integration_id' => $this->integration->id,
+            'status'         => SyncStatus::Success,
+            'started_at'     => Carbon::now()->subMinutes(5),
+            'completed_at'   => Carbon::now()->subMinute(),
+            'metadata_json'  => [
+                'date_range' => [
+                    'created_from' => Carbon::now()->subDays(900)->toDateString(),
+                    'to'           => Carbon::now()->toDateString(),
+                ],
+            ],
         ]);
 
         $this->analysisService = app(CustomerPurchaseAnalysisService::class);
@@ -566,6 +581,19 @@ class BusinessOpportunityEngineTest extends TestCase
             'integration_type' => 'adobe_commerce',
             'status'           => 'active',
             'config_json'      => [],
+        ]);
+
+        SyncLog::create([
+            'integration_id' => $shortIntegration->id,
+            'status'         => SyncStatus::Success,
+            'started_at'     => Carbon::now()->subMinutes(5),
+            'completed_at'   => Carbon::now()->subMinute(),
+            'metadata_json'  => [
+                'date_range' => [
+                    'created_from' => Carbon::now()->subDays(90)->toDateString(),
+                    'to'           => Carbon::now()->toDateString(),
+                ],
+            ],
         ]);
 
         // Seed 25 accounts whose earliest order is 87 days ago

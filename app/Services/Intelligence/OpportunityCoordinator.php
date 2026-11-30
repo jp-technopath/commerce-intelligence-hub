@@ -389,4 +389,126 @@ class OpportunityCoordinator
         $hashPart = $accountHash ? substr($accountHash, 0, 32) : 'general';
         return hash('sha256', "client:{$clientId}:opp:{$detectorKey}:{$hashPart}");
     }
+
+    /**
+     * Validate whether a historical pre-HMAC identity mapping has sufficient multi-factor corroboration.
+     *
+     * A matching first_valid_order_at timestamp alone MUST NEVER establish canonical customer identity.
+     *
+     * @param  array<string, mixed>  $archiveProfile
+     * @param  array<string, mixed>  $candidateProfile
+     * @param  array<string, mixed>  $corroboration
+     * @return array{corroborated: bool, method: string, factors: array<int, string>, reason?: string}
+     */
+    public function corroborateHistoricalIdentityMapping(
+        array $archiveProfile,
+        array $candidateProfile,
+        array $corroboration = []
+    ): array {
+        $archCid = isset($archiveProfile['customer_id']) ? trim((string) $archiveProfile['customer_id']) : '';
+        $candCid = isset($candidateProfile['customer_id']) ? trim((string) $candidateProfile['customer_id']) : '';
+        $archCount = (int) ($archiveProfile['lifetime_valid_order_count'] ?? 0);
+        $candCount = (int) ($candidateProfile['lifetime_valid_order_count'] ?? 0);
+        $archRev = round((float) ($archiveProfile['lifetime_net_revenue'] ?? 0.0), 2);
+        $candRev = round((float) ($candidateProfile['lifetime_net_revenue'] ?? 0.0), 2);
+
+        $archFirst = (string) ($archiveProfile['first_valid_order_at'] ?? '');
+        $candFirst = (string) ($candidateProfile['first_valid_order_at'] ?? '');
+        $archLast = (string) ($archiveProfile['latest_valid_order_at'] ?? '');
+        $candLast = (string) ($candidateProfile['latest_valid_order_at'] ?? '');
+
+        $firstOrderMatch = $archFirst !== '' && $archFirst === $candFirst;
+        $latestOrderMatch = $archLast !== '' && $archLast === $candLast;
+        $orderCountMatch = $archCount > 0 && $archCount === $candCount;
+        $revenueMatch = abs($archRev - $candRev) <= 0.01;
+        $sourceOrderMatch = (bool) ($corroboration['source_order_ids_match'] ?? false);
+
+        // Path A: Matching registered Magento customer_id corroborated by order history or source order IDs
+        if ($archCid !== '' && $candCid !== '' && $archCid === $candCid) {
+            $factors = ['registered_customer_id'];
+            if ($sourceOrderMatch) {
+                $factors[] = 'source_order_id_set';
+            }
+            if ($orderCountMatch) {
+                $factors[] = 'lifetime_valid_order_count';
+            }
+            if ($firstOrderMatch) {
+                $factors[] = 'first_valid_order_at';
+            }
+            if (count($factors) >= 2) {
+                return [
+                    'corroborated' => true,
+                    'method'       => 'corroborated_source_customer_id_and_orders',
+                    'factors'      => $factors,
+                ];
+            }
+        }
+
+        // Path B: Verified normalized email identity corroborated by order history
+        $verifiedEmailMatch = (bool) ($corroboration['verified_email_match'] ?? false);
+        if (! $verifiedEmailMatch
+            && ! empty($archiveProfile['customer_email'])
+            && ! empty($candidateProfile['customer_email'])) {
+            $verifiedEmailMatch = mb_strtolower(trim((string) $archiveProfile['customer_email']))
+                === mb_strtolower(trim((string) $candidateProfile['customer_email']));
+        }
+        if ($verifiedEmailMatch && ($sourceOrderMatch || $orderCountMatch || $firstOrderMatch)) {
+            $factors = ['verified_email_identity'];
+            if ($sourceOrderMatch) {
+                $factors[] = 'source_order_id_set';
+            }
+            if ($orderCountMatch) {
+                $factors[] = 'lifetime_valid_order_count';
+            }
+            if ($firstOrderMatch) {
+                $factors[] = 'first_valid_order_at';
+            }
+
+            return [
+                'corroborated' => true,
+                'method'       => 'corroborated_verified_email_identity',
+                'factors'      => $factors,
+            ];
+        }
+
+        // Path C: Multi-factor historical purchase-series fingerprint for guest accounts without archived email PII
+        $uniqueTenantMatch = ((int) ($corroboration['tenant_matching_count_and_revenue'] ?? 0)) === 1;
+        $singleVerifiedEmailAcrossOrders = (bool) ($corroboration['orders_share_single_verified_email'] ?? false);
+        $distinctOrderHashes = $corroboration['distinct_hmac_hashes_across_orders'] ?? 1;
+        $consistentOrderHash = is_numeric($distinctOrderHashes) && (int) $distinctOrderHashes === 1;
+
+        if ($archCount >= 2
+            && $orderCountMatch
+            && $revenueMatch
+            && $firstOrderMatch
+            && $latestOrderMatch
+            && $uniqueTenantMatch
+            && $singleVerifiedEmailAcrossOrders
+            && $consistentOrderHash) {
+            $factors = [
+                'multi_order_series_count',
+                'exact_lifetime_net_revenue',
+                'exact_first_valid_order_at',
+                'exact_latest_valid_order_at',
+                'unique_tenant_count_and_revenue',
+                'single_verified_email_across_orders',
+            ];
+            if (! empty($corroboration['finding_evidence_match'])) {
+                $factors[] = 'finding_evidence_match';
+            }
+
+            return [
+                'corroborated' => true,
+                'method'       => 'corroborated_historical_purchase_series',
+                'factors'      => $factors,
+            ];
+        }
+
+        return [
+            'corroborated' => false,
+            'method'       => 'rejected_insufficient_corroboration',
+            'factors'      => $firstOrderMatch ? ['first_valid_order_at_only'] : [],
+            'reason'       => 'Historical identity mapping lacks sufficient multi-factor corroboration; matching first_valid_order_at alone cannot establish canonical identity.',
+        ];
+    }
 }

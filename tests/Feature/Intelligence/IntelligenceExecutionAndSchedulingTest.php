@@ -39,6 +39,7 @@ use App\Services\Intelligence\Detectors\B2bAccountReactivationDetector;
 use App\Services\Intelligence\Detectors\LongTermWinbackDetector;
 use App\Services\Intelligence\Detectors\ReplenishmentCadenceDetector;
 use App\Services\Intelligence\DTOs\OpportunityFindingData;
+use App\Services\Intelligence\OpportunityCoordinator;
 use App\Services\Intelligence\OpportunityExplanationService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -663,5 +664,233 @@ class IntelligenceExecutionAndSchedulingTest extends TestCase
         $this->assertSame($hmacPlain, Crypt::decryptString($freshClient->monitoring_config['identity_hmac_key']));
         $this->assertSame($tempoPlain, PmConnection::findOrFail($pm->id)->tempo_api_token);
         $this->assertSame($oauthPlain, ConnectedAccount::findOrFail($caId)->credentials_json);
+    }
+
+    public function test_dense_orders_without_source_ingestion_coverage_fail_closed(): void
+    {
+        [$client, $integration] = $this->createCommerceClient('Dense Unsynced Tenant');
+
+        // Seed 240 days of dense orders across multiple accounts WITHOUT any SyncLog or backfill interval
+        for ($i = 1; $i <= 24; $i++) {
+            $hash = hash('sha256', "unsynced_{$i}");
+            $this->seedOrderAndFact($client, $integration, $hash, "cid_unsynced_{$i}", [240, 200, 160, 120, 80, 40, 10], 500.0);
+        }
+
+        $coverage = app(HistoricalCoverageEvaluator::class)->evaluate($client, $this->now);
+
+        $this->assertFalse($coverage['is_verified']);
+        $this->assertSame('unverified_missing_source_ingestion', $coverage['status']);
+        $this->assertSame('fail_closed_insufficient_evidence', $coverage['coverage_method']);
+        $this->assertSame(0, $coverage['verified_coverage_days']);
+        $this->assertGreaterThanOrEqual(220, $coverage['raw_order_span_days']);
+
+        $result = app(BusinessOpportunityEngine::class)->evaluateClient($client, true);
+        $this->assertSame('skipped_insufficient_data', $result['status']);
+    }
+
+    public function test_dense_orders_clamped_to_recent_sync_ingestion_range(): void
+    {
+        [$client, $integration] = $this->createCommerceClient('Partially Synced Tenant');
+
+        // Dense 400-day historical order table, but ONLY the most recent 35 days have verified SyncLog ingestion
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(35), $this->now->copy()->subMinutes(15));
+
+        for ($i = 1; $i <= 25; $i++) {
+            $hash = hash('sha256', "dense_clamped_{$i}");
+            $this->seedOrderAndFact(
+                $client,
+                $integration,
+                $hash,
+                "cid_dc_{$i}",
+                [400, 360, 320, 280, 240, 200, 160, 120, 80, 45, 25, 10],
+                450.0
+            );
+        }
+
+        $coverage = app(HistoricalCoverageEvaluator::class)->evaluate($client, $this->now);
+
+        $this->assertTrue($coverage['is_verified']);
+        $this->assertTrue($coverage['has_ingestion_gaps']);
+        $this->assertSame('verified_source_ingestion_bounded_by_gap', $coverage['coverage_method']);
+        $this->assertLessThanOrEqual(36, $coverage['verified_coverage_days']);
+        $this->assertGreaterThanOrEqual(380, $coverage['raw_order_span_days']);
+
+        $res = app(BusinessOpportunityEngine::class)->evaluateClient($client, true);
+        $byKey = collect($res['detector_summaries'])->keyBy('detector_key');
+        $this->assertSame('skipped', $byKey[B2bAccountReactivationDetector::KEY]['status']);
+        $this->assertSame('skipped', $byKey[AccountContractionDetector::KEY]['status']);
+        $this->assertSame('skipped', $byKey[LongTermWinbackDetector::KEY]['status']);
+    }
+
+    public function test_manual_shadow_runs_do_not_advance_frequency_gates(): void
+    {
+        [$client, $integration] = $this->createCommerceClient('Shadow Frequency Isolation Tenant');
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(450), $this->now->copy()->subMinutes(10));
+
+        for ($i = 1; $i <= 22; $i++) {
+            $this->seedOrderAndFact($client, $integration, hash('sha256', "sf_{$i}"), "cid_sf_{$i}", [380, 340, 300, 250, 190, 130, 70, 20], 400.0);
+        }
+
+        // Record explicit 'shadow' execution logs for daily, weekly, and monthly detectors right now
+        foreach ([
+            ReplenishmentCadenceDetector::KEY,
+            B2bAccountReactivationDetector::KEY,
+            AccountContractionDetector::KEY,
+            LongTermWinbackDetector::KEY,
+        ] as $detKey) {
+            DetectorExecutionLog::create([
+                'client_id'           => $client->id,
+                'detector_key'        => $detKey,
+                'execution_mode'      => 'shadow',
+                'status'              => 'success',
+                'started_at'          => $this->now->copy()->subMinutes(5),
+                'completed_at'        => $this->now->copy()->subMinutes(4),
+                'raw_candidates'      => 1,
+                'suppressed_count'    => 0,
+                'persisted_count'     => 0,
+            ]);
+        }
+
+        $tracker = app(DetectorExecutionTracker::class);
+        $this->assertTrue($tracker->isDue($client, ReplenishmentCadenceDetector::KEY, 'daily', $this->now)['is_due']);
+        $this->assertTrue($tracker->isDue($client, B2bAccountReactivationDetector::KEY, 'weekly', $this->now)['is_due']);
+        $this->assertTrue($tracker->isDue($client, AccountContractionDetector::KEY, 'weekly', $this->now)['is_due']);
+        $this->assertTrue($tracker->isDue($client, LongTermWinbackDetector::KEY, 'monthly', $this->now)['is_due']);
+    }
+
+    public function test_corroborate_historical_identity_mapping_rejects_first_order_only_and_accepts_multi_factor_series(): void
+    {
+        $coordinator = app(OpportunityCoordinator::class);
+
+        // 1. Matching first_valid_order_at alone MUST reject
+        $weak = $coordinator->corroborateHistoricalIdentityMapping(
+            [
+                'customer_id'                => null,
+                'first_valid_order_at'       => '2025-11-11 08:25:15',
+                'latest_valid_order_at'      => '2026-04-01 10:00:00',
+                'lifetime_valid_order_count' => 1,
+                'lifetime_net_revenue'       => 250.00,
+            ],
+            [
+                'customer_id'                => null,
+                'first_valid_order_at'       => '2025-11-11 08:25:15',
+                'latest_valid_order_at'      => '2026-04-01 10:00:00',
+                'lifetime_valid_order_count' => 1,
+                'lifetime_net_revenue'       => 250.00,
+            ],
+            [
+                'tenant_matching_count_and_revenue'  => 1,
+                'orders_share_single_verified_email' => true,
+            ]
+        );
+        $this->assertFalse($weak['corroborated']);
+        $this->assertSame('rejected_insufficient_corroboration', $weak['method']);
+
+        // 2. Multi-order 6-factor guest series MUST corroborate cleanly
+        $guestSeries = $coordinator->corroborateHistoricalIdentityMapping(
+            [
+                'customer_id'                => null,
+                'first_valid_order_at'       => '2025-11-11 08:25:15',
+                'latest_valid_order_at'      => '2026-03-04 14:43:39',
+                'lifetime_valid_order_count' => 3,
+                'lifetime_net_revenue'       => 2177.13,
+            ],
+            [
+                'customer_id'                => null,
+                'first_valid_order_at'       => '2025-11-11 08:25:15',
+                'latest_valid_order_at'      => '2026-03-04 14:43:39',
+                'lifetime_valid_order_count' => 3,
+                'lifetime_net_revenue'       => 2177.13,
+            ],
+            [
+                'tenant_matching_count_and_revenue'  => 1,
+                'orders_share_single_verified_email' => true,
+                'distinct_hmac_hashes_across_orders' => 1,
+                'finding_evidence_match'             => true,
+            ]
+        );
+        $this->assertTrue($guestSeries['corroborated']);
+        $this->assertSame('corroborated_historical_purchase_series', $guestSeries['method']);
+
+        // 3. Registered customer_id corroborated by order history MUST corroborate cleanly
+        $registered = $coordinator->corroborateHistoricalIdentityMapping(
+            [
+                'customer_id'                => '812',
+                'first_valid_order_at'       => '2025-05-01 09:00:00',
+                'lifetime_valid_order_count' => 4,
+            ],
+            [
+                'customer_id'                => '812',
+                'first_valid_order_at'       => '2025-05-01 09:00:00',
+                'lifetime_valid_order_count' => 5,
+            ],
+            [
+                'source_order_ids_match' => true,
+            ]
+        );
+        $this->assertTrue($registered['corroborated']);
+        $this->assertSame('corroborated_source_customer_id_and_orders', $registered['method']);
+    }
+
+    public function test_publish_reviewed_opportunities_command_preview_confirmation_guard_and_idempotency(): void
+    {
+        [$client, $integration] = $this->createCommerceClient('Controlled Publication Client', [
+            'intelligence_detectors' => [
+                'detectors' => [
+                    ['key' => B2bAccountReactivationDetector::KEY, 'enabled' => true],
+                    ['key' => AccountContractionDetector::KEY, 'enabled' => false],
+                    ['key' => LongTermWinbackDetector::KEY, 'enabled' => false],
+                    ['key' => ReplenishmentCadenceDetector::KEY, 'enabled' => false],
+                ],
+            ],
+        ]);
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(450), $this->now->copy()->subMinutes(10));
+
+        for ($i = 1; $i <= 21; $i++) {
+            $this->seedOrderAndFact($client, $integration, hash('sha256', "pub_base_{$i}"), "cid_pb_{$i}", [360, 270, 180, 90, 20], 450.0);
+        }
+        $candidateHash = hash('sha256', 'pub_reactivation_candidate');
+        $this->seedOrderAndFact($client, $integration, $candidateHash, 'cid_pub_1', [300, 270, 240, 125], 1500.0);
+
+        // 1. Preview creates zero findings
+        $this->artisan('forge:publish-reviewed-opportunities', [
+            '--client' => [$client->id],
+            '--format' => 'json',
+        ])->assertExitCode(0);
+        $this->assertSame(0, Finding::where('client_id', $client->id)->count());
+
+        // 2. Refuses --apply without --confirm-reviewed
+        $this->artisan('forge:publish-reviewed-opportunities', [
+            '--client' => [$client->id],
+            '--apply'  => true,
+        ])->assertExitCode(1);
+        $this->assertSame(0, Finding::where('client_id', $client->id)->count());
+
+        // 3. Confirmed --apply creates finding cleanly in New with null approval/assignment/Jira
+        $this->artisan('forge:publish-reviewed-opportunities', [
+            '--client'           => [$client->id],
+            '--apply'            => true,
+            '--confirm-reviewed' => true,
+            '--format'           => 'json',
+        ])->assertExitCode(0);
+
+        $created = Finding::where('client_id', $client->id)
+            ->where('account_identity_hash', $candidateHash)
+            ->firstOrFail();
+
+        $this->assertSame(FindingStatus::New, $created->status);
+        $this->assertNull($created->approved_by_user_id);
+        $this->assertNull($created->responsible_user_id);
+        $this->assertNull($created->pm_work_item_id);
+        $countAfterFirstApply = Finding::where('client_id', $client->id)->count();
+
+        // 4. Second confirmed --apply is strictly idempotent (zero duplicates)
+        $this->artisan('forge:publish-reviewed-opportunities', [
+            '--client'           => [$client->id],
+            '--apply'            => true,
+            '--confirm-reviewed' => true,
+            '--format'           => 'json',
+        ])->assertExitCode(0);
+        $this->assertSame($countAfterFirstApply, Finding::where('client_id', $client->id)->count());
     }
 }

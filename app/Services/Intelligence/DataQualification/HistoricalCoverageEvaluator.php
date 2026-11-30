@@ -112,9 +112,9 @@ class HistoricalCoverageEvaluator
             }
 
             if (! empty($syncState['verified_backfill_from'])) {
-                $sFrom = Carbon::parse($syncState['verified_backfill_from'])->startOfDay();
+                $sFrom = Carbon::parse($syncState['verified_backfill_from'])->utc()->startOfDay();
                 $sTo = ! empty($syncState['verified_backfill_to'])
-                    ? Carbon::parse($syncState['verified_backfill_to'])->endOfDay()
+                    ? Carbon::parse($syncState['verified_backfill_to'])->utc()->endOfDay()
                     : ($latestSyncWindowEnd ?? $cutoff->copy());
                 if ($sTo->greaterThan($cutoff)) {
                     $sTo = $cutoff->copy();
@@ -124,8 +124,23 @@ class HistoricalCoverageEvaluator
                 }
             }
 
+            $validAfterId = isset($syncState['sync_logs_valid_after_id']) && is_numeric($syncState['sync_logs_valid_after_id'])
+                ? (int) $syncState['sync_logs_valid_after_id']
+                : null;
+            $ignoreBefore = ! empty($syncState['ignore_sync_logs_before'])
+                ? Carbon::parse($syncState['ignore_sync_logs_before'])->utc()
+                : null;
+
             $successLogs = SyncLog::where('integration_id', $integration->id)
                 ->where('status', 'success')
+                ->when($validAfterId !== null && $validAfterId > 0, fn ($q) => $q->where('id', '>', $validAfterId))
+                ->when($ignoreBefore !== null, fn ($q) => $q->where(function ($sub) use ($ignoreBefore) {
+                    $sub->where('completed_at', '>=', $ignoreBefore->toDateTimeString())
+                        ->orWhere(function ($s2) use ($ignoreBefore) {
+                            $s2->whereNull('completed_at')
+                                ->where('started_at', '>=', $ignoreBefore->toDateTimeString());
+                        });
+                }))
                 ->where(function ($q) use ($cutoffStr) {
                     $q->where('completed_at', '<=', $cutoffStr)
                         ->orWhereNull('completed_at');
@@ -144,10 +159,14 @@ class HistoricalCoverageEvaluator
 
                 $meta = is_array($log->metadata_json) ? $log->metadata_json : [];
                 $dr = is_array($meta['date_range'] ?? null) ? $meta['date_range'] : [];
-                if (! empty($dr['created_from'])) {
-                    $lFrom = Carbon::parse($dr['created_from'])->utc()->startOfDay();
-                    $lTo = ! empty($dr['to'])
-                        ? Carbon::parse($dr['to'])->utc()
+                $rawFrom = $dr['created_from'] ?? ($dr['from'] ?? null);
+                if (! empty($rawFrom)) {
+                    $lFrom = Carbon::parse($rawFrom)->utc()->startOfDay();
+                    $lToRaw = (string) ($dr['to'] ?? '');
+                    $lTo = ! empty($lToRaw)
+                        ? (preg_match('/^\d{4}-\d{2}-\d{2}$/', $lToRaw)
+                            ? Carbon::parse($lToRaw, 'UTC')->endOfDay()
+                            : Carbon::parse($lToRaw)->utc())
                         : ($completedAt ?? $cutoff->copy());
                     if ($lTo->greaterThan($cutoff)) {
                         $lTo = $cutoff->copy();
@@ -179,23 +198,25 @@ class HistoricalCoverageEvaluator
         $latestOrderAt = $orderStats?->latest_order ? Carbon::parse($orderStats->latest_order)->utc() : null;
         $rawSpanDays = ($oldestOrderAt && $latestOrderAt) ? (int) $oldestOrderAt->diffInDays($latestOrderAt) : 0;
 
-        // Fail closed when neither orders nor verified historical coverage exist
-        if ($totalOrders === 0 && empty($mergedVerifiedIntervals)) {
+        // Fail closed whenever no verified source-ingestion / backfill intervals exist (even if raw orders exist)
+        if (empty($mergedVerifiedIntervals)) {
             return [
                 'is_verified'                => false,
-                'status'                     => 'unverified_no_coverage',
+                'status'                     => $totalOrders > 0 ? 'unverified_missing_source_ingestion' : 'unverified_no_coverage',
                 'coverage_method'            => 'fail_closed_insufficient_evidence',
                 'verified_coverage_days'     => 0,
-                'raw_order_span_days'        => 0,
+                'raw_order_span_days'        => $rawSpanDays,
                 'verified_coverage_start_at' => null,
                 'verified_coverage_end_at'   => null,
-                'oldest_recorded_order_at'   => null,
-                'latest_recorded_order_at'   => null,
+                'oldest_recorded_order_at'   => $oldestOrderAt?->toIso8601String(),
+                'latest_recorded_order_at'   => $latestOrderAt?->toIso8601String(),
                 'latest_successful_sync_at'  => $latestSyncAt?->toIso8601String(),
-                'has_ingestion_gaps'         => false,
-                'sparse_pre_coverage_orders' => 0,
+                'has_ingestion_gaps'         => $totalOrders > 0,
+                'sparse_pre_coverage_orders' => $totalOrders,
                 'detected_gaps'              => [],
-                'rationale'                  => 'No commerce orders or verified backfill/sync history found; failing closed with 0 verified coverage days.',
+                'rationale'                  => $totalOrders > 0
+                    ? sprintf('Recorded %d commerce order(s) across %d raw days, but no verified source-ingestion or backfill coverage exists; failing closed with 0 verified coverage days.', $totalOrders, $rawSpanDays)
+                    : 'No commerce orders or verified backfill/sync history found; failing closed with 0 verified coverage days.',
             ];
         }
 
@@ -293,14 +314,25 @@ class HistoricalCoverageEvaluator
             }
         }
 
+        $activeIngestionInterval = end($mergedVerifiedIntervals);
         $verifiedStartAt = Carbon::parse($dailyBuckets[$contiguousStartIdx]->min_ts)->utc();
 
-        // Extend coverage start earlier if a verified backfill/sync interval overlaps or immediately connects to $verifiedStartAt
-        foreach ($mergedVerifiedIntervals as $iv) {
-            if ($iv['end']->greaterThanOrEqualTo($verifiedStartAt->copy()->subDays(self::DEFAULT_SYNC_BRIDGE_TOLERANCE_DAYS))
-                && $iv['start']->lessThan($verifiedStartAt)) {
-                $verifiedStartAt = $iv['start']->copy();
-            }
+        // Anchor coverage start strictly inside the active verified source-ingestion interval
+        // (never allow unverified pre-ingestion order density to extend verified history).
+        if ($verifiedStartAt->lessThan($activeIngestionInterval['start'])) {
+            $verifiedStartAt = $activeIngestionInterval['start']->copy();
+        } elseif ($activeIngestionInterval['end']->greaterThanOrEqualTo($verifiedStartAt->copy()->subDays(self::DEFAULT_SYNC_BRIDGE_TOLERANCE_DAYS))
+            && $activeIngestionInterval['start']->lessThan($verifiedStartAt)) {
+            $verifiedStartAt = $activeIngestionInterval['start']->copy();
+        }
+
+        // Clamp coverage end to the verified ingestion window (bounded by $cutoff)
+        $coverageEndAt = $activeIngestionInterval['end']->copy();
+        if ($latestSyncWindowEnd && $latestSyncWindowEnd->lessThanOrEqualTo($cutoff) && $latestSyncWindowEnd->greaterThan($coverageEndAt)) {
+            $coverageEndAt = $latestSyncWindowEnd->copy();
+        }
+        if ($verifiedStartAt->greaterThan($coverageEndAt)) {
+            $verifiedStartAt = $coverageEndAt->copy();
         }
 
         $sparsePreCoverageOrders = (int) CommerceOrder::where('client_id', $client->id)
@@ -310,9 +342,9 @@ class HistoricalCoverageEvaluator
         $hasGaps = $sparsePreCoverageOrders > 0 || ! empty($detectedGaps);
         $verifiedDays = max(0, (int) $verifiedStartAt->diffInDays($coverageEndAt));
         $status = $hasGaps ? 'verified_with_pre_coverage_gap' : 'verified_contiguous';
-        $method = ! empty($mergedVerifiedIntervals)
-            ? ($hasGaps ? 'contiguous_order_and_sync_coverage_bounded_by_gap' : 'verified_sync_and_contiguous_orders')
-            : ($hasGaps ? 'contiguous_order_observation_bounded_by_gap' : 'contiguous_order_observation');
+        $method = $hasGaps
+            ? 'verified_source_ingestion_bounded_by_gap'
+            : 'verified_source_ingestion_and_orders';
 
         $rationale = $hasGaps
             ? sprintf(
