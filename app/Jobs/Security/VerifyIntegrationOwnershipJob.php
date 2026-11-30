@@ -67,7 +67,7 @@ class VerifyIntegrationOwnershipJob implements ShouldQueue
             $latestSync = DB::table('sync_logs')
                 ->where('integration_id', $integration->id)
                 ->orderByDesc('id')
-                ->first(['id', 'status', 'started_at', 'completed_at', 'records_synced']);
+                ->first(['id', 'status', 'started_at', 'completed_at']);
 
             $rows[] = [
                 'integration_id'         => $integration->id,

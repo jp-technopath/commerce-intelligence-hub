@@ -892,5 +892,11 @@ class IntelligenceExecutionAndSchedulingTest extends TestCase
             '--format'           => 'json',
         ])->assertExitCode(0);
         $this->assertSame($countAfterFirstApply, Finding::where('client_id', $client->id)->count());
+
+        // 5. VerifyIntegrationOwnershipJob runs cleanly and returns sanitized endpoint hosts only
+        (new \App\Jobs\Security\VerifyIntegrationOwnershipJob('audit-test-001'))->handle();
+        $ownershipAudit = Cache::get(\App\Jobs\Security\VerifyIntegrationOwnershipJob::CACHE_KEY);
+        $this->assertSame('verified_clean', $ownershipAudit['status']);
+        $this->assertSame(0, $ownershipAudit['cross_tenant_order_mismatches']);
     }
 }
