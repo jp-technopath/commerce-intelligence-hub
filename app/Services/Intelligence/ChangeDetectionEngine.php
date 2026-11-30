@@ -10,6 +10,8 @@ use App\Models\Client;
 use App\Models\ClientFindingConfiguration;
 use App\Models\CommerceMetric;
 use App\Models\Finding;
+use App\Models\Integration;
+use App\Models\SyncLog;
 use App\Services\Intelligence\DataQualification\DataQualificationService;
 use App\Services\Intelligence\FindingMetricRegistry;
 use App\Services\Intelligence\FindingTypeRegistry;
@@ -184,86 +186,116 @@ class ChangeDetectionEngine
                 }
 
                 // 2. Evaluate Storewide Technical Script Errors (Clarity normalized against monitored sessions)
-                $behCurrStart = $now->copy()->subDays(3)->startOfDay();
-                $behCurrEnd = $now->copy()->subDay()->endOfDay();
-                $behCurrRows = BehavioralMetric::where('client_id', $client->id)
-                    ->whereBetween('date', [$behCurrStart->toDateString(), $behCurrEnd->toDateString()])
-                    ->get();
-                $scriptErrors = (int) $behCurrRows->sum('script_errors');
-                $clarityTraffic = (int) $behCurrRows->sum('traffic');
-                $errorRate = $clarityTraffic > 0 ? $scriptErrors / $clarityTraffic : 0.0;
+                $maxBehDate = BehavioralMetric::where('client_id', $client->id)
+                    ->where('date', '<=', $now->copy()->subDay()->toDateString())
+                    ->max('date');
 
-                $behPrevStart = $now->copy()->subDays(6)->startOfDay();
-                $behPrevEnd = $now->copy()->subDays(4)->endOfDay();
-                $behPrevRows = BehavioralMetric::where('client_id', $client->id)
-                    ->whereBetween('date', [$behPrevStart->toDateString(), $behPrevEnd->toDateString()])
-                    ->get();
-                $priorErrors = (int) $behPrevRows->sum('script_errors');
-                $priorTraffic = (int) $behPrevRows->sum('traffic');
-                $priorRate = $priorTraffic > 0 ? $priorErrors / $priorTraffic : 0.0;
+                $clarityIntegration = Integration::where('client_id', $client->id)
+                    ->where('integration_type', 'clarity')
+                    ->where('status', 'active')
+                    ->first();
+                $latestClaritySync = $clarityIntegration
+                    ? SyncLog::where('integration_id', $clarityIntegration->id)->orderByDesc('id')->first()
+                    : null;
+                $latestClaritySyncStatus = $latestClaritySync
+                    ? (is_object($latestClaritySync->status) ? $latestClaritySync->status->value : (string) $latestClaritySync->status)
+                    : null;
+                $latestClaritySyncFailed = $latestClaritySyncStatus === 'failed';
 
-                $errorRateIncrease = $priorRate > 0 ? round((($errorRate - $priorRate) / $priorRate) * 100, 1) : null;
-
-                if ($clarityTraffic <= 0) {
+                $behMaxCarbon = $maxBehDate ? Carbon::parse($maxBehDate) : null;
+                if (! $behMaxCarbon || $behMaxCarbon->lt($now->copy()->subDays(7)->startOfDay())) {
                     $builtinStats['technical.script_error']['status'] = 'skipped';
-                    $builtinStats['technical.script_error']['skip_reason'] = 'no_clarity_traffic_in_window';
-                }
+                    $builtinStats['technical.script_error']['skip_reason'] = $latestClaritySyncFailed
+                        ? 'clarity_sync_failed_no_recent_telemetry'
+                        : 'no_clarity_traffic_in_window';
+                } else {
+                    $behCurrEnd = $behMaxCarbon->copy()->endOfDay();
+                    $behCurrStart = $behCurrEnd->copy()->subDays(2)->startOfDay();
+                    $behCurrRows = BehavioralMetric::where('client_id', $client->id)
+                        ->whereBetween('date', [$behCurrStart->toDateString(), $behCurrEnd->toDateString()])
+                        ->get();
+                    $scriptErrors = (int) $behCurrRows->sum('script_errors');
+                    $clarityTraffic = (int) $behCurrRows->sum('traffic');
+                    $errorRate = $clarityTraffic > 0 ? $scriptErrors / $clarityTraffic : 0.0;
 
-                if ($scriptErrors > 0 && $clarityTraffic > 0 && (($errorRateIncrease !== null && $errorRateIncrease >= 50.0) || $errorRate >= 1.0)) {
-                    $builtinStats['technical.script_error']['qualifying'] = 1;
-                    $title = ($errorRateIncrease !== null && $errorRateIncrease > 0)
-                        ? sprintf('Storewide JavaScript error rate increased (+%.1f%% per monitored session)', $errorRateIncrease)
-                        : sprintf('Elevated storewide JavaScript error rate (%.2f errors per monitored session)', $errorRate);
+                    $behPrevEnd = $behCurrStart->copy()->subDay()->endOfDay();
+                    $behPrevStart = $behPrevEnd->copy()->subDays(2)->startOfDay();
+                    $behPrevRows = BehavioralMetric::where('client_id', $client->id)
+                        ->whereBetween('date', [$behPrevStart->toDateString(), $behPrevEnd->toDateString()])
+                        ->get();
+                    $priorErrors = (int) $behPrevRows->sum('script_errors');
+                    $priorTraffic = (int) $behPrevRows->sum('traffic');
+                    $priorRate = $priorTraffic > 0 ? $priorErrors / $priorTraffic : 0.0;
 
-                    $evidence = [
-                        'error_count'            => $scriptErrors,
-                        'monitored_sessions'     => $clarityTraffic,
-                        'clarity_sessions'       => $clarityTraffic,
-                        'errors_per_session'     => round($errorRate, 4),
-                        'prior_error_count'      => $priorErrors,
-                        'prior_sessions'         => $priorTraffic,
-                        'prior_errors_per_session' => round($priorRate, 4),
-                        'rate_change_pct'        => $errorRateIncrease,
-                        'scope_granularity'      => 'sitewide',
-                        'source_window_start'    => $behCurrStart->toDateString(),
-                        'source_window_end'      => $behCurrEnd->toDateString(),
-                        'evaluated_at'           => $now->toIso8601String(),
-                        'sources'                => ['clarity'],
-                    ];
+                    $errorRateIncrease = $priorRate > 0 ? round((($errorRate - $priorRate) / $priorRate) * 100, 1) : null;
 
-                    // Never extrapolate single-day affected session % across multi-day windows
-                    if ($behCurrRows->count() === 1) {
-                        $row = $behCurrRows->first();
-                        $rowMeta = is_array($row->metadata_json) ? $row->metadata_json : [];
-                        if (($rowMeta['num_of_days'] ?? 1) === 1 && isset($rowMeta['metrics']['ScriptErrorCount']['pct'])) {
-                            $pct = (float) $rowMeta['metrics']['ScriptErrorCount']['pct'];
-                            $evidence['affected_session_pct'] = round($pct, 2);
-                            $evidence['estimated_affected_sessions'] = (int) round($clarityTraffic * ($pct / 100));
+                    $hasOpenScriptFinding = Finding::where('client_id', $client->id)
+                        ->openForDeduplication()
+                        ->where('finding_type', 'technical.script_error')
+                        ->exists();
+
+                    if ($clarityTraffic <= 0) {
+                        $builtinStats['technical.script_error']['status'] = 'skipped';
+                        $builtinStats['technical.script_error']['skip_reason'] = 'no_clarity_traffic_in_window';
+                    } elseif ($latestClaritySyncFailed && $behMaxCarbon->lt($now->copy()->subDay()->startOfDay()) && ! $hasOpenScriptFinding) {
+                        $builtinStats['technical.script_error']['status'] = 'skipped';
+                        $builtinStats['technical.script_error']['skip_reason'] = 'clarity_sync_failed_stale_window';
+                    } elseif ($scriptErrors > 0 && (($errorRateIncrease !== null && $errorRateIncrease >= 50.0) || $errorRate >= 1.0)) {
+                        $builtinStats['technical.script_error']['qualifying'] = 1;
+                        $title = ($errorRateIncrease !== null && $errorRateIncrease > 0)
+                            ? sprintf('Storewide JavaScript error rate increased (+%.1f%% per monitored session)', $errorRateIncrease)
+                            : sprintf('Elevated storewide JavaScript error rate (%.2f errors per monitored session)', $errorRate);
+
+                        $evidence = [
+                            'error_count'              => $scriptErrors,
+                            'monitored_sessions'       => $clarityTraffic,
+                            'clarity_sessions'         => $clarityTraffic,
+                            'errors_per_session'       => round($errorRate, 4),
+                            'prior_error_count'        => $priorErrors,
+                            'prior_sessions'           => $priorTraffic,
+                            'prior_errors_per_session' => round($priorRate, 4),
+                            'rate_change_pct'          => $errorRateIncrease,
+                            'scope_granularity'        => 'sitewide',
+                            'source_window_start'      => $behCurrStart->toDateString(),
+                            'source_window_end'        => $behCurrEnd->toDateString(),
+                            'evaluated_at'             => $now->toIso8601String(),
+                            'sources'                  => ['clarity'],
+                        ];
+
+                        // Never extrapolate single-day affected session % across multi-day windows
+                        if ($behCurrRows->count() === 1) {
+                            $row = $behCurrRows->first();
+                            $rowMeta = is_array($row->metadata_json) ? $row->metadata_json : [];
+                            if (($rowMeta['num_of_days'] ?? 1) === 1 && isset($rowMeta['metrics']['ScriptErrorCount']['pct'])) {
+                                $pct = (float) $rowMeta['metrics']['ScriptErrorCount']['pct'];
+                                $evidence['affected_session_pct'] = round($pct, 2);
+                                $evidence['estimated_affected_sessions'] = (int) round($clarityTraffic * ($pct / 100));
+                            }
+                        } else {
+                            $dailyPcts = $behCurrRows
+                                ->map(fn ($r) => ($r->metadata_json['num_of_days'] ?? 1) === 1 ? ($r->metadata_json['metrics']['ScriptErrorCount']['pct'] ?? null) : null)
+                                ->filter(fn ($v) => $v !== null)
+                                ->values();
+                            if ($dailyPcts->isNotEmpty()) {
+                                $evidence['daily_affected_session_pct_range'] = [
+                                    round((float) $dailyPcts->min(), 2),
+                                    round((float) $dailyPcts->max(), 2),
+                                ];
+                            }
                         }
-                    } else {
-                        $dailyPcts = $behCurrRows
-                            ->map(fn ($r) => ($r->metadata_json['num_of_days'] ?? 1) === 1 ? ($r->metadata_json['metrics']['ScriptErrorCount']['pct'] ?? null) : null)
-                            ->filter(fn ($v) => $v !== null)
-                            ->values();
-                        if ($dailyPcts->isNotEmpty()) {
-                            $evidence['daily_affected_session_pct_range'] = [
-                                round((float) $dailyPcts->min(), 2),
-                                round((float) $dailyPcts->max(), 2),
-                            ];
-                        }
+
+                        $candidateSignals[] = [
+                            'family'         => 'technical.script_error',
+                            'scope_type'     => 'sitewide',
+                            'scope_target'   => 'clarity_script_errors',
+                            'metric'         => 'script_errors_per_session',
+                            'title'          => $title,
+                            'current_value'  => round($errorRate, 4),
+                            'previous_value' => round($priorRate, 4),
+                            'detected_at'    => $now->toDateTimeString(),
+                            'evidence'       => $evidence,
+                        ];
                     }
-
-                    $candidateSignals[] = [
-                        'family'         => 'technical.script_error',
-                        'scope_type'     => 'sitewide',
-                        'scope_target'   => 'clarity_script_errors',
-                        'metric'         => 'script_errors_per_session',
-                        'title'          => $title,
-                        'current_value'  => round($errorRate, 4),
-                        'previous_value' => round($priorRate, 4),
-                        'detected_at'    => $now->toDateTimeString(),
-                        'evidence'       => $evidence,
-                    ];
                 }
 
                 // 3. Evaluate Direct Traffic Volume Surge strictly from tenant GA4 source_breakdown_json
@@ -421,10 +453,24 @@ class ChangeDetectionEngine
                                 ?? null;
                             $newWindowEnd = $primaryEvidence['source_window_end'] ?? null;
 
-                            // Only advance last_observed_at when refreshed source evidence covers a strictly newer window
+                            // Only advance last_observed_at, title, evidence, or history when refreshed source evidence covers a strictly newer window
                             $isNewerWindow = $newWindowEnd && (! $oldWindowEnd || strcmp($newWindowEnd, $oldWindowEnd) > 0);
+                            if (! $isNewerWindow) {
+                                $existing->update([
+                                    'finding_pillar' => $existing->finding_pillar?->value ?? $classification['pillar_value'],
+                                    'metadata_json'  => array_merge($oldMeta, [
+                                        'base_scope_key' => $baseScopeKey,
+                                        'evaluated_at'   => $now->toIso8601String(),
+                                    ]),
+                                ]);
+                                if (isset($builtinStats[$incident['family']])) {
+                                    $builtinStats[$incident['family']]['updated']++;
+                                }
+                                return;
+                            }
+
                             $history = is_array($oldMeta['observation_history'] ?? null) ? $oldMeta['observation_history'] : [];
-                            if ($isNewerWindow && $oldWindowEnd) {
+                            if ($oldWindowEnd) {
                                 $history[] = [
                                     'observed_at'         => $oldWindowEnd ?? $existing->detected_at?->toIso8601String(),
                                     'source_window_start' => $existing->evidence_json['source_window_start'] ?? ($oldMeta['source_window_start'] ?? null),

@@ -10,6 +10,7 @@ use App\Models\CommerceCustomerPurchaseFact;
 use App\Services\Intelligence\Contracts\OpportunityDetectorInterface;
 use App\Services\Intelligence\CustomerPurchaseAnalysisService;
 use App\Services\Intelligence\DTOs\OpportunityFindingData;
+use App\Support\CommerceCurrency;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -126,6 +127,8 @@ class ReplenishmentCadenceDetector implements OpportunityDetectorInterface
                 default            => 0.50,
             };
 
+            $currency = CommerceCurrency::resolveForClient($client->id);
+            $sym = CommerceCurrency::symbol($currency);
             $aov = $profile['historical_aov'];
             $lifetimeSpend = $profile['lifetime_spend'];
             $accountShortHash = substr($fact->customer_identity_hash, 0, 8);
@@ -140,7 +143,7 @@ class ReplenishmentCadenceDetector implements OpportunityDetectorInterface
             ));
 
             $title = "Recurring Reorder Cadence Opportunity: {$accountLabel} ({$statusText})";
-            $description = "Account {$accountLabel} is a regular repeat buyer (median order-header interval: {$medianInterval}d, cv: {$cadence['variance_cv']}). Last ordered {$daysSinceLastOrder} days ago. Order-header cadence indicates an expected reorder window at historical AOV of \${$aov} (product-level consumption not verified).";
+            $description = "Account {$accountLabel} is a regular repeat buyer (median order-header interval: {$medianInterval}d, cv: {$cadence['variance_cv']}). Last ordered {$daysSinceLastOrder} days ago. Order-header cadence indicates an expected reorder window at historical AOV of {$sym}{$aov} (product-level consumption not verified).";
 
             $action = "Trigger timely account reorder check-in or reminder aligned with this buyer's recurring order interval; review past order history before referencing specific products.";
 
@@ -161,6 +164,7 @@ class ReplenishmentCadenceDetector implements OpportunityDetectorInterface
                 impactNature: 'historical_reorder_value',
                 impactAssumptions: [
                     'model_type'                  => 'historical_reorder_value',
+                    'currency'                    => $currency,
                     'cadence_basis'               => 'account_level_order_headers',
                     'has_product_level_evidence'  => false,
                     'detector_version'            => self::VERSION,
@@ -177,10 +181,11 @@ class ReplenishmentCadenceDetector implements OpportunityDetectorInterface
                     'lag_window_days'             => $lagWindowDays,
                     'is_guaranteed'               => false,
                     'is_incremental_pipeline'     => false,
-                    'explanation'                 => "Opportunity models timely account-level reorder based on recurring order-header purchasing intervals at verified historical AOV of \${$aov} (product-level SKU consumption not verified).",
+                    'explanation'                 => "Opportunity models timely account-level reorder based on recurring order-header purchasing intervals at verified historical AOV of {$sym}{$aov} (product-level SKU consumption not verified).",
                 ],
                 evidence: [
                     'detector_version'           => self::VERSION,
+                    'currency'                   => $currency,
                     'evaluated_at'               => $referenceDate->toIso8601String(),
                     'cadence_basis'              => 'account_level_order_headers',
                     'has_product_level_evidence' => false,

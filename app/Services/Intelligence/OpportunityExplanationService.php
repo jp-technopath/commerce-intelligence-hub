@@ -10,6 +10,7 @@ use App\Services\Intelligence\Detectors\AccountContractionDetector;
 use App\Services\Intelligence\Detectors\B2bAccountReactivationDetector;
 use App\Services\Intelligence\Detectors\LongTermWinbackDetector;
 use App\Services\Intelligence\Detectors\ReplenishmentCadenceDetector;
+use App\Support\CommerceCurrency;
 use Carbon\Carbon;
 use Illuminate\Support\Str;
 
@@ -123,6 +124,9 @@ class OpportunityExplanationService
                 : $this->explainOperationalOrDiagnostic($finding, $evidence, $revalidation),
         };
 
+        $currency = CommerceCurrency::resolveForClient($finding->client_id, $evidence);
+        $currencySymbol = CommerceCurrency::symbol($currency);
+
         if ($isAccountOpportunity) {
             $res['is_account_opportunity'] = true;
             $res['requires_revalidation'] = $revalidation['requires_revalidation'];
@@ -138,6 +142,9 @@ class OpportunityExplanationService
         } else {
             $res['is_account_opportunity'] = false;
         }
+
+        $res['currency'] = $currency;
+        $res['currency_symbol'] = $currencySymbol;
 
         return $res;
     }
@@ -383,19 +390,22 @@ class OpportunityExplanationService
             }
         }
 
+        $currency = CommerceCurrency::resolveForClient($finding->client_id, $evidence);
+        $sym = CommerceCurrency::symbol($currency);
+
         // 1. One concise, mathematically consistent explanation of the business issue
         $revalNotice = $requiresRevalidation ? " [Revalidation Required: {$revalidationReason}]" : '';
         $lastPurchaseClause = $lastOrderDateFormatted
-            ? (' (last qualifying purchase ' . $lastOrderDateFormatted . ($lastOrderAmount !== null ? (', $' . number_format($lastOrderAmount, 2)) : '') . ')')
+            ? (' (last qualifying purchase ' . $lastOrderDateFormatted . ($lastOrderAmount !== null ? (", {$sym}" . number_format($lastOrderAmount, 2)) : '') . ')')
             : '';
         $intervalClause = $intervalDeviationRatio !== null
             ? " ({$intervalDeviationRatio}x its typical {$medianInterval}-day purchasing interval)"
             : '';
         $preDormancyClause = ($preDormancy12mSpend !== null && $preDormancy12mSpend > 0 && $preDormancy12mOrders !== null)
-            ? (' Pre-dormancy 12-month spend totaled $' . number_format($preDormancy12mSpend, 2) . " across {$preDormancy12mOrders} " . Str::plural('order', $preDormancy12mOrders) . '.')
+            ? (" Pre-dormancy 12-month spend totaled {$sym}" . number_format($preDormancy12mSpend, 2) . " across {$preDormancy12mOrders} " . Str::plural('order', $preDormancy12mOrders) . '.')
             : '';
 
-        $explanation = "{$customerName} has been inactive for {$daysInactive} days{$lastPurchaseClause}, exceeding its effective {$authoritativeThreshold}-day Winback threshold by {$overdueDays} days{$intervalClause}. Prior history reflects {$episodes} purchasing episodes totaling $" . number_format($lifetimeSpend, 2) . " in lifetime spend.{$preDormancyClause}{$revalNotice}";
+        $explanation = "{$customerName} has been inactive for {$daysInactive} days{$lastPurchaseClause}, exceeding its effective {$authoritativeThreshold}-day Winback threshold by {$overdueDays} days{$intervalClause}. Prior history reflects {$episodes} purchasing episodes totaling {$sym}" . number_format($lifetimeSpend, 2) . " in lifetime spend.{$preDormancyClause}{$revalNotice}";
 
         // 2. Three meaningful supporting metrics
         $supportingMetrics = [
@@ -413,10 +423,10 @@ class OpportunityExplanationService
             ],
             [
                 'label'   => 'Commercial Scale',
-                'value'   => "{$episodes} episodes · $" . number_format($benchmark, 2),
+                'value'   => "{$episodes} episodes · {$sym}" . number_format($benchmark, 2),
                 'subtext' => ($preDormancy12mSpend !== null && $preDormancy12mSpend > 0
-                    ? ('$' . number_format($preDormancy12mSpend, 2) . ' in final 12m · ')
-                    : '') . '$' . number_format($lifetimeSpend, 2) . ' lifetime',
+                    ? ($sym . number_format($preDormancy12mSpend, 2) . ' in final 12m · ')
+                    : '') . $sym . number_format($lifetimeSpend, 2) . ' lifetime',
                 'color'   => 'primary',
             ],
         ];
@@ -424,14 +434,14 @@ class OpportunityExplanationService
         // 3. Evidence-grounded recommended action enriching contact verification with order-header patterns
         $commercialAngleParts = [];
         if ($lastOrderDateFormatted && $lastOrderAmount !== null) {
-            $commercialAngleParts[] = "reference last order of $" . number_format($lastOrderAmount, 2) . " on {$lastOrderDateFormatted}";
+            $commercialAngleParts[] = "reference last order of {$sym}" . number_format($lastOrderAmount, 2) . " on {$lastOrderDateFormatted}";
         } elseif ($lastOrderDateFormatted) {
             $commercialAngleParts[] = "reference last order on {$lastOrderDateFormatted}";
         }
         if ($preDormancy12mSpend !== null && $preDormancy12mSpend > 0 && $preDormancy12mOrders !== null) {
-            $commercialAngleParts[] = "historical {$medianInterval}-day reorder cycle ($" . number_format($preDormancy12mSpend, 2) . " / {$preDormancy12mOrders} orders in final active year)";
+            $commercialAngleParts[] = "historical {$medianInterval}-day reorder cycle ({$sym}" . number_format($preDormancy12mSpend, 2) . " / {$preDormancy12mOrders} orders in final active year)";
         } else {
-            $commercialAngleParts[] = "typical $" . number_format($benchmark, 2) . " episode basket across {$episodes} historical episodes";
+            $commercialAngleParts[] = "typical {$sym}" . number_format($benchmark, 2) . " episode basket across {$episodes} historical episodes";
         }
         if (! empty($peakMonths)) {
             $commercialAngleParts[] = 'prior ordering peaks in ' . implode(' & ', $peakMonths);
@@ -471,11 +481,13 @@ class OpportunityExplanationService
             'peak_ordering_months'        => $peakMonths,
             'order_line_limitation_note'  => 'Order-header telemetry only (dates, frequencies, and spend). SKU/category-level line-item history is not yet synced into Forge.',
             'financial_definitions'       => [
-                'lifetime_spend_definition'    => '$' . number_format($lifetimeSpend, 2) . ': Cumulative customer purchases across all recorded valid orders (scale benchmark, not projected revenue).',
-                'episode_benchmark_definition' => '$' . number_format($benchmark, 2) . ': Average historical order value per purchasing episode, serving as a baseline reference for typical reorders.',
-                'Historical Lifetime Spend'    => '$' . number_format($lifetimeSpend, 2) . ': Cumulative customer purchases across all recorded valid orders (scale benchmark, not projected revenue).',
-                'Episode Benchmark'            => '$' . number_format($benchmark, 2) . ': Average historical order value per purchasing episode, serving as a baseline reference for typical reorders.',
+                'lifetime_spend_definition'    => $sym . number_format($lifetimeSpend, 2) . ': Cumulative customer purchases across all recorded valid orders (scale benchmark, not projected revenue).',
+                'episode_benchmark_definition' => $sym . number_format($benchmark, 2) . ': Average historical order value per purchasing episode, serving as a baseline reference for typical reorders.',
+                'Historical Lifetime Spend'    => $sym . number_format($lifetimeSpend, 2) . ': Cumulative customer purchases across all recorded valid orders (scale benchmark, not projected revenue).',
+                'Episode Benchmark'            => $sym . number_format($benchmark, 2) . ': Average historical order value per purchasing episode, serving as a baseline reference for typical reorders.',
             ],
+            'currency'                    => $currency,
+            'currency_symbol'             => $sym,
             'contact_status'              => $contact['status_label'] ?? $contact['contact_label'],
             'contact_verification'        => $contact['reason'],
             'contact_provenance'          => $contact['provenance'] ?? null,
@@ -524,9 +536,12 @@ class OpportunityExplanationService
         $aov = (float) ($evidence['historical_aov'] ?? $finding->estimated_revenue_impact ?? 0.0);
         $lifetimeSpend = (float) ($evidence['lifetime_net_purchasing_value'] ?? $fact?->lifetime_net_revenue ?? 0.0);
 
+        $currency = CommerceCurrency::resolveForClient($finding->client_id, $evidence);
+        $sym = CommerceCurrency::symbol($currency);
+
         $overdue = isset($evidence['days_overdue']) ? (int) $evidence['days_overdue'] : max(0, $daysInactive - $threshold);
 
-        $explanation = "{$customerName} has been inactive for {$daysInactive} days, exceeding the {$threshold}-day dormancy threshold by {$overdue} days. Account has {$orders} past orders averaging $" . number_format($aov, 2) . " per order.";
+        $explanation = "{$customerName} has been inactive for {$daysInactive} days, exceeding the {$threshold}-day dormancy threshold by {$overdue} days. Account has {$orders} past orders averaging {$sym}" . number_format($aov, 2) . " per order.";
 
         $supportingMetrics = [
             [
@@ -543,8 +558,8 @@ class OpportunityExplanationService
             ],
             [
                 'label'   => 'Order Benchmark',
-                'value'   => "$" . number_format($aov, 2) . " AOV",
-                'subtext' => "$" . number_format($lifetimeSpend, 2) . " lifetime spend",
+                'value'   => $sym . number_format($aov, 2) . " AOV",
+                'subtext' => $sym . number_format($lifetimeSpend, 2) . " lifetime spend",
                 'color'   => 'emerald',
             ],
         ];
@@ -557,11 +572,13 @@ class OpportunityExplanationService
             'outcome_presentation' => $this->buildOutcomePresentation($finding),
             'expandable_details'   => [
                 'opportunity_type'      => 'B2B Account Reactivation',
+                'currency'              => $currency,
+                'currency_symbol'       => $sym,
                 'relationship_tier'     => $evidence['relationship_tier'] ?? 'Standard Account',
                 'cadence_methodology'   => "Dormancy threshold calculated at {$threshold} days based on {$medianInterval}-day median cycle.",
                 'financial_definitions' => [
-                    'Historical Reorder Value' => "$" . number_format($aov, 2) . ": Historical average order value.",
-                    'Lifetime Spend'           => "$" . number_format($lifetimeSpend, 2) . ": Cumulative recorded purchases.",
+                    'Historical Reorder Value' => $sym . number_format($aov, 2) . ": Historical order-value benchmark (not guaranteed revenue).",
+                    'Lifetime Spend'           => $sym . number_format($lifetimeSpend, 2) . ": Cumulative recorded purchases.",
                 ],
                 'contact_status'        => $contact['status_label'] ?? $contact['contact_label'],
                 'contact_verification'  => $contact['reason'],
@@ -611,15 +628,18 @@ class OpportunityExplanationService
             $timingMetricValue = "+{$daysOverdue}d overdue";
         }
 
+        $currency = CommerceCurrency::resolveForClient($finding->client_id, $evidence);
+        $sym = CommerceCurrency::symbol($currency);
+
         if ($hasProductEvidence) {
             $opportunityType = 'Verified Product Replenishment';
             $relationshipTier = 'Recurring Product Replenishment Buyer';
-            $explanation = "{$customerName} is {$timingPhrase} verified product replenishment cycle (last ordered {$daysSince} days ago). Historical reorders average $" . number_format($aov, 2) . ".";
+            $explanation = "{$customerName} is {$timingPhrase} verified product replenishment cycle (last ordered {$daysSince} days ago). Historical reorders average {$sym}" . number_format($aov, 2) . ".";
             $methodology = "Regularity confirmed via product-level SKU history and low purchasing variance (cv: {$cv} <= 0.50) with {$cadenceDays}-day median interval.";
         } else {
             $opportunityType = 'Recurring Account Reorder Cadence';
             $relationshipTier = 'Regular Repeat Buyer (Account-Level Order Cadence)';
-            $explanation = "{$customerName} is {$timingPhrase} account-level order cadence (last ordered {$daysSince} days ago; product-level SKU replenishment not verified). Historical reorders average $" . number_format($aov, 2) . ".";
+            $explanation = "{$customerName} is {$timingPhrase} account-level order cadence (last ordered {$daysSince} days ago; product-level SKU replenishment not verified). Historical reorders average {$sym}" . number_format($aov, 2) . ".";
             $methodology = "Account-level cadence confirmed from order-header intervals (cv: {$cv} <= 0.50, {$cadenceDays}-day median); does not assert specific product SKU depletion.";
         }
 
@@ -638,7 +658,7 @@ class OpportunityExplanationService
             ],
             [
                 'label'   => 'Expected Reorder',
-                'value'   => "$" . number_format($aov, 2) . " AOV",
+                'value'   => $sym . number_format($aov, 2) . " AOV",
                 'subtext' => "Across {$orders} repeat orders",
                 'color'   => 'emerald',
             ],
@@ -652,12 +672,14 @@ class OpportunityExplanationService
             'outcome_presentation' => $this->buildOutcomePresentation($finding),
             'expandable_details'   => [
                 'opportunity_type'           => $opportunityType,
+                'currency'                   => $currency,
+                'currency_symbol'            => $sym,
                 'relationship_tier'          => $relationshipTier,
                 'cadence_basis'              => $hasProductEvidence ? 'verified_product_level' : 'account_level_order_headers',
                 'has_product_level_evidence' => $hasProductEvidence,
                 'cadence_methodology'        => $methodology,
                 'financial_definitions' => [
-                    'Historical Reorder Value' => "$" . number_format($aov, 2) . ": Historical average order value based on repeat account order cadence.",
+                    'Historical Reorder Value' => $sym . number_format($aov, 2) . ": Historical order-value benchmark based on repeat account order cadence (not guaranteed revenue).",
                 ],
                 'contact_status'        => $contact['status_label'] ?? $contact['contact_label'],
                 'contact_verification'  => $contact['reason'],
@@ -689,24 +711,27 @@ class OpportunityExplanationService
         $baselineSpend = (float) ($evidence['baseline_spend'] ?? $evidence['baseline_quarterly_spend'] ?? 0.0);
         $evalSpend = (float) ($evidence['eval_spend'] ?? $evidence['current_quarter_spend'] ?? 0.0);
 
-        $explanation = "{$customerName} spending contracted by {$declinePct}% over the trailing 180 days, dropping from a $" . number_format($baselineSpend, 2) . " quarterly baseline to $" . number_format($evalSpend, 2) . " (shortfall of $" . number_format($declineAmount, 2) . ").";
+        $currency = CommerceCurrency::resolveForClient($finding->client_id, $evidence);
+        $sym = CommerceCurrency::symbol($currency);
+
+        $explanation = "{$customerName} spending contracted by {$declinePct}% over the trailing 180 days, dropping from a {$sym}" . number_format($baselineSpend, 2) . " quarterly baseline to {$sym}" . number_format($evalSpend, 2) . " (shortfall of {$sym}" . number_format($declineAmount, 2) . ").";
 
         $supportingMetrics = [
             [
                 'label'   => 'Spending Decline',
-                'value'   => "-$" . number_format($declineAmount, 2),
+                'value'   => "-{$sym}" . number_format($declineAmount, 2),
                 'subtext' => "-{$declinePct}% contraction",
                 'color'   => 'rose',
             ],
             [
                 'label'   => 'Quarterly Baseline',
-                'value'   => "$" . number_format($baselineSpend, 2),
+                'value'   => $sym . number_format($baselineSpend, 2),
                 'subtext' => 'Historical baseline run-rate',
                 'color'   => 'gray',
             ],
             [
                 'label'   => 'Recent Spend',
-                'value'   => "$" . number_format($evalSpend, 2),
+                'value'   => $sym . number_format($evalSpend, 2),
                 'subtext' => 'Contracted quarterly volume',
                 'color'   => 'amber',
             ],
@@ -720,12 +745,14 @@ class OpportunityExplanationService
             'outcome_presentation' => $this->buildOutcomePresentation($finding),
             'expandable_details'   => [
                 'opportunity_type'      => 'Account Contraction Risk',
+                'currency'              => $currency,
+                'currency_symbol'       => $sym,
                 'baseline_spend'        => $baselineSpend,
                 'eval_spend'            => $evalSpend,
                 'decline_amount'        => $declineAmount,
                 'decline_percentage'    => $declinePct,
                 'financial_definitions' => [
-                    'Spending Contraction' => "$" . number_format($declineAmount, 2) . ": Trailing run-rate drop against historical baseline.",
+                    'Spending Contraction' => $sym . number_format($declineAmount, 2) . ": Trailing run-rate drop against historical baseline (observed commercial risk, not guaranteed recovery).",
                 ],
                 'contact_status'        => $contact['status_label'] ?? $contact['contact_label'],
                 'contact_verification'  => $contact['reason'],
@@ -877,20 +904,22 @@ class OpportunityExplanationService
                 ['label' => 'Responsible Team', 'value' => $targetTeamLabel, 'subtext' => 'Remediation owner', 'color' => 'primary'],
             ];
         } elseif ($isCampaignTagging) {
+            $currency = CommerceCurrency::resolveForClient($finding->client_id, $evidence);
+            $sym = CommerceCurrency::symbol($currency);
             $klaviyoRev = (float) ($evidence['klaviyo_revenue'] ?? $metadata['primary_signal']['evidence']['klaviyo_revenue'] ?? 0.0);
             $ga4EmailRev = (float) ($evidence['ga4_email_revenue'] ?? $metadata['primary_signal']['evidence']['ga4_email_revenue'] ?? 0.0);
             $issue = $evidence['issue'] ?? $metadata['primary_signal']['evidence']['issue'] ?? 'Email attribution discrepancy';
 
-            $primaryMetricValue = '$' . number_format($klaviyoRev, 2);
+            $primaryMetricValue = $sym . number_format($klaviyoRev, 2);
             $primaryMetricLabel = 'Klaviyo Attributed Revenue';
 
-            $confirmedObservation = "Email platform attributed $" . number_format($klaviyoRev, 2) . " in revenue while GA4 Email channel recorded $" . number_format($ga4EmailRev, 2) . ". Campaign link UTM parameters have not been directly inspected.";
+            $confirmedObservation = "Email platform attributed {$sym}" . number_format($klaviyoRev, 2) . " in revenue while GA4 Email channel recorded {$sym}" . number_format($ga4EmailRev, 2) . ". Campaign link UTM parameters have not been directly inspected.";
             $possibleImplication = "Attribution model differences (including open/click windows vs GA4 session-click attribution) or un-tagged links can cause GA4 to omit email credit. This reflects reporting attribution differences, not lost sales.";
             $recommendedAction = "Task {$targetTeamLabel} with reviewing Klaviyo attribution windows, verifying campaign link UTM tagging, and reconciling email reporting against GA4.";
 
             $supportingMetrics = [
-                ['label' => 'Klaviyo Attributed Rev', 'value' => '$' . number_format($klaviyoRev, 2), 'subtext' => 'Platform attributed revenue (not ad spend)', 'color' => 'blue'],
-                ['label' => 'GA4 Email Revenue', 'value' => '$' . number_format($ga4EmailRev, 2), 'subtext' => 'GA4 session-attributed email channel', 'color' => 'gray'],
+                ['label' => 'Klaviyo Attributed Rev', 'value' => $sym . number_format($klaviyoRev, 2), 'subtext' => 'Platform attributed revenue (not ad spend)', 'color' => 'blue'],
+                ['label' => 'GA4 Email Revenue', 'value' => $sym . number_format($ga4EmailRev, 2), 'subtext' => 'GA4 session-attributed email channel', 'color' => 'gray'],
                 ['label' => 'Classification', 'value' => 'Attribution Variance', 'subtext' => 'Reporting alignment (not lost sales)', 'color' => 'amber'],
                 ['label' => 'Responsible Team', 'value' => $targetTeamLabel, 'subtext' => 'Configuration owner', 'color' => 'primary'],
             ];
@@ -977,7 +1006,7 @@ class OpportunityExplanationService
                     ['label' => 'Observed CVR', 'value' => number_format($currentCvr, 2) . '%', 'subtext' => "Trailing {$period}-day GA4 rate", 'color' => 'rose'],
                     ['label' => 'Rate Delta', 'value' => number_format($diffPct, 1) . '%', 'subtext' => 'Period change', 'color' => 'rose'],
                     ($revImpact > 0
-                        ? ['label' => 'Modeled Impact', 'value' => '$' . number_format($revImpact, 2), 'subtext' => 'Estimated impact', 'color' => 'amber']
+                        ? ['label' => 'Modeled Impact', 'value' => CommerceCurrency::format((float) $revImpact, CommerceCurrency::resolveForClient($finding->client_id, $evidence)), 'subtext' => 'Estimated impact', 'color' => 'amber']
                         : ['label' => 'Impact Modeling', 'value' => 'Volatile Traffic', 'subtext' => 'Excluded to prevent distortion', 'color' => 'gray']),
                     ['label' => 'Responsible Team', 'value' => $targetTeamLabel, 'subtext' => 'Diagnostic owner', 'color' => 'primary'],
                 ];
@@ -991,6 +1020,7 @@ class OpportunityExplanationService
                 : (is_array($metadata['klaviyo_diagnostics'] ?? null) ? $metadata['klaviyo_diagnostics'] : []);
 
             $isKlaviyo = str_contains($type, 'klaviyo') || str_contains($ruleKey, 'klaviyo') || ! empty($klaviyoDiag);
+            $sym = CommerceCurrency::symbol(CommerceCurrency::resolveForClient($finding->client_id, $evidence));
 
             if ($isKlaviyo) {
                 $klaviyoRev = (float) ($klaviyoDiag['klaviyo_attributed_revenue'] ?? $metadata['metric_b']['value'] ?? 0.0);
@@ -1001,21 +1031,21 @@ class OpportunityExplanationService
                 $zeroClickShare = isset($klaviyoDiag['zero_click_share_pct']) ? (float) $klaviyoDiag['zero_click_share_pct'] : null;
                 $clickedRev = isset($klaviyoDiag['clicked_revenue']) ? (float) $klaviyoDiag['clicked_revenue'] : null;
 
-                $primaryMetricValue = '$' . number_format($diffAmount, 2) . ' Variance';
+                $primaryMetricValue = $sym . number_format($diffAmount, 2) . ' Variance';
                 $primaryMetricLabel = 'GA4 vs Klaviyo Attribution Discrepancy';
 
                 $zeroClickClause = ($zeroClickRev !== null && $zeroClickShare > 0)
-                    ? (" $" . number_format($zeroClickRev, 2) . " ({$zeroClickShare}%) occurred on zero-click email metrics, which is consistent with Klaviyo open/attribution-window differences relative to GA4 session-click attribution (not proof of individual view-through conversions; link UTMs were not directly inspected).")
+                    ? (" {$sym}" . number_format($zeroClickRev, 2) . " ({$zeroClickShare}%) occurred on zero-click email metrics, which is consistent with Klaviyo open/attribution-window differences relative to GA4 session-click attribution (not proof of individual view-through conversions; link UTMs were not directly inspected).")
                     : ' Campaign link UTMs were not directly inspected; differences reflect cross-platform attribution models and windows.';
 
-                $confirmedObservation = "Klaviyo attributed $" . number_format($klaviyoRev, 2) . " in email revenue vs $" . number_format($ga4EmailRev, 2) . " recorded under GA4 Email ({$diffPct}% reporting discrepancy).{$zeroClickClause}";
+                $confirmedObservation = "Klaviyo attributed {$sym}" . number_format($klaviyoRev, 2) . " in email revenue vs {$sym}" . number_format($ga4EmailRev, 2) . " recorded under GA4 Email ({$diffPct}% reporting discrepancy).{$zeroClickClause}";
                 $possibleImplication = "Reporting variance reflects differing attribution models and windows across Klaviyo and GA4, not lost or recoverable sales.";
-                $recommendedAction = "Task {$targetTeamLabel} with documenting Klaviyo open/click attribution windows, auditing outbound campaign/flow UTMs ($" . number_format($clickedRev ?? 0.0, 2) . " on clicked dates), and aligning reporting definitions.";
+                $recommendedAction = "Task {$targetTeamLabel} with documenting Klaviyo open/click attribution windows, auditing outbound campaign/flow UTMs ({$sym}" . number_format($clickedRev ?? 0.0, 2) . " on clicked dates), and aligning reporting definitions.";
 
                 $supportingMetrics = [
-                    ['label' => 'Klaviyo Attributed Rev', 'value' => '$' . number_format($klaviyoRev, 2), 'subtext' => 'Email platform attributed revenue (not ad spend)', 'color' => 'blue'],
-                    ['label' => 'GA4 Email Revenue', 'value' => '$' . number_format($ga4EmailRev, 2), 'subtext' => 'Discrepancy: $' . number_format($diffAmount, 2) . " ({$diffPct}%)", 'color' => 'amber'],
-                    ['label' => 'Zero-Click Share', 'value' => $zeroClickShare !== null ? "{$zeroClickShare}%" : 'Model Diff', 'subtext' => $zeroClickRev !== null ? ('$' . number_format($zeroClickRev, 2) . ' on 0-click rows') : 'Not lost revenue', 'color' => 'gray'],
+                    ['label' => 'Klaviyo Attributed Rev', 'value' => $sym . number_format($klaviyoRev, 2), 'subtext' => 'Email platform attributed revenue (not ad spend)', 'color' => 'blue'],
+                    ['label' => 'GA4 Email Revenue', 'value' => $sym . number_format($ga4EmailRev, 2), 'subtext' => "Discrepancy: {$sym}" . number_format($diffAmount, 2) . " ({$diffPct}%)", 'color' => 'amber'],
+                    ['label' => 'Zero-Click Share', 'value' => $zeroClickShare !== null ? "{$zeroClickShare}%" : 'Model Diff', 'subtext' => $zeroClickRev !== null ? ($sym . number_format($zeroClickRev, 2) . ' on 0-click rows') : 'Not lost revenue', 'color' => 'gray'],
                     ['label' => 'Responsible Team', 'value' => $targetTeamLabel, 'subtext' => 'Alignment owner', 'color' => 'primary'],
                 ];
             } else {
@@ -1030,15 +1060,15 @@ class OpportunityExplanationService
                 $missingInGa4 = $recon['missing_in_ga4_count'] ?? $evidence['missing_in_ga4_count'] ?? null;
 
                 $primaryMetricValue = $diffAmount > 0
-                    ? ('$' . number_format($diffAmount, 2) . ' Variance')
+                    ? ($sym . number_format($diffAmount, 2) . ' Variance')
                     : (number_format($diffPct, 1) . '% Variance');
                 $primaryMetricLabel = 'GA4 vs Commerce Revenue Variance';
 
                 $totalsClause = ($ga4Total > 0 || $adobeTotal > 0)
-                    ? ("GA4 recorded $" . number_format($ga4Total, 2) . " vs $" . number_format($adobeTotal, 2) . " in Commerce valid net revenue (delta: $" . number_format($diffAmount, 2) . " / " . number_format($diffPct, 1) . "%).")
+                    ? ("GA4 recorded {$sym}" . number_format($ga4Total, 2) . " vs {$sym}" . number_format($adobeTotal, 2) . " in Commerce valid net revenue (delta: {$sym}" . number_format($diffAmount, 2) . " / " . number_format($diffPct, 1) . "%).")
                     : ("Reporting platforms recorded a " . number_format($diffPct, 1) . "% reporting discrepancy across systems.");
                 $txClause = ($matchedValid !== null)
-                    ? (" Transaction-ID matching shows {$matchedValid} matched valid orders, " . ($matchedExcluded ?? 0) . " excluded/canceled Commerce orders retained in GA4" . ($matchedExcludedRev ? " ($" . number_format((float) $matchedExcludedRev, 2) . ")" : '') . ", and " . ($missingInGa4 ?? 0) . " valid Commerce orders missing in GA4.")
+                    ? (" Transaction-ID matching shows {$matchedValid} matched valid orders, " . ($matchedExcluded ?? 0) . " excluded/canceled Commerce orders retained in GA4" . ($matchedExcludedRev ? " ({$sym}" . number_format((float) $matchedExcludedRev, 2) . ")" : '') . ", and " . ($missingInGa4 ?? 0) . " valid Commerce orders missing in GA4.")
                     : '';
 
                 $confirmedObservation = $totalsClause . $txClause;
@@ -1046,32 +1076,34 @@ class OpportunityExplanationService
                 $recommendedAction = "Task {$targetTeamLabel} with reconciling GA4 purchase event status/refund exclusions, checking offline/admin orders missing client-side tags, and aligning gross vs net revenue reporting definitions.";
 
                 $supportingMetrics = [
-                    ['label' => 'Platform Totals', 'value' => '$' . number_format($ga4Total, 0) . ' vs $' . number_format($adobeTotal, 0), 'subtext' => 'GA4 tracked vs Commerce valid net', 'color' => 'blue'],
-                    ['label' => 'Variance Amount', 'value' => $diffAmount > 0 ? ('$' . number_format($diffAmount, 2)) : 'Unavailable', 'subtext' => 'Monetary delta between systems', 'color' => 'amber'],
+                    ['label' => 'Platform Totals', 'value' => $sym . number_format($ga4Total, 0) . ' vs ' . $sym . number_format($adobeTotal, 0), 'subtext' => 'GA4 tracked vs Commerce valid net', 'color' => 'blue'],
+                    ['label' => 'Variance Amount', 'value' => $diffAmount > 0 ? ($sym . number_format($diffAmount, 2)) : 'Unavailable', 'subtext' => 'Monetary delta between systems', 'color' => 'amber'],
                     ['label' => 'Discrepancy Rate', 'value' => number_format($diffPct, 1) . '%', 'subtext' => $matchedExcluded !== null ? "{$matchedExcluded} canceled/excluded tx in GA4" : 'Tracking definition alignment', 'color' => 'gray'],
                     ['label' => 'Responsible Team', 'value' => $targetTeamLabel, 'subtext' => 'Alignment owner', 'color' => 'primary'],
                 ];
             }
         } elseif ($isRevenueDrop) {
+            $sym = CommerceCurrency::symbol(CommerceCurrency::resolveForClient($finding->client_id, $evidence));
             $diffPct = (float) ($metadata['difference_pct'] ?? 0.0);
             $diffAmount = (float) ($metadata['difference_amount'] ?? $finding->estimated_revenue_impact ?? 0.0);
             $period = (int) ($metadata['period_days'] ?? 14);
 
-            $primaryMetricValue = '$' . number_format($diffAmount, 2) . ' Drop';
+            $primaryMetricValue = $sym . number_format($diffAmount, 2) . ' Drop';
             $primaryMetricLabel = 'Observed Revenue Drop';
 
-            $confirmedObservation = "Observed Commerce revenue dropped by $" . number_format($diffAmount, 2) . " (" . number_format(abs($diffPct), 1) . "%) over trailing {$period} days compared to the prior equivalent period.";
+            $confirmedObservation = "Observed Commerce revenue dropped by {$sym}" . number_format($diffAmount, 2) . " (" . number_format(abs($diffPct), 1) . "%) over trailing {$period} days compared to the prior equivalent period.";
             $possibleImplication = "Sustained revenue decline indicates commercial order volume contraction, AOV shift, or order-status pipeline delays.";
             $recommendedAction = "Task {$targetTeamLabel} with auditing order volume, order status eligibility/exclusions, and ERP synchronization.";
 
             $supportingMetrics = [
-                ['label' => 'Revenue Drop', 'value' => '$' . number_format($diffAmount, 2), 'subtext' => 'Observed period delta', 'color' => 'rose'],
+                ['label' => 'Revenue Drop', 'value' => $sym . number_format($diffAmount, 2), 'subtext' => 'Observed period delta', 'color' => 'rose'],
                 ['label' => 'Decline Rate', 'value' => number_format($diffPct, 1) . '%', 'subtext' => "Trailing {$period} days", 'color' => 'rose'],
                 ['label' => 'Responsible Team', 'value' => $targetTeamLabel, 'subtext' => 'Operations owner', 'color' => 'primary'],
             ];
         } else {
+            $sym = CommerceCurrency::symbol(CommerceCurrency::resolveForClient($finding->client_id, $evidence));
             $impact = (float) ($finding->estimated_revenue_impact ?? 0.0);
-            $primaryMetricValue = $impact > 0 ? ('$' . number_format($impact, 2)) : 'Diagnostic';
+            $primaryMetricValue = $impact > 0 ? ($sym . number_format($impact, 2)) : 'Diagnostic';
             $primaryMetricLabel = $impact > 0 ? 'Modeled Impact' : 'Diagnostic Finding';
 
             $confirmedObservation = $finding->description ?: "Identified {$opportunityType} on {$scopeLabel}.";
@@ -1079,7 +1111,7 @@ class OpportunityExplanationService
             $recommendedAction = $finding->suggested_action ?: "Have {$targetTeamLabel} investigate {$scopeLabel} and verify system telemetry.";
 
             $supportingMetrics = [
-                ['label' => 'Impact', 'value' => $impact > 0 ? ('$' . number_format($impact, 2)) : 'Non-Monetary', 'subtext' => 'Modeled value', 'color' => $impact > 0 ? 'emerald' : 'gray'],
+                ['label' => 'Impact', 'value' => $impact > 0 ? ($sym . number_format($impact, 2)) : 'Non-Monetary', 'subtext' => 'Modeled value', 'color' => $impact > 0 ? 'emerald' : 'gray'],
                 ['label' => 'Scope', 'value' => $scopeLabel, 'subtext' => 'Target entity', 'color' => 'blue'],
                 ['label' => 'Responsible Team', 'value' => $targetTeamLabel, 'subtext' => 'Remediation owner', 'color' => 'primary'],
             ];
@@ -1148,14 +1180,15 @@ class OpportunityExplanationService
     ): array {
         $customerName = $customerDisplay['primary_name'] ?? 'Account';
         $impact = (float) ($finding->estimated_revenue_impact ?? 0.0);
+        $sym = CommerceCurrency::symbol(CommerceCurrency::resolveForClient($finding->client_id, $evidence));
 
         return [
             'opportunity_type'     => Str::headline($finding->finding_type ?? 'Opportunity'),
-            'concise_explanation' => "{$customerName} has an identified opportunity with modeled impact of $" . number_format($impact, 2) . ".",
+            'concise_explanation' => "{$customerName} has an identified opportunity with modeled impact of {$sym}" . number_format($impact, 2) . ".",
             'supporting_metrics'   => [
                 [
                     'label'   => 'Impact Potential',
-                    'value'   => "$" . number_format($impact, 2),
+                    'value'   => $sym . number_format($impact, 2),
                     'subtext' => 'Estimated commercial impact',
                     'color'   => 'emerald',
                 ],
@@ -1271,13 +1304,14 @@ class OpportunityExplanationService
                     ?? (method_exists($finding, 'getModeledIncrementalLift') && $finding->exists ? $finding->getModeledIncrementalLift() : null)
                     ?? 0.00
                 );
-                $liftNote = $lift > 0 
-                    ? (' Includes $' . number_format($lift, 2) . ' modeled incremental lift.') 
+                $sym = CommerceCurrency::symbol(CommerceCurrency::resolveForClient($finding->client_id));
+                $liftNote = $lift > 0
+                    ? (" Includes {$sym}" . number_format($lift, 2) . ' modeled incremental lift.')
                     : '';
 
                 return [
                     'state'            => 'measured_positive',
-                    'label'            => '$' . number_format($observedRevenue, 2) . ' observed reorders',
+                    'label'            => $sym . number_format($observedRevenue, 2) . ' observed reorders',
                     'badge_color'      => 'emerald',
                     'description'      => "Verified orders placed during the {$windowDays}-day post-action window.{$liftNote}",
                     'is_measured'      => true,

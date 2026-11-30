@@ -412,7 +412,8 @@ class BusinessInitiativesOverviewWidget extends Widget
         $display = app(CustomerPurchaseAnalysisService::class)->resolveCustomerIdentityDisplay($finding->client_id, $finding->account_identity_hash);
         $this->activeFindingCustomerDisplay = $display;
         $accountLabel = $display['primary_name'] ?? ($display['customer_id'] ? "Customer #{$display['customer_id']}" : ($display['short_hash'] ? "Account #{$display['short_hash']}" : ($finding->metadata_json['account_label'] ?? 'Target Account')));
-        $revenue = $finding->estimated_revenue_impact ? '$' . number_format((float) $finding->estimated_revenue_impact, 2) : 'N/A';
+        $currency = \App\Support\CommerceCurrency::resolveForClient($finding->client_id);
+        $revenue = $finding->estimated_revenue_impact ? \App\Support\CommerceCurrency::format((float) $finding->estimated_revenue_impact, $currency) : 'N/A';
 
         $this->createPmDescription = "### Commercial Opportunity Summary\n\n"
             . "**Account:** {$accountLabel}\n"

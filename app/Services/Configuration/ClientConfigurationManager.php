@@ -25,6 +25,7 @@ class ClientConfigurationManager
         'performance_objectives',
         'thresholds',
         'disable_builtin_detectors',
+        'held_opportunity_candidates',
     ];
 
     public const PROTECTED_INTEGRATION_KEYS = [

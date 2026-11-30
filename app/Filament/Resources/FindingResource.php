@@ -140,7 +140,9 @@ class FindingResource extends Resource
 
                 Tables\Columns\TextColumn::make('estimated_revenue_impact')
                     ->label('Impact')
-                    ->money('USD')
+                    ->formatStateUsing(fn ($state, Finding $record) => $state !== null
+                        ? \App\Support\CommerceCurrency::format((float) $state, \App\Support\CommerceCurrency::resolveForClient($record->client_id))
+                        : '—')
                     ->description(fn (Finding $record): ?string => $record->impact_nature instanceof \App\Enums\ImpactNature
                         ? $record->impact_nature->label()
                         : ($record->impact_nature ? \Illuminate\Support\Str::headline($record->impact_nature) : null))
@@ -161,12 +163,13 @@ class FindingResource extends Resource
                         if ($record->isActionCompleted()) {
                             if ($record->isOutcomeMeasured()) {
                                 if ($record->hasObservedPostActionOrders()) {
-                                    $observed = number_format($record->getObservedPostActionRevenue(), 0);
+                                    $currency = \App\Support\CommerceCurrency::resolveForClient($record->client_id);
+                                    $observed = \App\Support\CommerceCurrency::format($record->getObservedPostActionRevenue(), $currency, 0);
                                     if ($record->hasModeledIncrementalLift()) {
-                                        $lift = number_format($record->getModeledIncrementalLift(), 0);
-                                        return "Observed: \${$observed} (Modeled Lift: \${$lift})";
+                                        $lift = \App\Support\CommerceCurrency::format($record->getModeledIncrementalLift(), $currency, 0);
+                                        return "Observed: {$observed} (Modeled Lift: {$lift})";
                                     }
-                                    return "Observed: \${$observed} (Within Baseline)";
+                                    return "Observed: {$observed} (Within Baseline)";
                                 }
                                 return 'Outcome Measured (0 Orders)';
                             }
@@ -417,7 +420,9 @@ class FindingResource extends Resource
 
                     Infolists\Components\TextEntry::make('estimated_revenue_impact')
                         ->label('Est. Revenue Impact')
-                        ->formatStateUsing(fn ($state) => $state ? '$' . number_format($state, 2) : '—'),
+                        ->formatStateUsing(fn ($state, Finding $record) => $state
+                            ? \App\Support\CommerceCurrency::format((float) $state, \App\Support\CommerceCurrency::resolveForClient($record->client_id))
+                            : '—'),
 
                     Infolists\Components\TextEntry::make('detected_at')
                         ->label('Detected')

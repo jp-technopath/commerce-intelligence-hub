@@ -17,6 +17,7 @@ use App\Services\Intelligence\DataQualification\FindingFreshnessService;
 use App\Services\Metrics\MetricsDiagnosticService;
 use App\Services\Metrics\RevenueReconciler;
 use App\Services\Security\ClientScopeContext;
+use App\Support\CommerceCurrency;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
@@ -315,6 +316,8 @@ class InitiativeAggregationService
                 'is_account_opportunity'    => $isAccountOpportunity,
                 'account_label'             => $accountLabel,
                 'customer_display'          => $customerDisplay,
+                'currency'                  => CommerceCurrency::resolveForClient((int) ($client?->id ?? $f->client_id), $evidence),
+                'currency_symbol'           => CommerceCurrency::symbol(CommerceCurrency::resolveForClient((int) ($client?->id ?? $f->client_id), $evidence)),
                 'customer_email'            => $customerDisplay['customer_email'] ?? null,
                 'customer_name'             => $customerDisplay['customer_name'] ?? null,
                 'company_name'              => $customerDisplay['company_name'] ?? null,
@@ -459,6 +462,9 @@ class InitiativeAggregationService
 
         $directRevenueImpact = (float) $findings->sum('estimated_revenue_impact');
 
+        $currency = CommerceCurrency::resolveForClient($clientId ? (int) $clientId : null);
+        $currencySymbol = CommerceCurrency::symbol($currency);
+
         $hasMonetaryMetric = false;
         $primaryMetricSubtext = null;
         $contextMetricBadge = null;
@@ -467,7 +473,7 @@ class InitiativeAggregationService
             $hasMonetaryMetric = true;
             $primaryFinancialLabel = 'Observed Spending Decline';
             $primaryFinancialValue = $observedSpendingDecline;
-            $formattedPrimaryFinancial = '$' . number_format($observedSpendingDecline, 2);
+            $formattedPrimaryFinancial = CommerceCurrency::format($observedSpendingDecline, $currency);
             $primaryFinancialNature = 'observed_spending_decline';
             $primaryFinancialColor = 'amber';
             $primaryMetricSubtext = 'Spending erosion against historical run-rate.';
@@ -475,7 +481,7 @@ class InitiativeAggregationService
             $hasMonetaryMetric = true;
             $primaryFinancialLabel = 'Verified Financial Loss';
             $primaryFinancialValue = $verifiedFinancialLoss;
-            $formattedPrimaryFinancial = '$' . number_format($verifiedFinancialLoss, 2);
+            $formattedPrimaryFinancial = CommerceCurrency::format($verifiedFinancialLoss, $currency);
             $primaryFinancialNature = 'verified_financial_loss';
             $primaryFinancialColor = 'rose';
             $primaryMetricSubtext = 'Directly verified commercial loss.';
@@ -483,7 +489,7 @@ class InitiativeAggregationService
             $hasMonetaryMetric = true;
             $primaryFinancialLabel = 'Historical Purchasing-Episode Benchmark';
             $primaryFinancialValue = $historicalPurchasingEpisodeBenchmark;
-            $formattedPrimaryFinancial = '$' . number_format($historicalPurchasingEpisodeBenchmark, 2);
+            $formattedPrimaryFinancial = CommerceCurrency::format($historicalPurchasingEpisodeBenchmark, $currency);
             $primaryFinancialNature = 'historical_purchasing_episode_benchmark';
             $primaryFinancialColor = 'emerald';
             $primaryMetricSubtext = 'Benchmark based on past order episodes, not a revenue forecast.';
@@ -491,14 +497,14 @@ class InitiativeAggregationService
             $hasMonetaryMetric = true;
             $primaryFinancialLabel = 'Historical Reorder Value';
             $primaryFinancialValue = $historicalReorderValue;
-            $formattedPrimaryFinancial = '$' . number_format($historicalReorderValue, 2);
+            $formattedPrimaryFinancial = CommerceCurrency::format($historicalReorderValue, $currency);
             $primaryFinancialNature = 'historical_reorder_value';
             $primaryFinancialColor = 'emerald';
             $primaryMetricSubtext = 'Verified historical repeat reorder baseline.';
         } elseif ($directRevenueImpact > 0) {
             $hasMonetaryMetric = true;
             $primaryFinancialValue = $directRevenueImpact;
-            $formattedPrimaryFinancial = '$' . number_format($directRevenueImpact, 2);
+            $formattedPrimaryFinancial = CommerceCurrency::format($directRevenueImpact, $currency);
             $primaryFinancialNature = 'directional_opportunity';
             $primaryFinancialColor = 'amber';
             $primaryFinancialLabel = match ($strategicGoal) {
@@ -524,11 +530,11 @@ class InitiativeAggregationService
                 $hasMonetaryMetric = true;
                 $primaryFinancialLabel = ($platformVarAmt > 0 && $klaviyoVarAmt > 0) ? 'GA4 vs Commerce Variance' : 'Attribution Variance';
                 $primaryFinancialValue = $primaryAttrAmt;
-                $formattedPrimaryFinancial = '$' . number_format($primaryAttrAmt, 2);
+                $formattedPrimaryFinancial = CommerceCurrency::format($primaryAttrAmt, $currency);
                 $primaryFinancialNature = 'attribution_variance';
                 $primaryFinancialColor = 'blue';
                 $primaryMetricSubtext = ($platformVarAmt > 0 && $klaviyoVarAmt > 0)
-                    ? 'Separate Klaviyo vs GA4 Email variance ($' . number_format($klaviyoVarAmt, 2) . ') is non-additive; neither represents lost sales.'
+                    ? 'Separate Klaviyo vs GA4 Email variance (' . CommerceCurrency::format($klaviyoVarAmt, $currency) . ') is non-additive; neither represents lost sales.'
                     : 'Cross-platform reporting discrepancy (not lost sales or pipeline).';
                 // Context metric: check for script errors
                 $scriptErr = $findings->first(fn($f) => str_contains($f->finding_type, 'script_error') || str_contains($f->source_id ?? '', 'script_error') || str_contains($f->metadata_json['detector_key'] ?? '', 'script_error'));
@@ -543,7 +549,7 @@ class InitiativeAggregationService
                 $hasMonetaryMetric = true;
                 $primaryFinancialLabel = 'Unassigned Campaign Revenue';
                 $primaryFinancialValue = $unassignedRev;
-                $formattedPrimaryFinancial = '$' . number_format($unassignedRev, 2);
+                $formattedPrimaryFinancial = CommerceCurrency::format($unassignedRev, $currency);
                 $primaryFinancialNature = 'unassigned_campaign_revenue';
                 $primaryFinancialColor = 'blue';
                 $primaryMetricSubtext = 'Email revenue attributed in Klaviyo vs GA4 Email (attribution-window or tagging variance; not lost sales).';
@@ -674,8 +680,8 @@ class InitiativeAggregationService
         $cardBadgeColor = 'gray';
         if ($hasMeasured) {
             $cardBadgeLabel = $measuredOrdersRevenue > 0
-                ? ($this->formatExecutiveCurrency($measuredOrdersRevenue) . ' observed')
-                : '$0 observed';
+                ? ($this->formatExecutiveCurrency($measuredOrdersRevenue, $currency) . ' observed')
+                : ($currencySymbol . '0 observed');
             $cardBadgeColor = $measuredOrdersRevenue > 0 ? 'emerald' : 'gray';
         } elseif ($noOrdersFindings->isNotEmpty()) {
             $cardBadgeLabel = '0 orders observed';
@@ -690,7 +696,7 @@ class InitiativeAggregationService
         $measuredOutcomeSummary = [
             'is_measured'          => $hasMeasured,
             'is_relevant'          => $isOutcomeRelevant,
-            'label'                => $hasMeasured ? ('$' . number_format($measuredOrdersRevenue, 2) . ' observed orders') : 'Not yet measured',
+            'label'                => $hasMeasured ? (CommerceCurrency::format($measuredOrdersRevenue, $currency) . ' observed orders') : 'Not yet measured',
             'badge_color'          => $hasMeasured ? ($measuredOrdersRevenue > 0 ? 'emerald' : 'gray') : 'gray',
             'card_badge_label'     => $cardBadgeLabel,
             'card_badge_color'     => $cardBadgeColor,
@@ -704,13 +710,13 @@ class InitiativeAggregationService
         ];
 
         // 8. Generate Individual Finding Summaries & Card Presentation
-        $findingSummaries = $findings->map(function (Finding $f) use ($accounts) {
+        $findingSummaries = $findings->map(function (Finding $f) use ($accounts, $currency) {
             $acc = $accounts->firstWhere('finding_id', $f->id);
             $exp = $acc['opportunity_explanation'] ?? [];
             return [
                 'id'              => $f->id,
                 'title'           => $f->title ?: ($exp['title'] ?? $f->finding_type),
-                'metric'          => $exp['primary_metric_value'] ?? ($acc['financial_impact'] > 0 ? ('$' . number_format($acc['financial_impact'], 2)) : 'Diagnostic'),
+                'metric'          => $exp['primary_metric_value'] ?? ($acc['financial_impact'] > 0 ? CommerceCurrency::format((float) $acc['financial_impact'], $currency) : 'Diagnostic'),
                 'metric_label'    => $exp['primary_metric_label'] ?? 'Impact',
                 'scope'           => $exp['scope_label'] ?? ($acc['account_label'] ?? 'Site-wide'),
                 'target_team'     => $exp['target_team_label'] ?? Str::headline($acc['target_role'] ?? 'Operations'),
@@ -775,13 +781,16 @@ class InitiativeAggregationService
             verifiedFinancialLoss: $verifiedFinancialLoss,
             historicalPurchasingEpisodeBenchmark: $historicalPurchasingEpisodeBenchmark,
             historicalReorderValue: $historicalReorderValue,
-            directRevenueImpact: $directRevenueImpact
+            directRevenueImpact: $directRevenueImpact,
+            currency: $currency
         );
 
         return [
             'id'                         => 'init_' . ($client?->id ?? '0') . '_' . Str::slug($strategicGoal),
             'client_id'                  => $client?->id,
             'client_name'                => $client?->name ?? 'Enterprise Portfolio',
+            'currency'                   => $currency,
+            'currency_symbol'            => $currencySymbol,
             'strategic_goal'             => $strategicGoal,
             'display_title'              => $cardPresentation['display_title'],
             'initiative_title'           => "{$client?->name}: {$strategicGoal}",
@@ -814,7 +823,7 @@ class InitiativeAggregationService
             'findings_count'             => $findings->count(),
             'has_relationship_value'     => $hasRelationshipValue,
             'historical_relationship_value' => round($historicalRelationshipValue, 2),
-            'formatted_relationship_value'  => $hasRelationshipValue ? ('$' . number_format($historicalRelationshipValue, 2)) : null,
+            'formatted_relationship_value'  => $hasRelationshipValue ? CommerceCurrency::format($historicalRelationshipValue, $currency) : null,
             'relationship_value_definition' => $hasRelationshipValue ? 'Cumulative lifetime net purchases across all qualifying accounts in this initiative.' : null,
             'review_progress'            => $reviewProgress,
             'measured_outcome_summary'   => $measuredOutcomeSummary,
@@ -1032,25 +1041,19 @@ class InitiativeAggregationService
     }
 
     /**
-     * Format currency for executive cards (whole dollars for >= $1,000, cents below $1,000).
+     * Format currency for executive cards (whole units for >= 1,000, cents below 1,000).
      */
-    protected function formatExecutiveCurrency(float $val): string
+    protected function formatExecutiveCurrency(float $val, string $currency = 'USD'): string
     {
-        return abs($val) >= 1000
-            ? ('$' . number_format(round($val), 0))
-            : ('$' . number_format($val, 2));
+        return CommerceCurrency::formatExecutive($val, $currency);
     }
 
     /**
-     * Format compact currency for card prose (e.g. $155K when >= $10,000).
+     * Format compact currency for card prose (e.g. $155K or €155K when >= 10,000).
      */
-    protected function formatCompactCurrency(float $val): string
+    protected function formatCompactCurrency(float $val, string $currency = 'USD'): string
     {
-        if (abs($val) >= 10000) {
-            return '$' . number_format(round($val / 1000), 0) . 'K';
-        }
-
-        return $this->formatExecutiveCurrency($val);
+        return CommerceCurrency::formatCompact($val, $currency);
     }
 
     /**
@@ -1097,23 +1100,26 @@ class InitiativeAggregationService
         float $verifiedFinancialLoss,
         float $historicalPurchasingEpisodeBenchmark,
         float $historicalReorderValue,
-        float $directRevenueImpact
+        float $directRevenueImpact,
+        string $currency = 'USD'
     ): array {
+        $currencySymbol = CommerceCurrency::symbol($currency);
+
         if ($isAccountBased) {
             if ($observedSpendingDecline > 0 && $pillar === FindingPillar::BusinessRisk) {
-                $metricValue = $this->formatExecutiveCurrency($observedSpendingDecline);
+                $metricValue = $this->formatExecutiveCurrency($observedSpendingDecline, $currency);
                 $metricLabel = 'observed spending decline';
             } elseif ($verifiedFinancialLoss > 0) {
-                $metricValue = $this->formatExecutiveCurrency($verifiedFinancialLoss);
+                $metricValue = $this->formatExecutiveCurrency($verifiedFinancialLoss, $currency);
                 $metricLabel = 'verified financial loss';
             } elseif ($historicalPurchasingEpisodeBenchmark > 0) {
-                $metricValue = $this->formatExecutiveCurrency($historicalPurchasingEpisodeBenchmark);
+                $metricValue = $this->formatExecutiveCurrency($historicalPurchasingEpisodeBenchmark, $currency);
                 $metricLabel = 'historical reorder benchmark';
             } elseif ($historicalReorderValue > 0) {
-                $metricValue = $this->formatExecutiveCurrency($historicalReorderValue);
+                $metricValue = $this->formatExecutiveCurrency($historicalReorderValue, $currency);
                 $metricLabel = 'historical reorder benchmark';
             } elseif ($directRevenueImpact > 0 && $provenAccountsCount > 0) {
-                $metricValue = $this->formatExecutiveCurrency($directRevenueImpact);
+                $metricValue = $this->formatExecutiveCurrency($directRevenueImpact, $currency);
                 $metricLabel = 'modeled opportunity';
             } else {
                 $metricValue = "{$accountCount} " . Str::plural('account', $accountCount);
@@ -1121,7 +1127,7 @@ class InitiativeAggregationService
             }
 
             $relClause = $hasRelationshipValue
-                ? (' across ' . $this->formatCompactCurrency($historicalRelationshipValue) . ' in historical spend')
+                ? (' across ' . $this->formatCompactCurrency($historicalRelationshipValue, $currency) . ' in historical spend')
                 : '';
 
             if ($strategicGoal === 'Enterprise Winback Campaign') {
@@ -1235,109 +1241,109 @@ class InitiativeAggregationService
                 $tMeta = is_array($campaignTaggingFinding->metadata_json) ? $campaignTaggingFinding->metadata_json : (json_decode($campaignTaggingFinding->metadata_json ?? '[]', true) ?: []);
                 $klaviyoRev = (float) ($tEv['klaviyo_revenue'] ?? $tMeta['primary_signal']['evidence']['klaviyo_revenue'] ?? 0.0);
 
+                    return [
+                        'display_title'     => 'Email Campaign Attribution',
+                        'card_metric_value' => $this->formatExecutiveCurrency($klaviyoRev, $currency),
+                        'card_metric_label' => 'Klaviyo attributed revenue',
+                        'card_summary'      => "Klaviyo attributed " . $this->formatExecutiveCurrency($klaviyoRev, $currency) . " in email revenue while GA4 Email reported {$currencySymbol}0 (model variance, not lost sales).",
+                        'card_next_step'    => 'Audit Klaviyo attribution windows and outbound campaign/flow UTM tagging in Marketing Operations.',
+                    ];
+                }
+            }
+
+            // 2. Direct Traffic & Referral Audit
+            if ($strategicGoal === 'Digital Experience Engagement' || $strategicGoal === 'Direct Traffic & Referral Audit' || $trafficSurgeFinding) {
+                $tEv = $trafficSurgeFinding ? (is_array($trafficSurgeFinding->evidence_json) ? $trafficSurgeFinding->evidence_json : (json_decode($trafficSurgeFinding->evidence_json ?? '[]', true) ?: [])) : [];
+                $tMeta = $trafficSurgeFinding ? (is_array($trafficSurgeFinding->metadata_json) ? $trafficSurgeFinding->metadata_json : (json_decode($trafficSurgeFinding->metadata_json ?? '[]', true) ?: [])) : [];
+                $surgePct = (float) ($tEv['surge_pct'] ?? $tMeta['primary_signal']['evidence']['surge_pct'] ?? 0.0);
+                $directShare = (float) ($tEv['direct_share_pct'] ?? $tMeta['primary_signal']['evidence']['direct_share_pct'] ?? 0.0);
+                $currSessions = (int) ($tEv['direct_sessions'] ?? $tMeta['primary_signal']['current_value'] ?? 0);
+
                 return [
-                    'display_title'     => 'Email Campaign Attribution',
-                    'card_metric_value' => $this->formatExecutiveCurrency($klaviyoRev),
-                    'card_metric_label' => 'Klaviyo attributed revenue',
-                    'card_summary'      => "Klaviyo attributed " . $this->formatExecutiveCurrency($klaviyoRev) . " in email revenue while GA4 Email reported $0 (model variance, not lost sales).",
-                    'card_next_step'    => 'Audit Klaviyo attribution windows and outbound campaign/flow UTM tagging in Marketing Operations.',
+                    'display_title'     => 'Direct Traffic & Referral Audit',
+                    'card_metric_value' => '+' . number_format($surgePct, 1) . '%',
+                    'card_metric_label' => 'Direct traffic surge',
+                    'card_summary'      => "Direct traffic rose +" . number_format($surgePct, 1) . "% to " . number_format($currSessions) . " sessions (" . number_format($directShare, 1) . "% of site traffic) without a proportional order lift.",
+                    'card_next_step'    => 'Inspect landing page referrers, user-agent distributions, and GA4 channel rules to isolate traffic origin.',
                 ];
             }
-        }
 
-        // 2. Direct Traffic & Referral Audit
-        if ($strategicGoal === 'Digital Experience Engagement' || $strategicGoal === 'Direct Traffic & Referral Audit' || $trafficSurgeFinding) {
-            $tEv = $trafficSurgeFinding ? (is_array($trafficSurgeFinding->evidence_json) ? $trafficSurgeFinding->evidence_json : (json_decode($trafficSurgeFinding->evidence_json ?? '[]', true) ?: [])) : [];
-            $tMeta = $trafficSurgeFinding ? (is_array($trafficSurgeFinding->metadata_json) ? $trafficSurgeFinding->metadata_json : (json_decode($trafficSurgeFinding->metadata_json ?? '[]', true) ?: [])) : [];
-            $surgePct = (float) ($tEv['surge_pct'] ?? $tMeta['primary_signal']['evidence']['surge_pct'] ?? 0.0);
-            $directShare = (float) ($tEv['direct_share_pct'] ?? $tMeta['primary_signal']['evidence']['direct_share_pct'] ?? 0.0);
-            $currSessions = (int) ($tEv['direct_sessions'] ?? $tMeta['primary_signal']['current_value'] ?? 0);
+            // 3. Storewide Observed Revenue Decline
+            if ($revenueDropFinding || $strategicGoal === 'Storewide Revenue Performance') {
+                $revFinding = $revenueDropFinding ?? $findings->first();
+                $rMeta = $revFinding ? (is_array($revFinding->metadata_json) ? $revFinding->metadata_json : (json_decode($revFinding->metadata_json ?? '[]', true) ?: [])) : [];
+                $dropAmt = (float) ($rMeta['difference_amount'] ?? $revFinding?->estimated_revenue_impact ?? $directRevenueImpact);
+                $dropPct = abs((float) ($rMeta['difference_pct'] ?? 0.0));
+                $dropPeriod = (int) ($rMeta['period_days'] ?? 30);
 
-            return [
-                'display_title'     => 'Direct Traffic & Referral Audit',
-                'card_metric_value' => '+' . number_format($surgePct, 1) . '%',
-                'card_metric_label' => 'Direct traffic surge',
-                'card_summary'      => "Direct traffic rose +" . number_format($surgePct, 1) . "% to " . number_format($currSessions) . " sessions (" . number_format($directShare, 1) . "% of site traffic) without a proportional order lift.",
-                'card_next_step'    => 'Inspect landing page referrers, user-agent distributions, and GA4 channel rules to isolate traffic origin.',
-            ];
-        }
-
-        // 3. Storewide Observed Revenue Decline
-        if ($revenueDropFinding || $strategicGoal === 'Storewide Revenue Performance') {
-            $revFinding = $revenueDropFinding ?? $findings->first();
-            $rMeta = $revFinding ? (is_array($revFinding->metadata_json) ? $revFinding->metadata_json : (json_decode($revFinding->metadata_json ?? '[]', true) ?: [])) : [];
-            $dropAmt = (float) ($rMeta['difference_amount'] ?? $revFinding?->estimated_revenue_impact ?? $directRevenueImpact);
-            $dropPct = abs((float) ($rMeta['difference_pct'] ?? 0.0));
-            $dropPeriod = (int) ($rMeta['period_days'] ?? 30);
-
-            return [
-                'display_title'     => 'Storewide Revenue Performance',
-                'card_metric_value' => $this->formatExecutiveCurrency($dropAmt),
-                'card_metric_label' => 'observed revenue decline',
-                'card_summary'      => "Adobe Commerce revenue fell " . number_format($dropPct, 1) . "% (" . $this->formatExecutiveCurrency($dropAmt) . ") over the trailing {$dropPeriod} days compared to the prior period.",
-                'card_next_step'    => 'Review storewide order volume trends, order status exclusions, and ERP order sync.',
-            ];
-        }
-
-        // 4. Attribution Discrepancies & Storefront Script Health (never sum separate attribution variances)
-        $pEv = $platformVarFinding ? (is_array($platformVarFinding->evidence_json) ? $platformVarFinding->evidence_json : (json_decode($platformVarFinding->evidence_json ?? '[]', true) ?: [])) : [];
-        $pMeta = $platformVarFinding ? (is_array($platformVarFinding->metadata_json) ? $platformVarFinding->metadata_json : (json_decode($platformVarFinding->metadata_json ?? '[]', true) ?: [])) : [];
-        $varPct = (float) ($pEv['variance_pct'] ?? $pMeta['primary_signal']['evidence']['variance_pct'] ?? $pMeta['difference_pct'] ?? 0.0);
-
-        if (($primaryAttrAmt > 0 || $platformVarFinding) && $scriptErrorFinding) {
-            $sEv = is_array($scriptErrorFinding->evidence_json) ? $scriptErrorFinding->evidence_json : (json_decode($scriptErrorFinding->evidence_json ?? '[]', true) ?: []);
-            $sMeta = is_array($scriptErrorFinding->metadata_json) ? $scriptErrorFinding->metadata_json : (json_decode($scriptErrorFinding->metadata_json ?? '[]', true) ?: []);
-            $errCount = (int) ($sEv['error_count'] ?? $sMeta['primary_signal']['evidence']['error_count'] ?? 0);
-            $metricVal = $varPct > 0
-                ? (number_format($varPct, 1) . '%')
-                : ($primaryAttrAmt > 0 ? $this->formatExecutiveCurrency($primaryAttrAmt) : '1 Finding');
-
-            if ($klaviyoAttrFinding && $platformVarFinding) {
-                $ga4Clause = $this->describePlatformVarianceDirection($platformVarFinding);
-                $ga4Part = $platformVarAmt > 0
-                    ? "{$ga4Clause} (" . $this->formatExecutiveCurrency($platformVarAmt) . ")"
-                    : $ga4Clause;
-                $klavPart = $klaviyoVarAmt > 0
-                    ? $this->formatExecutiveCurrency($klaviyoVarAmt)
-                    : '$0';
-                $summary = "{$ga4Part}, Klaviyo vs GA4 Email differs separately by {$klavPart} (non-additive), alongside " . number_format($errCount) . " storewide Clarity script errors.";
-            } else {
-                $displayDiff = $primaryAttrAmt > 0 ? $this->formatExecutiveCurrency($primaryAttrAmt) : (number_format($varPct, 1) . '%');
-                $summary = "Cross-platform attribution differs by {$displayDiff} alongside " . number_format($errCount) . " front-end JavaScript exceptions requiring technical review.";
+                return [
+                    'display_title'     => 'Storewide Revenue Performance',
+                    'card_metric_value' => $this->formatExecutiveCurrency($dropAmt, $currency),
+                    'card_metric_label' => 'observed revenue decline',
+                    'card_summary'      => "Adobe Commerce revenue fell " . number_format($dropPct, 1) . "% (" . $this->formatExecutiveCurrency($dropAmt, $currency) . ") over the trailing {$dropPeriod} days compared to the prior period.",
+                    'card_next_step'    => 'Review storewide order volume trends, order status exclusions, and ERP order sync.',
+                ];
             }
 
-            return [
-                'display_title'     => 'Revenue Attribution & Cart Health',
-                'card_metric_value' => $metricVal,
-                'card_metric_label' => 'attribution discrepancy',
-                'card_summary'      => $summary,
-                'card_next_step'    => 'Review front-end browser script exceptions in Engineering and reconcile cross-platform attribution.',
-            ];
-        }
+            // 4. Attribution Discrepancies & Storefront Script Health (never sum separate attribution variances)
+            $pEv = $platformVarFinding ? (is_array($platformVarFinding->evidence_json) ? $platformVarFinding->evidence_json : (json_decode($platformVarFinding->evidence_json ?? '[]', true) ?: [])) : [];
+            $pMeta = $platformVarFinding ? (is_array($platformVarFinding->metadata_json) ? $platformVarFinding->metadata_json : (json_decode($platformVarFinding->metadata_json ?? '[]', true) ?: [])) : [];
+            $varPct = (float) ($pEv['variance_pct'] ?? $pMeta['primary_signal']['evidence']['variance_pct'] ?? $pMeta['difference_pct'] ?? 0.0);
 
-        if ($primaryAttrAmt > 0 || $platformVarFinding || $strategicGoal === 'Revenue & Channel Attribution') {
-            if ($platformVarFinding && $klaviyoAttrFinding) {
+            if (($primaryAttrAmt > 0 || $platformVarFinding) && $scriptErrorFinding) {
+                $sEv = is_array($scriptErrorFinding->evidence_json) ? $scriptErrorFinding->evidence_json : (json_decode($scriptErrorFinding->evidence_json ?? '[]', true) ?: []);
+                $sMeta = is_array($scriptErrorFinding->metadata_json) ? $scriptErrorFinding->metadata_json : (json_decode($scriptErrorFinding->metadata_json ?? '[]', true) ?: []);
+                $errCount = (int) ($sEv['error_count'] ?? $sMeta['primary_signal']['evidence']['error_count'] ?? 0);
                 $metricVal = $varPct > 0
                     ? (number_format($varPct, 1) . '%')
-                    : $this->formatExecutiveCurrency($platformVarAmt > 0 ? $platformVarAmt : $klaviyoVarAmt);
-                $metricLabel = $varPct > 0 ? 'GA4 vs Commerce variance' : 'attribution discrepancy';
-                $ga4Clause = $this->describePlatformVarianceDirection($platformVarFinding);
-                $ga4Part = $platformVarAmt > 0
-                    ? "{$ga4Clause} (" . $this->formatExecutiveCurrency($platformVarAmt) . ")"
-                    : $ga4Clause;
-                $klavPart = $klaviyoVarAmt > 0
-                    ? $this->formatExecutiveCurrency($klaviyoVarAmt)
-                    : '$0';
-                $summary = "{$ga4Part}, while Klaviyo and GA4 Email differ separately by {$klavPart} (non-additive reporting variances, not lost sales).";
-            } elseif ($platformVarFinding) {
-                $metricVal = $varPct > 0 ? (number_format($varPct, 1) . '%') : $this->formatExecutiveCurrency($platformVarAmt);
-                $metricLabel = 'attribution discrepancy';
-                $summary = $this->describePlatformVarianceDirection($platformVarFinding) . ' over the monitored window, reflecting cross-platform tracking and order-status alignment differences.';
-            } else {
-                $metricVal = $primaryAttrAmt > 0 ? $this->formatExecutiveCurrency($primaryAttrAmt) : (number_format($varPct, 1) . '%');
-                $metricLabel = 'attribution discrepancy';
-                $summary = "Klaviyo attributed " . $this->formatExecutiveCurrency($primaryAttrAmt) . " in email revenue vs $0 in GA4 Email across differing attribution models.";
+                    : ($primaryAttrAmt > 0 ? $this->formatExecutiveCurrency($primaryAttrAmt, $currency) : '1 Finding');
+
+                if ($klaviyoAttrFinding && $platformVarFinding) {
+                    $ga4Clause = $this->describePlatformVarianceDirection($platformVarFinding);
+                    $ga4Part = $platformVarAmt > 0
+                        ? "{$ga4Clause} (" . $this->formatExecutiveCurrency($platformVarAmt, $currency) . ")"
+                        : $ga4Clause;
+                    $klavPart = $klaviyoVarAmt > 0
+                        ? $this->formatExecutiveCurrency($klaviyoVarAmt, $currency)
+                        : ($currencySymbol . '0');
+                    $summary = "{$ga4Part}, Klaviyo vs GA4 Email differs separately by {$klavPart} (non-additive), alongside " . number_format($errCount) . " storewide Clarity script errors.";
+                } else {
+                    $displayDiff = $primaryAttrAmt > 0 ? $this->formatExecutiveCurrency($primaryAttrAmt, $currency) : (number_format($varPct, 1) . '%');
+                    $summary = "Cross-platform attribution differs by {$displayDiff} alongside " . number_format($errCount) . " front-end JavaScript exceptions requiring technical review.";
+                }
+
+                return [
+                    'display_title'     => 'Revenue Attribution & Cart Health',
+                    'card_metric_value' => $metricVal,
+                    'card_metric_label' => 'attribution discrepancy',
+                    'card_summary'      => $summary,
+                    'card_next_step'    => 'Review front-end browser script exceptions in Engineering and reconcile cross-platform attribution.',
+                ];
             }
+
+            if ($primaryAttrAmt > 0 || $platformVarFinding || $strategicGoal === 'Revenue & Channel Attribution') {
+                if ($platformVarFinding && $klaviyoAttrFinding) {
+                    $metricVal = $varPct > 0
+                        ? (number_format($varPct, 1) . '%')
+                        : $this->formatExecutiveCurrency($platformVarAmt > 0 ? $platformVarAmt : $klaviyoVarAmt, $currency);
+                    $metricLabel = $varPct > 0 ? 'GA4 vs Commerce variance' : 'attribution discrepancy';
+                    $ga4Clause = $this->describePlatformVarianceDirection($platformVarFinding);
+                    $ga4Part = $platformVarAmt > 0
+                        ? "{$ga4Clause} (" . $this->formatExecutiveCurrency($platformVarAmt, $currency) . ")"
+                        : $ga4Clause;
+                    $klavPart = $klaviyoVarAmt > 0
+                        ? $this->formatExecutiveCurrency($klaviyoVarAmt, $currency)
+                        : ($currencySymbol . '0');
+                    $summary = "{$ga4Part}, while Klaviyo and GA4 Email differ separately by {$klavPart} (non-additive reporting variances, not lost sales).";
+                } elseif ($platformVarFinding) {
+                    $metricVal = $varPct > 0 ? (number_format($varPct, 1) . '%') : $this->formatExecutiveCurrency($platformVarAmt, $currency);
+                    $metricLabel = 'attribution discrepancy';
+                    $summary = $this->describePlatformVarianceDirection($platformVarFinding) . ' over the monitored window, reflecting cross-platform tracking and order-status alignment differences.';
+                } else {
+                    $metricVal = $primaryAttrAmt > 0 ? $this->formatExecutiveCurrency($primaryAttrAmt, $currency) : (number_format($varPct, 1) . '%');
+                    $metricLabel = 'attribution discrepancy';
+                    $summary = "Klaviyo attributed " . $this->formatExecutiveCurrency($primaryAttrAmt, $currency) . " in email revenue vs {$currencySymbol}0 in GA4 Email across differing attribution models.";
+                }
 
             return [
                 'display_title'     => 'Revenue & Channel Attribution',
@@ -1425,7 +1431,8 @@ class InitiativeAggregationService
      */
     protected function synthesizeBusinessRationale(string $goal, int $accountCount, string $financialLabel, float $financialValue, ?string $formattedFinancial = null, ?Collection $findings = null, bool $isAccountBased = true): string
     {
-        $formattedValue = $formattedFinancial ?? ('$' . number_format($financialValue, 2));
+        $currency = CommerceCurrency::resolveForClient($findings?->first()?->client_id);
+        $formattedValue = $formattedFinancial ?? CommerceCurrency::format($financialValue, $currency);
 
         if (! $isAccountBased) {
             if ($findings) {
@@ -1450,11 +1457,12 @@ class InitiativeAggregationService
                 $scriptErrorFinding = $findings->first(fn(Finding $f) => $this->findingMatchesSignal($f, ['script_error']));
                 $klaviyoAttrFinding = $findings->first(fn(Finding $f) => $this->findingMatchesSignal($f, ['klaviyo']) && $this->findingMatchesSignal($f, ['attribution_variance']));
                 if ($platformVarFinding && $klaviyoAttrFinding) {
+                    $currency = CommerceCurrency::resolveForClient($findings->first()?->client_id);
                     $breakdown = $this->extractNonAdditiveAttributionBreakdown($findings);
                     $ga4Part = $breakdown['platform_variance_amount'] > 0
-                        ? $this->describePlatformVarianceDirection($platformVarFinding) . ' (' . $this->formatExecutiveCurrency($breakdown['platform_variance_amount']) . ')'
+                        ? $this->describePlatformVarianceDirection($platformVarFinding) . ' (' . $this->formatExecutiveCurrency($breakdown['platform_variance_amount'], $currency) . ')'
                         : $this->describePlatformVarianceDirection($platformVarFinding);
-                    $klavPart = $this->formatExecutiveCurrency($breakdown['klaviyo_variance_amount']);
+                    $klavPart = $this->formatExecutiveCurrency($breakdown['klaviyo_variance_amount'], $currency);
                     return "{$ga4Part}, while Klaviyo vs GA4 Email reports a separate, non-additive discrepancy of {$klavPart} (tracking alignment differences, not lost sales).";
                 }
                 if ($goal === 'Commercial Account Growth' && $platformVarFinding && ! $scriptErrorFinding && ! $klaviyoAttrFinding) {

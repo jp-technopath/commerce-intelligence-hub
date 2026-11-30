@@ -12,6 +12,7 @@ use App\Services\Intelligence\Detectors\B2bAccountReactivationDetector;
 use App\Services\Intelligence\Detectors\LongTermWinbackDetector;
 use App\Services\Intelligence\Detectors\ReplenishmentCadenceDetector;
 use App\Services\Intelligence\DTOs\OpportunityFindingData;
+use App\Support\CommerceCurrency;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -79,9 +80,13 @@ class OpportunityCoordinator
         $hasReplenishment = $findings->firstWhere('detectorKey', ReplenishmentCadenceDetector::KEY);
         $hasContraction = $findings->firstWhere('detectorKey', AccountContractionDetector::KEY);
 
+        $currencySymbol = $hasContraction
+            ? CommerceCurrency::symbol(CommerceCurrency::resolveForClient($client->id, $hasContraction->evidence ?? null))
+            : CommerceCurrency::symbol(CommerceCurrency::resolveForClient($client->id));
+
         // Case 0: Long-Term Winback takes precedence over contraction for lapsed accounts
         if ($hasWinback && $hasContraction) {
-            $hasWinback->description .= " Note: Account experienced an observed quarterly spending drop of -\${$hasContraction->estimatedRevenueImpact} before lapsing.";
+            $hasWinback->description .= " Note: Account experienced an observed quarterly spending drop of -{$currencySymbol}{$hasContraction->estimatedRevenueImpact} before lapsing.";
             $hasWinback->evidence['prior_contraction_drop'] = $hasContraction->estimatedRevenueImpact;
             return collect([$hasWinback]);
         }
@@ -92,7 +97,7 @@ class OpportunityCoordinator
             $medianInterval = $hasReactivation->evidence['median_interval_days'] ?? 30;
 
             if ($daysSinceLastOrder >= max(60, $medianInterval * 1.5)) {
-                $hasReactivation->description .= " Note: Account experienced a verified revenue drop of -\${$hasContraction->estimatedRevenueImpact} prior to becoming dormant.";
+                $hasReactivation->description .= " Note: Account experienced a verified revenue drop of -{$currencySymbol}{$hasContraction->estimatedRevenueImpact} prior to becoming dormant.";
                 $hasReactivation->evidence['prior_contraction_drop'] = $hasContraction->estimatedRevenueImpact;
                 $hasReactivation->evidence['prior_contraction_pct'] = $hasContraction->evidence['contraction_pct'] ?? null;
                 $hasReactivation->priorityScore = min(100.0, $hasReactivation->priorityScore + 10.0);

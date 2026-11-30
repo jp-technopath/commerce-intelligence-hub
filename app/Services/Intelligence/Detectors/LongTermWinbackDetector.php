@@ -10,6 +10,7 @@ use App\Models\CommerceCustomerPurchaseFact;
 use App\Services\Intelligence\Contracts\OpportunityDetectorInterface;
 use App\Services\Intelligence\CustomerPurchaseAnalysisService;
 use App\Services\Intelligence\DTOs\OpportunityFindingData;
+use App\Support\CommerceCurrency;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -134,10 +135,12 @@ class LongTermWinbackDetector implements OpportunityDetectorInterface
                 1
             ));
 
+            $currency = CommerceCurrency::resolveForClient($client->id);
+            $sym = CommerceCurrency::symbol($currency);
             $severity = ($lifetimeSpend >= $eval['client_spend_p90']) ? FindingSeverity::High : FindingSeverity::Medium;
 
             $title = "Long-Term Winback Opportunity: {$accountLabel} ({$daysSinceLastOrder}d inactive)";
-            $description = "Account {$accountLabel} has a verified Lifetime Net Purchasing Value of \${$lifetimeSpend} across {$episodeCount} purchasing episodes ({$orderCount} orders, Historical Purchasing-Episode Benchmark: \${$episodeBenchmark}) but has lapsed for {$daysSinceLastOrder} days. Modeled Incremental Opportunity: \${$episodeBenchmark}.";
+            $description = "Account {$accountLabel} has a verified Lifetime Net Purchasing Value of {$sym}{$lifetimeSpend} across {$episodeCount} purchasing episodes ({$orderCount} orders, Historical Purchasing-Episode Benchmark: {$sym}{$episodeBenchmark}) but has lapsed for {$daysSinceLastOrder} days. Modeled Incremental Opportunity: {$sym}{$episodeBenchmark}.";
 
             $action = "Executive outreach by Head of Sales or Commercial VP. Re-engage account leadership to discuss past service, updated enterprise product lines, and custom contractual pricing.";
 
@@ -158,6 +161,7 @@ class LongTermWinbackDetector implements OpportunityDetectorInterface
                 impactNature: 'historical_purchasing_episode_benchmark',
                 impactAssumptions: [
                     'model_type'                      => 'historical_purchasing_episode_benchmark',
+                    'currency'                        => $currency,
                     'financial_presentation_label'    => 'Historical Purchasing-Episode Benchmark',
                     'detector_version'                => self::VERSION,
                     'evaluated_at'                    => $eval['evaluated_at'],
@@ -180,10 +184,11 @@ class LongTermWinbackDetector implements OpportunityDetectorInterface
                     'is_guaranteed'                   => false,
                     'is_forecast_revenue'             => false,
                     'is_incremental_pipeline'         => false,
-                    'explanation'                     => "Historical purchasing-episode benchmark of \${$episodeBenchmark} models single reactivation basket size. This is not guaranteed revenue or pipeline forecast.",
+                    'explanation'                     => "Historical purchasing-episode benchmark of {$sym}{$episodeBenchmark} models single reactivation basket size. This is not guaranteed revenue or pipeline forecast.",
                 ],
                 evidence: [
                     'detector_version'                => self::VERSION,
+                    'currency'                        => $currency,
                     'evaluated_at'                    => $eval['evaluated_at'],
                     'cadence_threshold_days'          => $eval['cadence_threshold_days'],
                     'effective_min_dormancy'          => $eval['effective_min_dormancy'],
@@ -280,6 +285,7 @@ class LongTermWinbackDetector implements OpportunityDetectorInterface
         $disposition = 'Ineligible';
         $rationale = '';
 
+        $evalSym = CommerceCurrency::symbol(CommerceCurrency::resolveForClient($client->id));
         if ($daysSinceLastOrder < 60) {
             $disposition = 'Suppressed: Active Buyer (<60d)';
             $rationale = "Recent valid purchase on " . ($profile['latest_order_at'] ? substr($profile['latest_order_at'], 0, 10) : 'recent') . " ({$daysSinceLastOrder}d ago). Account is actively purchasing.";
@@ -295,14 +301,14 @@ class LongTermWinbackDetector implements OpportunityDetectorInterface
                 $rationale = "2 episodes within {$orderSpanDays}d. Classified as split project purchase.";
             } elseif ($lifetimeSpend < $p90Spend) {
                 $disposition = 'Suppressed: Insufficient Spend (<p90)';
-                $rationale = "2 episodes with spend \${$lifetimeSpend} < p90 threshold (\${$p90Spend}).";
+                $rationale = "2 episodes with spend {$evalSym}{$lifetimeSpend} < p90 threshold ({$evalSym}{$p90Spend}).";
             } elseif ($daysSinceLastOrder < $effectiveMinDormancy) {
                 $disposition = 'Suppressed: Cadence Not Exceeded';
                 $rationale = "Dormancy ({$daysSinceLastOrder}d) has not exceeded adaptive cadence threshold ({$effectiveMinDormancy}d).";
             } else {
                 $relationshipTier = 'provisional_two_episodes';
                 $disposition = 'Provisional Candidate (2 Episodes)';
-                $rationale = "2 independent episodes with high spend (\${$lifetimeSpend} >= p90) and span > 14d.";
+                $rationale = "2 independent episodes with high spend ({$evalSym}{$lifetimeSpend} >= p90) and span > 14d.";
             }
         } else {
             // episodeCount >= 3

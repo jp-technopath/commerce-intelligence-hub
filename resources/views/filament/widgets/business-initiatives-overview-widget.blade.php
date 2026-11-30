@@ -161,13 +161,27 @@
                     <span class="text-[11px] font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
                         Measured Outcomes
                     </span>
+                    @php
+                        $measuredCurrencySym = '$';
+                        $activeMeasuredSyms = $initiatives
+                            ->filter(fn($i) => ($i['measured_outcome_summary']['measured_count'] ?? 0) > 0)
+                            ->pluck('currency_symbol')
+                            ->filter()
+                            ->unique()
+                            ->values();
+                        if ($activeMeasuredSyms->count() === 1) {
+                            $measuredCurrencySym = $activeMeasuredSyms->first();
+                        } elseif (!empty($this->selectedClientId)) {
+                            $measuredCurrencySym = \App\Support\CommerceCurrency::symbol(\App\Support\CommerceCurrency::resolveForClient((int) $this->selectedClientId));
+                        }
+                    @endphp
                     <div class="text-2xl font-black {{ $totalMeasuredCount > 0 && $totalMeasuredRevenue > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-gray-900 dark:text-gray-100' }} mt-0.5 tabular-nums">
                         @if ($totalMeasuredCount > 0)
-                            ${{ number_format($totalMeasuredRevenue, 0) }}
+                            {{ $measuredCurrencySym }}{{ number_format($totalMeasuredRevenue, 0) }}
                         @elseif ($totalInObservation > 0)
                             {{ $totalInObservation }} active
                         @else
-                            $0
+                            {{ $measuredCurrencySym }}0
                         @endif
                     </div>
                     <span class="text-xs text-gray-500 dark:text-gray-400">
@@ -412,7 +426,7 @@
                                         @if (!empty($acc['last_order_date_label']) || !empty($acc['evaluated_date_label']))
                                             <div class="text-[11px] text-gray-500 dark:text-gray-400 flex flex-wrap items-center gap-2 pt-0.5">
                                                 @if (!empty($acc['last_order_date_label']))
-                                                    <span>Last Purchase: <strong class="text-gray-700 dark:text-gray-300">{{ $acc['last_order_date_label'] }}</strong>@if (!empty($acc['last_order_amount'])) (${{ number_format($acc['last_order_amount'], 2) }})@endif</span>
+                                                    <span>Last Purchase: <strong class="text-gray-700 dark:text-gray-300">{{ $acc['last_order_date_label'] }}</strong>@if (!empty($acc['last_order_amount'])) ({{ $acc['currency_symbol'] ?? '$' }}{{ number_format($acc['last_order_amount'], 2) }})@endif</span>
                                                 @endif
                                                 @if (!empty($acc['evaluated_date_label']))
                                                     <span>&middot; Evaluated: <strong class="text-gray-700 dark:text-gray-300">{{ $acc['evaluated_date_label'] }}</strong></span>
@@ -570,7 +584,7 @@
                                         @if (!empty($details['last_order_date_formatted']) || !empty($details['pre_dormancy_12m_spend']) || !empty($details['order_line_limitation_note']))
                                             <div class="text-[10px] text-gray-500 dark:text-gray-400 pt-1 border-t border-gray-100 dark:border-gray-800 space-y-0.5">
                                                 @if (!empty($details['pre_dormancy_12m_spend']))
-                                                    <div>Final Active 12m Spend: <strong class="text-gray-800 dark:text-gray-200">${{ number_format($details['pre_dormancy_12m_spend'], 2) }}</strong> across {{ $details['pre_dormancy_12m_orders'] ?? 0 }} order(s)</div>
+                                                    <div>Final Active 12m Spend: <strong class="text-gray-800 dark:text-gray-200">{{ $acc['currency_symbol'] ?? ($details['currency_symbol'] ?? '$') }}{{ number_format($details['pre_dormancy_12m_spend'], 2) }}</strong> across {{ $details['pre_dormancy_12m_orders'] ?? 0 }} order(s)</div>
                                                 @endif
                                                 @if (!empty($details['peak_ordering_months']))
                                                     <div>Historical Peak Months: <strong class="text-gray-800 dark:text-gray-200">{{ implode(', ', $details['peak_ordering_months']) }}</strong></div>

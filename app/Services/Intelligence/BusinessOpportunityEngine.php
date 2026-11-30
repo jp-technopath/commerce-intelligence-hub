@@ -84,6 +84,7 @@ class BusinessOpportunityEngine
             'existing_qualifying_count'  => 0,
             'newly_qualifying_count'     => 0,
             'held_new_count'             => 0,
+            'held_candidates'            => [],
             'no_longer_qualifying_count' => 0,
             'suppressed_count'           => 0,
             'freshness'                  => [],
@@ -340,6 +341,47 @@ class BusinessOpportunityEngine
                 }
 
                 // Disposition === 'newly_qualifying'
+                $holdRule = $this->matchHeldCandidateRule($client, $detKey, $canonicalId, $classification['persistence_fingerprint'], $data->evidence);
+                if ($holdRule !== null) {
+                    $summary['held_new_count']++;
+                    if (isset($detectorTelemetry[$detKey])) {
+                        $detectorTelemetry[$detKey]['held_new_count']++;
+                    }
+                    $summary['held_candidates'][] = [
+                        'client_id'            => $client->id,
+                        'detector_key'         => $detKey,
+                        'canonical_account_id' => $canonicalId,
+                        'fingerprint'          => $classification['persistence_fingerprint'],
+                        'latest_order_at'      => $data->evidence['latest_order_at'] ?? null,
+                        'hold_reason'          => (string) ($holdRule['reason'] ?? 'held_validation_exclusion'),
+                    ];
+                    $summary['findings'][] = array_merge($data->toArray(), [
+                        'fingerprint'          => $classification['persistence_fingerprint'],
+                        'canonical_account_id' => $canonicalId,
+                        'created_id'           => null,
+                        'publication_state'    => 'held_validation_exclusion',
+                        'hold_reason'          => (string) ($holdRule['reason'] ?? 'held_validation_exclusion'),
+                    ]);
+                    continue;
+                }
+
+                $approvedFingerprints = is_array($options['approved_fingerprints'] ?? null) ? $options['approved_fingerprints'] : null;
+                if ($approvedFingerprints !== null && ! $this->matchesApprovedManifestEntry($client->id, $detKey, $canonicalId, $classification['persistence_fingerprint'], $data->evidence, $approvedFingerprints)) {
+                    $summary['held_new_count']++;
+                    if (isset($detectorTelemetry[$detKey])) {
+                        $detectorTelemetry[$detKey]['held_new_count']++;
+                    }
+                    $summary['held_candidates'][] = [
+                        'client_id'            => $client->id,
+                        'detector_key'         => $detKey,
+                        'canonical_account_id' => $canonicalId,
+                        'fingerprint'          => $classification['persistence_fingerprint'],
+                        'latest_order_at'      => $data->evidence['latest_order_at'] ?? null,
+                        'hold_reason'          => 'held_unreviewed_not_in_approved_batch',
+                    ];
+                    continue;
+                }
+
                 $summary['newly_qualifying_count']++;
                 if (isset($detectorTelemetry[$detKey])) {
                     $detectorTelemetry[$detKey]['newly_qualifying']++;
@@ -591,9 +633,12 @@ class BusinessOpportunityEngine
             }
 
             $fresh->update([
+                'title'                    => $data->title,
+                'description'              => $data->description,
                 'confidence_score'         => $data->confidenceScore,
                 'priority_score'           => $data->priorityScore,
                 'estimated_revenue_impact' => $data->estimatedRevenueImpact,
+                'impact_assumptions_json'  => $data->impactAssumptions,
                 'evidence_json'            => array_merge($oldEvidence, $data->evidence, [
                     'canonical_account_id'  => $canonicalId,
                     'observation_refreshed' => true,
@@ -676,5 +721,99 @@ class BusinessOpportunityEngine
                 'notes'                 => $reason,
             ]);
         });
+    }
+
+    /**
+     * Check client monitoring_config['held_opportunity_candidates'] for episode-scoped validation holds.
+     *
+     * @param  array<string, mixed>  $evidence
+     * @return array<string, mixed>|null
+     */
+    protected function matchHeldCandidateRule(
+        Client $client,
+        string $detectorKey,
+        ?string $canonicalId,
+        string $fingerprint,
+        array $evidence
+    ): ?array {
+        $holds = $client->monitoring_config['held_opportunity_candidates'] ?? [];
+        if (! is_array($holds) || empty($holds)) {
+            return null;
+        }
+
+        $latestOrderDate = ! empty($evidence['latest_order_at'])
+            ? substr((string) $evidence['latest_order_at'], 0, 10)
+            : null;
+
+        foreach ($holds as $rule) {
+            if (! is_array($rule) || ($rule['active'] ?? true) === false) {
+                continue;
+            }
+            if (! empty($rule['detector_key']) && (string) $rule['detector_key'] !== $detectorKey) {
+                continue;
+            }
+
+            $targetMatched = false;
+            if (! empty($rule['fingerprint']) && (string) $rule['fingerprint'] === $fingerprint) {
+                $targetMatched = true;
+            }
+            if (! empty($rule['canonical_account_id']) && $canonicalId && (string) $rule['canonical_account_id'] === $canonicalId) {
+                $targetMatched = true;
+            }
+            if (! $targetMatched) {
+                continue;
+            }
+
+            // Hold applies only to the reviewed episode; if the customer places a newer order, re-evaluation unlocks naturally
+            if (! empty($rule['episode_latest_order_date'])) {
+                if ($latestOrderDate !== (string) $rule['episode_latest_order_date']) {
+                    continue;
+                }
+            }
+
+            return $rule;
+        }
+
+        return null;
+    }
+
+    /**
+     * Verify a candidate strictly matches a reviewed & approved publication manifest entry.
+     *
+     * @param  array<string, mixed>  $evidence
+     * @param  array<string, array<string, mixed>>  $approvedManifest
+     */
+    protected function matchesApprovedManifestEntry(
+        int $clientId,
+        string $detectorKey,
+        ?string $canonicalId,
+        string $fingerprint,
+        array $evidence,
+        array $approvedManifest
+    ): bool {
+        $entry = $approvedManifest[$fingerprint] ?? null;
+        if (! is_array($entry)) {
+            return false;
+        }
+
+        if (isset($entry['client_id']) && (int) $entry['client_id'] !== $clientId) {
+            return false;
+        }
+        if (! empty($entry['detector_key']) && (string) $entry['detector_key'] !== $detectorKey) {
+            return false;
+        }
+        if (! empty($entry['canonical_account_id']) && $canonicalId && (string) $entry['canonical_account_id'] !== $canonicalId) {
+            return false;
+        }
+        if (! empty($entry['latest_order_date'])) {
+            $actualDate = ! empty($evidence['latest_order_at'])
+                ? substr((string) $evidence['latest_order_at'], 0, 10)
+                : null;
+            if ($actualDate !== (string) $entry['latest_order_date']) {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

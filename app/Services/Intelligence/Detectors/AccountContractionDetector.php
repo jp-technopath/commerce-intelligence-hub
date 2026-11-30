@@ -10,6 +10,7 @@ use App\Models\CommerceCustomerPurchaseFact;
 use App\Services\Intelligence\Contracts\OpportunityDetectorInterface;
 use App\Services\Intelligence\CustomerPurchaseAnalysisService;
 use App\Services\Intelligence\DTOs\OpportunityFindingData;
+use App\Support\CommerceCurrency;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -125,6 +126,8 @@ class AccountContractionDetector implements OpportunityDetectorInterface
                 $confidenceScore = min($confidenceScore, 0.65);
             }
 
+            $currency = CommerceCurrency::resolveForClient($client->id);
+            $sym = CommerceCurrency::symbol($currency);
             $revenueDrop = $contraction['revenue_drop'];
             $contractionPct = $contraction['contraction_pct'];
             $lifetimeSpend = $profile['lifetime_spend'];
@@ -144,8 +147,8 @@ class AccountContractionDetector implements OpportunityDetectorInterface
                 1
             ));
 
-            $title = "Account Spend Contraction: {$accountLabel} (-{$contractionPct}% / -\${$revenueDrop} run-rate)";
-            $description = "Account {$accountLabel} exhibits an observed quarterly spending decline of {$contractionPct}% over the trailing {$contraction['eval_window_days']}-day evaluation period. Quarterly spend run-rate fell from \${$contraction['baseline_spend']} ({$contraction['baseline_orders']} orders) to \${$contraction['eval_spend']} ({$contraction['eval_orders']} orders), representing an observed spending reduction of -\${$revenueDrop}.";
+            $title = "Account Spend Contraction: {$accountLabel} (-{$contractionPct}% / -{$sym}{$revenueDrop} run-rate)";
+            $description = "Account {$accountLabel} exhibits an observed quarterly spending decline of {$contractionPct}% over the trailing {$contraction['eval_window_days']}-day evaluation period. Quarterly spend run-rate fell from {$sym}{$contraction['baseline_spend']} ({$contraction['baseline_orders']} orders) to {$sym}{$contraction['eval_spend']} ({$contraction['eval_orders']} orders), representing an observed spending reduction of -{$sym}{$revenueDrop}.";
 
             $action = "Investigate reduced purchasing volume. Contact buyer to identify lost product categories, competitor substitution, or service satisfaction issues.";
 
@@ -166,6 +169,7 @@ class AccountContractionDetector implements OpportunityDetectorInterface
                 impactNature: 'observed_spending_decline',
                 impactAssumptions: [
                     'model_type'             => 'observed_quarterly_run_rate_decline',
+                    'currency'               => $currency,
                     'detector_version'       => self::VERSION,
                     'evaluated_at'           => $referenceDate->toIso8601String(),
                     'cadence_threshold_days' => $contraction['eval_window_days'],
@@ -183,10 +187,13 @@ class AccountContractionDetector implements OpportunityDetectorInterface
                     'baseline_window_days'   => $contraction['baseline_days'],
                     'has_outlier_treatment'  => $contraction['has_outlier_normalization'] ?? false,
                     'outliers'               => $contraction['outlier_orders'] ?? [],
-                    'explanation'            => "Observed run-rate decline of -\${$revenueDrop} over {$contraction['eval_window_days']} days relative to baseline spend.",
+                    'is_guaranteed'          => false,
+                    'is_incremental_pipeline' => false,
+                    'explanation'            => "Observed run-rate decline of -{$sym}{$revenueDrop} over {$contraction['eval_window_days']} days relative to baseline spend (historical commercial risk observation, not guaranteed recoverable revenue).",
                 ],
                 evidence: [
                     'detector_version'       => self::VERSION,
+                    'currency'               => $currency,
                     'evaluated_at'           => $referenceDate->toIso8601String(),
                     'cadence_threshold_days' => $contraction['eval_window_days'],
                     'effective_min_dormancy' => $contraction['eval_window_days'],

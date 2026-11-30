@@ -899,4 +899,280 @@ class IntelligenceExecutionAndSchedulingTest extends TestCase
         $this->assertSame('verified_clean', $ownershipAudit['status']);
         $this->assertSame(0, $ownershipAudit['cross_tenant_order_mismatches']);
     }
+
+    public function test_cambro_eur_source_currency_formatting_across_detectors_explanations_and_refresh(): void
+    {
+        \App\Support\CommerceCurrency::clearCache();
+        [$client, $integration] = $this->createCommerceClient('Cambro EUR Client');
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(450), $this->now->copy()->subMinutes(10));
+
+        // Seed 21 baseline buyers + 1 reactivation account in EUR
+        for ($i = 1; $i <= 21; $i++) {
+            $hash = hash('sha256', "eur_base_{$i}");
+            foreach ([360, 270, 180, 90, 20] as $dAgo) {
+                CommerceOrder::create([
+                    'client_id'              => $client->id,
+                    'integration_id'         => $integration->id,
+                    'source'                 => 'magento',
+                    'source_order_id'        => "eur_b_{$i}_{$dAgo}",
+                    'customer_identity_hash' => $hash,
+                    'canonical_account_id'   => "cid_eur_{$i}",
+                    'registered_customer_id' => "eur_{$i}",
+                    'order_date'             => $this->now->copy()->subDays($dAgo),
+                    'net_revenue'            => 450.0,
+                    'currency'               => 'EUR',
+                    'is_valid'               => true,
+                ]);
+            }
+            CommerceCustomerPurchaseFact::create([
+                'client_id'                  => $client->id,
+                'customer_identity_hash'     => $hash,
+                'canonical_account_id'       => "cid_eur_{$i}",
+                'customer_id'                => "eur_{$i}",
+                'first_valid_order_at'       => $this->now->copy()->subDays(360),
+                'latest_valid_order_at'      => $this->now->copy()->subDays(20),
+                'lifetime_valid_order_count' => 5,
+                'lifetime_net_revenue'       => 2250.0,
+                'is_registered_customer'     => true,
+            ]);
+        }
+
+        $targetHash = hash('sha256', 'eur_reactivation_target');
+        foreach ([320, 290, 260, 125] as $dAgo) {
+            CommerceOrder::create([
+                'client_id'              => $client->id,
+                'integration_id'         => $integration->id,
+                'source'                 => 'magento',
+                'source_order_id'        => "eur_t_{$dAgo}",
+                'customer_identity_hash' => $targetHash,
+                'canonical_account_id'   => 'cid_eur_target',
+                'registered_customer_id' => 'eur_target',
+                'order_date'             => $this->now->copy()->subDays($dAgo),
+                'net_revenue'            => 600.0,
+                'currency'               => 'EUR',
+                'is_valid'               => true,
+            ]);
+        }
+        CommerceCustomerPurchaseFact::create([
+            'client_id'                  => $client->id,
+            'customer_identity_hash'     => $targetHash,
+            'canonical_account_id'       => 'cid_eur_target',
+            'customer_id'                => 'eur_target',
+            'first_valid_order_at'       => $this->now->copy()->subDays(320),
+            'latest_valid_order_at'      => $this->now->copy()->subDays(125),
+            'lifetime_valid_order_count' => 4,
+            'lifetime_net_revenue'       => 2400.0,
+            'is_registered_customer'     => true,
+        ]);
+
+        // Legacy Finding initially stored with $ prose
+        $fp = app(OpportunityCoordinator::class)->generateFingerprint($client->id, B2bAccountReactivationDetector::KEY, $targetHash);
+        $finding = Finding::create([
+            'client_id'                => $client->id,
+            'finding_type'             => 'opportunity',
+            'finding_pillar'           => FindingPillar::GrowthOpportunity,
+            'finding_category'         => FindingCategory::Customer,
+            'source_type'              => 'detector',
+            'source_id'                => B2bAccountReactivationDetector::KEY,
+            'fingerprint'              => $fp,
+            'account_identity_hash'    => $targetHash,
+            'title'                    => 'Old Title',
+            'description'              => 'Old $600 description',
+            'severity'                 => FindingSeverity::Medium,
+            'confidence_score'         => 0.90,
+            'priority_score'           => 80.0,
+            'estimated_revenue_impact' => 600.0,
+            'impact_nature'            => 'historical_reorder_value',
+            'status'                   => FindingStatus::New,
+            'detected_at'              => $this->now->copy()->subDays(5),
+        ]);
+
+        app(BusinessOpportunityEngine::class)->evaluateClient($client, false, [
+            'respect_frequency'      => false,
+            'enforce_sync_freshness' => false,
+            'publish_new_candidates' => false,
+            'record_execution_log'   => false,
+        ]);
+
+        $finding->refresh();
+        $this->assertStringContainsString('€600', $finding->description);
+        $this->assertStringNotContainsString('$', $finding->description);
+        $this->assertSame('EUR', $finding->evidence_json['currency'] ?? null);
+        $this->assertFalse($finding->impact_assumptions_json['is_guaranteed'] ?? true);
+
+        $exp = app(OpportunityExplanationService::class)->explainFinding($finding);
+        $this->assertSame('EUR', $exp['currency']);
+        $this->assertSame('€', $exp['currency_symbol']);
+        $this->assertStringContainsString('€600.00', $exp['concise_explanation']);
+        $this->assertStringNotContainsString('$', $exp['concise_explanation']);
+
+        $initiatives = \App\Services\Security\ClientScopeContext::forClient(
+            $client,
+            fn () => app(\App\Services\Intelligence\InitiativeAggregationService::class)->getInitiatives($client)
+        );
+        $this->assertNotEmpty($initiatives);
+        $init = $initiatives->first();
+        $this->assertSame('EUR', $init['currency']);
+        $this->assertSame('€', $init['currency_symbol']);
+        $this->assertStringContainsString('€', (string) $init['formatted_relationship_value']);
+    }
+
+    public function test_failed_clarity_sync_does_not_advance_source_window_or_generate_unsupported_observations(): void
+    {
+        [$client] = $this->createCommerceClient('Clarity Freshness Guard Client', [
+            'disable_builtin_detectors' => false,
+        ]);
+
+        $clarity = Integration::create([
+            'client_id'        => $client->id,
+            'integration_type' => 'clarity',
+            'status'           => 'active',
+            'config_json'      => [],
+        ]);
+
+        // Latest BehavioralMetric is 2 days ago (2026-11-28 relative to 2026-11-30), followed by failed Clarity syncs
+        \App\Models\BehavioralMetric::create([
+            'client_id'     => $client->id,
+            'date'          => $this->now->copy()->subDays(2)->toDateString(),
+            'source'        => 'clarity',
+            'traffic'       => 621,
+            'script_errors' => 397,
+        ]);
+        \App\Models\BehavioralMetric::create([
+            'client_id'     => $client->id,
+            'date'          => $this->now->copy()->subDays(5)->toDateString(),
+            'source'        => 'clarity',
+            'traffic'       => 769,
+            'script_errors' => 27,
+        ]);
+
+        SyncLog::create([
+            'integration_id' => $clarity->id,
+            'status'         => SyncStatus::Failed,
+            'started_at'     => $this->now->copy()->subHours(2),
+            'completed_at'   => $this->now->copy()->subHours(2)->addSeconds(30),
+            'error_message'  => 'cURL error 28: Operation timed out after 30001 milliseconds',
+        ]);
+
+        $staleEnd = $this->now->copy()->subDays(2)->toDateString();
+        $staleStart = $this->now->copy()->subDays(4)->toDateString();
+        $existingScript = Finding::create([
+            'client_id'        => $client->id,
+            'finding_type'     => 'technical.script_error',
+            'finding_pillar'   => FindingPillar::TechnicalHealth,
+            'finding_category' => FindingCategory::Technical,
+            'source_type'      => 'sitewide',
+            'source_id'        => 'clarity_script_errors',
+            'fingerprint'      => "{$client->id}:technical.script_error:sitewide:clarity_script_errors:ep_20261107",
+            'title'            => 'Storewide JavaScript error rate increased (+808.5% per monitored session)',
+            'description'      => 'Verified Nov 28 Clarity observation.',
+            'severity'         => FindingSeverity::High,
+            'status'           => FindingStatus::UnderReview,
+            'detected_at'      => $this->now->copy()->subDays(10),
+            'evidence_json'    => [
+                'sources'             => ['clarity'],
+                'error_count'         => 437,
+                'monitored_sessions'  => 1370,
+                'source_window_start' => $staleStart,
+                'source_window_end'   => $staleEnd,
+            ],
+            'metadata_json'    => [
+                'episode_id'          => 'ep_20261107',
+                'base_scope_key'      => "{$client->id}:technical.script_error:sitewide:clarity_script_errors",
+                'source_window_start' => $staleStart,
+                'source_window_end'   => $staleEnd,
+                'last_observed_at'    => "{$staleEnd}T23:59:59+00:00",
+                'observation_history' => [['observed_at' => $staleEnd, 'source_window_end' => $staleEnd]],
+            ],
+        ]);
+
+        app(\App\Services\Intelligence\ChangeDetectionEngine::class)->run($client);
+
+        $existingScript->refresh();
+        $this->assertSame($staleEnd, $existingScript->metadata_json['source_window_end'] ?? null);
+        $this->assertSame("{$staleEnd}T23:59:59+00:00", $existingScript->metadata_json['last_observed_at'] ?? null);
+        $this->assertSame(437, $existingScript->evidence_json['error_count'] ?? null);
+        $this->assertCount(1, $existingScript->metadata_json['observation_history'] ?? []);
+        $this->assertSame(1, Finding::where('client_id', $client->id)->where('finding_type', 'technical.script_error')->count());
+    }
+
+    public function test_episode_candidate_hold_and_approved_manifest_guard_hold_failed_candidate_without_blocking_valid_batch(): void
+    {
+        $approvedHash = hash('sha256', 'manifest_approved_account');
+        $heldHash = hash('sha256', 'held_412d_account');
+        $unreviewedHash = hash('sha256', 'unreviewed_not_in_manifest');
+
+        [$client, $integration] = $this->createCommerceClient('Manifest & Hold Client', [
+            'intelligence_detectors' => [
+                'detectors' => [
+                    ['key' => ReplenishmentCadenceDetector::KEY, 'enabled' => true],
+                    ['key' => B2bAccountReactivationDetector::KEY, 'enabled' => false],
+                    ['key' => AccountContractionDetector::KEY, 'enabled' => false],
+                    ['key' => LongTermWinbackDetector::KEY, 'enabled' => false],
+                ],
+            ],
+            'held_opportunity_candidates' => [
+                [
+                    'canonical_account_id'      => 'cid_held_412d',
+                    'detector_key'              => ReplenishmentCadenceDetector::KEY,
+                    'episode_latest_order_date' => $this->now->copy()->subDays(412)->toDateString(),
+                    'reason'                    => 'held_insufficient_recurring_intervals',
+                    'active'                    => true,
+                ],
+            ],
+        ]);
+        $this->seedSyncLog($integration, $this->now->copy()->subDays(1200), $this->now->copy()->subMinutes(10));
+
+        for ($i = 1; $i <= 21; $i++) {
+            $this->seedOrderAndFact($client, $integration, hash('sha256', "mh_fill_{$i}"), "cid_mhf_{$i}", [360, 270, 180, 90, 20], 300.0);
+        }
+
+        // Approved regular reorder candidate (interval=30d, last=29d)
+        $this->seedOrderAndFact($client, $integration, $approvedHash, 'cid_approved_rep', [149, 119, 89, 59, 29], 500.0);
+        // Unreviewed regular reorder candidate NOT placed in approved manifest
+        $this->seedOrderAndFact($client, $integration, $unreviewedHash, 'cid_unreviewed_rep', [149, 119, 89, 59, 29], 450.0);
+        // Held 412d 2-interval candidate (1120 - 810 - 412 -> median=405, last=412)
+        $this->seedOrderAndFact($client, $integration, $heldHash, 'cid_held_412d', [1120, 810, 412], 270.0);
+
+        $approvedFp = app(OpportunityCoordinator::class)->generateFingerprint($client->id, ReplenishmentCadenceDetector::KEY, $approvedHash);
+        $manifestPath = storage_path('app/private/test_approved_manifest_' . uniqid() . '.json');
+        @mkdir(dirname($manifestPath), 0700, true);
+        file_put_contents($manifestPath, json_encode([
+            [
+                'client_id'            => $client->id,
+                'detector_key'         => ReplenishmentCadenceDetector::KEY,
+                'canonical_account_id' => 'cid_approved_rep',
+                'fingerprint'          => $approvedFp,
+                'latest_order_date'    => $this->now->copy()->subDays(29)->toDateString(),
+            ],
+        ]));
+
+        try {
+            $this->artisan('forge:publish-reviewed-opportunities', [
+                '--client'           => [$client->id],
+                '--manifest'         => $manifestPath,
+                '--apply'            => true,
+                '--confirm-reviewed' => true,
+                '--format'           => 'json',
+            ])->assertExitCode(0);
+        } finally {
+            @unlink($manifestPath);
+        }
+
+        // Approved candidate published cleanly; held & unreviewed candidates remain unpublished
+        $this->assertDatabaseHas('findings', ['client_id' => $client->id, 'account_identity_hash' => $approvedHash]);
+        $this->assertDatabaseMissing('findings', ['client_id' => $client->id, 'account_identity_hash' => $heldHash]);
+        $this->assertDatabaseMissing('findings', ['client_id' => $client->id, 'account_identity_hash' => $unreviewedHash]);
+
+        // Live automated run with publish_new_candidates = true MUST keep held candidate excluded for the same 2025 episode
+        app(BusinessOpportunityEngine::class)->evaluateClient($client, false, [
+            'respect_frequency'      => false,
+            'enforce_sync_freshness' => false,
+            'publish_new_candidates' => true,
+            'record_execution_log'   => false,
+        ]);
+
+        $this->assertDatabaseMissing('findings', ['client_id' => $client->id, 'account_identity_hash' => $heldHash]);
+        $this->assertDatabaseHas('findings', ['client_id' => $client->id, 'account_identity_hash' => $unreviewedHash]);
+    }
 }

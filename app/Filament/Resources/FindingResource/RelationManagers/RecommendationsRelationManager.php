@@ -66,7 +66,9 @@ class RecommendationsRelationManager extends RelationManager
 
                 Tables\Columns\TextColumn::make('outcome.actual_impact')
                     ->label('Actual Impact')
-                    ->formatStateUsing(fn ($state) => $state ? '$' . number_format($state, 2) : '—')
+                    ->formatStateUsing(fn ($state, $record) => $state
+                        ? \App\Support\CommerceCurrency::format((float) $state, \App\Support\CommerceCurrency::resolveForClient($record->finding?->client_id))
+                        : '—')
                     ->color(fn ($state) => $state > 0 ? 'success' : ($state < 0 ? 'danger' : 'gray')),
             ])
             ->actions([

@@ -91,11 +91,14 @@ class VerifyIntegrationOwnershipJob implements ShouldQueue
         }
 
         $payload = [
-            'audit_id'                       => $this->auditId,
-            'verified_at'                    => now()->toIso8601String(),
-            'status'                         => $crossTenantTotal === 0 ? 'verified_clean' : 'cross_tenant_mismatch_detected',
-            'cross_tenant_order_mismatches'  => $crossTenantTotal,
-            'integrations'                   => $rows,
+            'audit_id'                               => $this->auditId,
+            'verified_at'                            => now()->toIso8601String(),
+            'status'                                 => $crossTenantTotal === 0 ? 'verified_clean' : 'cross_tenant_mismatch_detected',
+            'cross_tenant_order_mismatches'          => $crossTenantTotal,
+            'opportunity_execution_enabled'          => (bool) config('intelligence.opportunity_execution.enabled', true),
+            'opportunity_publish_new_candidates_effective' => (bool) config('intelligence.opportunity_execution.publish_new_candidates', false),
+            'opportunity_run_time_utc'               => (string) config('intelligence.opportunity_execution.run_time', '02:15'),
+            'integrations'                           => $rows,
         ];
 
         Cache::put(self::CACHE_KEY, $payload, now()->addMinutes(30));

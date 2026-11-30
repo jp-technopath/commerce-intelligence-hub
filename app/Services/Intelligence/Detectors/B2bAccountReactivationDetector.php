@@ -10,6 +10,7 @@ use App\Models\CommerceCustomerPurchaseFact;
 use App\Services\Intelligence\Contracts\OpportunityDetectorInterface;
 use App\Services\Intelligence\CustomerPurchaseAnalysisService;
 use App\Services\Intelligence\DTOs\OpportunityFindingData;
+use App\Support\CommerceCurrency;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 
@@ -163,6 +164,8 @@ class B2bAccountReactivationDetector implements OpportunityDetectorInterface
 
             // Grounded economic modeling:
             // Verified historical spend & AOV
+            $currency = CommerceCurrency::resolveForClient($client->id);
+            $sym = CommerceCurrency::symbol($currency);
             $aov = $profile['historical_aov'];
             $lifetimeSpend = $profile['lifetime_spend'];
 
@@ -190,7 +193,7 @@ class B2bAccountReactivationDetector implements OpportunityDetectorInterface
                 $impactNature = 'historical_reorder_value';
             }
 
-            $description = "Account {$accountLabel} has not ordered in {$daysSinceLastOrder} days, exceeding its expected cycle of {$medianInterval} days (threshold: {$dormancyThresholdDays}d). Lifetime spend: \${$lifetimeSpend} across {$orderCount} orders (AOV: \${$aov}).";
+            $description = "Account {$accountLabel} has not ordered in {$daysSinceLastOrder} days, exceeding its expected cycle of {$medianInterval} days (threshold: {$dormancyThresholdDays}d). Lifetime spend: {$sym}{$lifetimeSpend} across {$orderCount} orders (AOV: {$sym}{$aov}).";
 
             $action = "Initiate targeted account management check-in. Review past order history and present tailored replenishment catalog or volume incentives.";
 
@@ -211,6 +214,7 @@ class B2bAccountReactivationDetector implements OpportunityDetectorInterface
                 impactNature: $impactNature,
                 impactAssumptions: [
                     'model_type'                  => $impactNature,
+                    'currency'                    => $currency,
                     'detector_version'            => self::VERSION,
                     'evaluated_at'                => $referenceDate->toIso8601String(),
                     'cadence_threshold_days'      => $dormancyThresholdDays,
@@ -226,10 +230,11 @@ class B2bAccountReactivationDetector implements OpportunityDetectorInterface
                     'is_guaranteed'               => false,
                     'is_incremental_pipeline'     => false,
                     'is_provisional'              => $isProvisional,
-                    'explanation'                 => "Opportunity benchmark based on account's historical average order value of \${$aov}.",
+                    'explanation'                 => "Historical order-value benchmark of {$sym}{$aov} based on past account orders; not guaranteed revenue or a verified financial outcome.",
                 ],
                 evidence: [
                     'detector_version'       => self::VERSION,
+                    'currency'               => $currency,
                     'evaluated_at'           => $referenceDate->toIso8601String(),
                     'cadence_threshold_days' => $dormancyThresholdDays,
                     'effective_min_dormancy' => $dormancyThresholdDays,

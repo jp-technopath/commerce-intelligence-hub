@@ -308,7 +308,7 @@ return [
     'opportunity_execution' => [
         'enabled'                => env('OPPORTUNITY_EXECUTION_ENABLED', true),
         'run_time'               => env('OPPORTUNITY_NIGHTLY_RUN_TIME', '02:15'),
-        'publish_new_candidates' => env('OPPORTUNITY_PUBLISH_NEW_CANDIDATES', false),
+        'publish_new_candidates' => (bool) env('OPPORTUNITY_PUBLISH_NEW_CANDIDATES', true),
     ],
 
 ];
