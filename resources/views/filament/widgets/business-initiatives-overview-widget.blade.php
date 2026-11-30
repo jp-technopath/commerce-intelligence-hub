@@ -329,7 +329,8 @@
                                 </div>
                                 @if ($selectedInitiative['has_relationship_value'])
                                     <div class="text-[11px] text-gray-500 dark:text-gray-400 mt-1" title="{{ $selectedInitiative['relationship_value_definition'] }}">
-                                        Relationship Value: <strong class="text-gray-800 dark:text-gray-200">{{ $selectedInitiative['formatted_relationship_value'] }}</strong>
+                                        Historical Relationship Value (Prior Spend): <strong class="text-gray-800 dark:text-gray-200">{{ $selectedInitiative['formatted_relationship_value'] }}</strong>
+                                        <span class="block text-[10px] text-gray-400 dark:text-gray-500">(prior realized spend &mdash; not modeled winback)</span>
                                     </div>
                                 @endif
                                 @if (!empty($selectedInitiative['context_metric_badge']))
@@ -399,6 +400,10 @@
                                                 <span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-medium bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800" title="Magento Customer ID">
                                                     CID: #{{ $acc['customer_id'] }}
                                                 </span>
+                                            @elseif (!empty($acc['is_guest_account']))
+                                                <span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300 border border-gray-200 dark:border-gray-700" title="Guest Checkout Account">
+                                                    Guest Account
+                                                </span>
                                             @endif
                                             <span class="px-2 py-0.5 text-[10px] font-bold rounded-md bg-primary-50 text-primary-700 dark:bg-primary-950 dark:text-primary-300 border border-primary-200 dark:border-primary-800">
                                                 {{ $acc['opportunity_type'] ?? 'Commercial Opportunity' }}
@@ -406,6 +411,11 @@
                                             <span class="px-2 py-0.5 text-[10px] font-semibold rounded-md bg-{{ $acc['contact_badge_color'] ?? 'slate' }}-50 text-{{ $acc['contact_badge_color'] ?? 'slate' }}-700 dark:bg-{{ $acc['contact_badge_color'] ?? 'slate' }}-950 dark:text-{{ $acc['contact_badge_color'] ?? 'slate' }}-300 border border-{{ $acc['contact_badge_color'] ?? 'slate' }}-200 dark:border-{{ $acc['contact_badge_color'] ?? 'slate' }}-800" title="{{ $acc['contact_status_label'] ?? '' }}">
                                                 {{ $acc['contact_badge'] ?? 'Contact Recorded' }}
                                             </span>
+                                            @if (count($acc['historical_contacts'] ?? []) > 1)
+                                                <span class="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800" title="Multiple historical contacts recorded across order history">
+                                                    {{ count($acc['historical_contacts']) }} Historical Contacts
+                                                </span>
+                                            @endif
                                             @if (!empty($acc['requires_revalidation']))
                                                 <span class="px-1.5 py-0.5 text-[10px] font-bold rounded bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 border border-rose-300 dark:border-rose-800" title="{{ $acc['revalidation_reason'] ?? 'Detector evidence requires re-evaluation' }}">
                                                     Revalidation Required
@@ -423,6 +433,37 @@
                                                 {{ $acc['company_name'] }}
                                             </div>
                                         @endif
+
+                                        <div class="text-xs text-gray-600 dark:text-gray-300 flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5">
+                                            @if (!empty($acc['customer_email']))
+                                                <span>
+                                                    <span class="text-gray-500 dark:text-gray-400">{{ !empty($acc['is_guest_account']) ? 'Guest Email:' : 'Email:' }}</span>
+                                                    <strong class="font-medium text-gray-900 dark:text-gray-100">{{ $acc['customer_email'] }}</strong>
+                                                    @if (empty($acc['contact_is_verified']))
+                                                        <span class="text-[11px] text-amber-700 dark:text-amber-300">(unverified — confirm buyer role)</span>
+                                                    @endif
+                                                </span>
+                                            @else
+                                                <span class="text-gray-500 dark:text-gray-400">Email: Not recorded in Magento</span>
+                                            @endif
+                                            @if (!empty($acc['latest_order_increment_id']))
+                                                <span class="text-gray-300 dark:text-gray-700">&middot;</span>
+                                                <span class="text-gray-500 dark:text-gray-400">Order <code class="font-mono text-[11px] text-gray-700 dark:text-gray-300">#{{ $acc['latest_order_increment_id'] }}</code></span>
+                                            @endif
+                                            @if (!empty($acc['finding_detail_url']))
+                                                <span class="text-gray-300 dark:text-gray-700">&middot;</span>
+                                                <a href="{{ $acc['finding_detail_url'] }}" class="text-[11px] font-medium text-primary-600 dark:text-primary-400 hover:underline">
+                                                    View Finding &amp; Source Orders &rarr;
+                                                </a>
+                                            @endif
+                                        </div>
+
+                                        @if (!empty($acc['missing_attributes_note']))
+                                            <div class="text-[11px] text-amber-700 dark:text-amber-300/90 pt-0.5">
+                                                {{ $acc['missing_attributes_note'] }}
+                                            </div>
+                                        @endif
+
                                         @if (!empty($acc['last_order_date_label']) || !empty($acc['evaluated_date_label']))
                                             <div class="text-[11px] text-gray-500 dark:text-gray-400 flex flex-wrap items-center gap-2 pt-0.5">
                                                 @if (!empty($acc['last_order_date_label']))
@@ -524,9 +565,9 @@
 
                                 {{-- Recommended Next Action & Outcome Gating --}}
                                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-gray-100 dark:border-gray-800/80 text-xs">
-                                    <div class="flex items-start sm:items-center gap-1.5 text-gray-800 dark:text-gray-200 flex-1 min-w-0">
-                                        <x-heroicon-m-arrow-right-circle class="w-4 h-4 text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5 sm:mt-0" />
-                                        <span class="font-medium truncate">
+                                    <div class="flex items-start gap-1.5 text-gray-800 dark:text-gray-200 flex-1 min-w-0">
+                                        <x-heroicon-m-arrow-right-circle class="w-4 h-4 text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
+                                        <span class="font-medium leading-relaxed">
                                             <strong class="font-bold text-gray-900 dark:text-gray-100">Next Action:</strong>
                                             {{ $acc['recommended_action'] ?? $acc['suggested_action'] }}
                                         </span>
@@ -628,6 +669,33 @@
                                         <p class="text-gray-600 dark:text-gray-400 text-[11px] leading-relaxed">
                                             {{ $details['contact_verification'] ?? ($details['contact_status'] ?? 'Contact status verified from customer records.') }}
                                         </p>
+                                        @if (!empty($acc['customer_email']) || !empty($acc['customer_name']))
+                                            <div class="text-[11px] text-gray-700 dark:text-gray-300 pt-1 border-t border-gray-100 dark:border-gray-800">
+                                                Recorded Contact: <strong>{{ $acc['customer_name'] ?? 'Unnamed buyer' }}</strong>
+                                                @if (!empty($acc['customer_email']))
+                                                    <span class="font-mono text-[10px]">({{ $acc['customer_email'] }})</span>
+                                                @endif
+                                            </div>
+                                        @endif
+                                        @if (count($acc['historical_contacts'] ?? []) > 1)
+                                            <div class="text-[10px] text-gray-600 dark:text-gray-400 pt-1 border-t border-gray-100 dark:border-gray-800 space-y-1">
+                                                <div class="font-semibold text-gray-700 dark:text-gray-300">Historical Contacts Across Orders:</div>
+                                                @foreach ($acc['historical_contacts'] as $hc)
+                                                    <div class="flex flex-wrap items-center justify-between gap-1">
+                                                        <span>
+                                                            <strong>{{ $hc['customer_name'] ?? 'Unnamed' }}</strong>
+                                                            @if (!empty($hc['customer_email']))
+                                                                <code class="font-mono">{{ $hc['customer_email'] }}</code>
+                                                            @endif
+                                                            · {{ $hc['order_count'] ?? 1 }}x ({{ $hc['latest_order_at'] ?? '?' }})
+                                                        </span>
+                                                        <span class="px-1 py-0.5 rounded bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[9px] font-semibold">
+                                                            {{ $hc['badge_text'] ?? 'Requires Verification' }}
+                                                        </span>
+                                                    </div>
+                                                @endforeach
+                                            </div>
+                                        @endif
                                         @if (!empty($acc['contact_provenance']))
                                             <div class="text-[10px] text-gray-500 dark:text-gray-400 pt-1 space-y-0.5 border-t border-gray-100 dark:border-gray-800 mt-1">
                                                 <div>Source: <strong>{{ $acc['contact_provenance']['verification_source'] }}</strong></div>
@@ -652,7 +720,19 @@
                                             <span>Identity & Execution Trail</span>
                                         </div>
                                         <div class="text-[11px] text-gray-600 dark:text-gray-400 space-y-0.5">
-                                            <div>Account Hash: <code class="font-mono text-[10px]">{{ $acc['account_hash'] ?? 'N/A' }}</code></div>
+                                            @if (!empty($acc['source_reference']['account_type_label']))
+                                                <div>Source Account: <strong>{{ $acc['source_reference']['account_type_label'] }}</strong></div>
+                                            @endif
+                                            @if (!empty($acc['source_reference']['fact_id']))
+                                                <div>Purchase Fact: <code class="font-mono text-[10px]">#{{ $acc['source_reference']['fact_id'] }}</code> ({{ $acc['source_reference']['valid_order_count'] ?? 0 }} valid orders)</div>
+                                            @endif
+                                            @if (!empty($acc['latest_order_increment_id']))
+                                                <div>Latest Order: <code class="font-mono text-[10px]">#{{ $acc['latest_order_increment_id'] }}</code>@if (!empty($acc['source_reference']['latest_order_date'])) ({{ $acc['source_reference']['latest_order_date'] }})@endif</div>
+                                            @endif
+                                            @if (!empty($acc['canonical_account_id']))
+                                                <div>Canonical ID (internal): <code class="font-mono text-[10px]">{{ $acc['canonical_account_id'] }}</code></div>
+                                            @endif
+                                            <div>Internal Hash: <code class="font-mono text-[10px]">{{ $acc['account_hash'] ?? 'N/A' }}</code></div>
                                             <div>Assigned To: <strong>{{ $acc['assigned_user_name'] ?? 'Unassigned' }}</strong></div>
                                             @if (!empty($acc['approved_by_name']))
                                                 <div>Approved By: <strong>{{ $acc['approved_by_name'] }}</strong> ({{ $acc['approved_at'] }})</div>

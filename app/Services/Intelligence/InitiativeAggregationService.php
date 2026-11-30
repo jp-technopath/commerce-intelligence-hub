@@ -123,7 +123,7 @@ class InitiativeAggregationService
             $targetClient = $first->client;
             $strategicGoal = $this->resolveStrategicGoal($first);
 
-            $initiative = $this->buildInitiativeSummary($targetClient, $strategicGoal, $groupFindings);
+            $initiative = $this->buildInitiativeSummary($targetClient, $strategicGoal, $groupFindings, $currentUser);
             $initiatives->push($initiative);
         }
 
@@ -196,39 +196,59 @@ class InitiativeAggregationService
     /**
      * Build an initiative array answering the 5 management questions.
      */
-    protected function buildInitiativeSummary(?Client $client, string $strategicGoal, Collection $findings): array
+    protected function buildInitiativeSummary(?Client $client, string $strategicGoal, Collection $findings, ?User $user = null): array
     {
         $first = $findings->first();
         $pillarInfo = $this->resolveFindingPillar($first);
         $pillar = $pillarInfo['pillar'];
         $isUnclassifiedPillar = ! $pillarInfo['is_known'] || $pillar === null;
 
-        // 1. Segregate Accounts / Entities & Retrieve Batched Facts and Order Summaries (No N+1 queries)
-        $uniqueAccounts = $findings->map(function ($f) {
+        $clientId = $client?->id ?? $first?->client_id;
+        $displayService = app(CanonicalCustomerIdentityDisplayService::class);
+        $resolvedDisplays = $clientId
+            ? $displayService->resolveBatchForFindings((int) $clientId, $findings, $user, enforceAuth: $user !== null)
+            : [];
+
+        // 1. Segregate Accounts / Entities & Retrieve Batched Order Summaries (No N+1 queries)
+        $uniqueAccounts = $findings->map(function ($f) use ($resolvedDisplays) {
+            $disp = $resolvedDisplays[$f->id] ?? null;
+            if (! empty($disp['canonical_account_id'])) {
+                return $disp['canonical_account_id'];
+            }
             $ev = is_array($f->evidence_json) ? $f->evidence_json : (json_decode($f->evidence_json ?? '[]', true) ?: []);
             $meta = is_array($f->metadata_json) ? $f->metadata_json : (json_decode($f->metadata_json ?? '[]', true) ?: []);
-            return $f->account_identity_hash ?? ($ev['account_hash'] ?? ($meta['account_hash'] ?? null));
+            return $ev['canonical_account_id'] ?? ($meta['canonical_account_id'] ?? ($f->account_identity_hash ?? ($ev['account_hash'] ?? ($meta['account_hash'] ?? null))));
         })->filter()->unique();
         $accountCount = $uniqueAccounts->isNotEmpty() ? $uniqueAccounts->count() : $findings->count();
 
-        $clientId = $client?->id ?? $first?->client_id;
-        $factsByHash = collect();
         $winbackOrderSummaries = [];
-        if ($clientId && $uniqueAccounts->isNotEmpty()) {
-            $hashList = $uniqueAccounts->values()->all();
-            $factsByHash = CommerceCustomerPurchaseFact::where('client_id', $clientId)
-                ->whereIn('customer_identity_hash', $hashList)
-                ->get()
-                ->keyBy('customer_identity_hash');
-
-            if (in_array($strategicGoal, ['Enterprise Winback Campaign', 'B2B Wholesale Retention'], true)) {
+        if ($clientId && $uniqueAccounts->isNotEmpty()
+            && in_array($strategicGoal, ['Enterprise Winback Campaign', 'B2B Wholesale Retention'], true)
+        ) {
+            $canonicalByHash = [];
+            $hashList = [];
+            foreach ($findings as $f) {
+                $ev = is_array($f->evidence_json) ? $f->evidence_json : (json_decode($f->evidence_json ?? '[]', true) ?: []);
+                $meta = is_array($f->metadata_json) ? $f->metadata_json : (json_decode($f->metadata_json ?? '[]', true) ?: []);
+                $h = $f->account_identity_hash ?? ($ev['account_hash'] ?? ($meta['account_hash'] ?? null));
+                if (! empty($h)) {
+                    $hashList[] = $h;
+                    $can = $resolvedDisplays[$f->id]['canonical_account_id']
+                        ?? ($ev['canonical_account_id'] ?? ($meta['canonical_account_id'] ?? null));
+                    if (! empty($can)) {
+                        $canonicalByHash[$h] = $can;
+                    }
+                }
+            }
+            $hashList = array_values(array_unique($hashList));
+            if (! empty($hashList)) {
                 $winbackOrderSummaries = app(CustomerPurchaseAnalysisService::class)
-                    ->getWinbackOrderSummariesForHashes((int) $clientId, $hashList);
+                    ->getWinbackOrderSummariesForHashes((int) $clientId, $hashList, $canonicalByHash);
             }
         }
 
         // 2. Build Account Drill-Down Records
-        $accounts = $findings->map(function (Finding $f) use ($factsByHash, $winbackOrderSummaries, $client) {
+        $accounts = $findings->map(function (Finding $f) use ($resolvedDisplays, $winbackOrderSummaries, $client) {
             $evidence = is_array($f->evidence_json) ? $f->evidence_json : (json_decode($f->evidence_json ?? '[]', true) ?: ($f->metadata_json['evidence'] ?? $f->metadata_json ?? []));
             $cadence = $evidence['cadence_days'] ?? $evidence['cadence'] ?? $evidence['regularity'] ?? 'Variable';
             if (is_numeric($cadence)) {
@@ -245,25 +265,8 @@ class InitiativeAggregationService
             $priorSpend = (float) ($f->estimated_revenue_impact ?? 0.0);
 
             $rawLabel = $evidence['account_label'] ?? ($f->metadata_json['account_label'] ?? null);
-            $parsedName = null;
-            $parsedId = null;
-            if ($rawLabel && !str_starts_with($rawLabel, 'Account #')) {
-                if (preg_match('/^(.*?)\s*\(ID:\s*(\d+)\)$/', $rawLabel, $matches)) {
-                    $parsedName = trim($matches[1]);
-                    $parsedId = $matches[2];
-                } else {
-                    $parsedName = trim($rawLabel);
-                }
-            }
-
-            $fact = $accHash ? $factsByHash->get($accHash) : null;
-            $customerDisplay = CustomerPurchaseAnalysisService::formatCustomerDisplay(
-                customerIdentityHash: $accHash,
-                customerId: $fact?->customer_id ?? ($evidence['customer_id'] ?? $parsedId),
-                customerEmail: $fact?->customer_email ?? ($evidence['customer_email'] ?? null),
-                customerName: $fact?->customer_name ?? ($evidence['customer_name'] ?? $parsedName),
-                companyName: $fact?->company_name ?? ($evidence['company_name'] ?? null)
-            );
+            $customerDisplay = $resolvedDisplays[$f->id] ?? CustomerPurchaseAnalysisService::formatCustomerDisplay($accHash);
+            $fact = $customerDisplay['fact'] ?? null;
 
             // Inject batched order-header summary for Winback accounts
             if ($accHash && isset($winbackOrderSummaries[$accHash])) {
@@ -290,8 +293,16 @@ class InitiativeAggregationService
             $opportunityExplanation = $this->explanationService->explainFinding($f, $evidence, $fact, $customerDisplay);
 
             $isAccountOpportunity = $opportunityExplanation['is_account_opportunity'] ?? (!empty($accHash));
+            $hasResolvedIdentity = ! empty($customerDisplay['has_source_record'])
+                && (! empty($customerDisplay['has_email'])
+                    || ! empty($customerDisplay['company_name'])
+                    || ! empty($customerDisplay['customer_name'])
+                    || ! empty($customerDisplay['customer_id']));
+            $hasCustomNonPlaceholderLabel = ! empty($rawLabel)
+                && ! CanonicalCustomerIdentityDisplayService::isAnonymousPlaceholderLabel((string) $rawLabel)
+                && ! str_starts_with((string) $rawLabel, 'Account #');
             $accountLabel = $isAccountOpportunity
-                ? (($rawLabel && !str_starts_with($rawLabel, 'Account #')) ? $rawLabel : $customerDisplay['display_label'])
+                ? (($hasCustomNonPlaceholderLabel && ! $hasResolvedIdentity) ? $rawLabel : $customerDisplay['display_label'])
                 : ($opportunityExplanation['title'] ?? $f->title);
 
             if (! $isAccountOpportunity) {
@@ -319,6 +330,10 @@ class InitiativeAggregationService
                 'currency'                  => CommerceCurrency::resolveForClient((int) ($client?->id ?? $f->client_id), $evidence),
                 'currency_symbol'           => CommerceCurrency::symbol(CommerceCurrency::resolveForClient((int) ($client?->id ?? $f->client_id), $evidence)),
                 'customer_email'            => $customerDisplay['customer_email'] ?? null,
+                'guest_purchasing_email'    => $customerDisplay['guest_purchasing_email'] ?? null,
+                'is_guest_account'          => (bool) ($customerDisplay['is_guest_account'] ?? false),
+                'is_registered_customer'    => (bool) ($customerDisplay['is_registered_customer'] ?? false),
+                'canonical_account_id'      => $customerDisplay['canonical_account_id'] ?? null,
                 'customer_name'             => $customerDisplay['customer_name'] ?? null,
                 'company_name'              => $customerDisplay['company_name'] ?? null,
                 'primary_name'              => $customerDisplay['primary_name'] ?? $accountLabel,
@@ -326,6 +341,14 @@ class InitiativeAggregationService
                 'has_email'                 => $customerDisplay['has_email'] ?? false,
                 'secondary_badge'           => $customerDisplay['secondary_badge'] ?? null,
                 'short_hash'                => $customerDisplay['short_hash'] ?? null,
+                'missing_fields'            => $customerDisplay['missing_fields'] ?? [],
+                'missing_attributes_note'   => $customerDisplay['missing_attributes_note'] ?? null,
+                'source_reference'          => $customerDisplay['source_reference'] ?? null,
+                'latest_order_increment_id' => $customerDisplay['latest_order_increment_id'] ?? null,
+                'finding_detail_url'        => $customerDisplay['finding_detail_url'] ?? ($f->id ? "/admin/findings/{$f->id}" : null),
+                'historical_contacts'       => $customerDisplay['historical_contacts'] ?? [],
+                'has_conflicting_contacts'  => (bool) ($opportunityExplanation['has_conflicting_contacts'] ?? ($customerDisplay['has_conflicting_contacts'] ?? false)),
+                'contact_is_verified'       => (bool) ($opportunityExplanation['contact_is_verified'] ?? false),
                 'account_identity_hash'     => $accHash,
                 'account_hash'              => $accHash,
                 'scope_label'               => $opportunityExplanation['scope_label'] ?? null,
@@ -597,7 +620,8 @@ class InitiativeAggregationService
         $recommendedAction = $this->synthesizeRecommendedAction($strategicGoal, $targetRole, $accountCount, $findings, $isAccountBased);
 
         // 7. Portfolio Metrics: Historical Relationship Value, Review Progress, Measured Outcomes
-        $historicalRelationshipValue = (float) $factsByHash->sum('lifetime_net_revenue');
+        $resolvedFacts = collect($resolvedDisplays)->pluck('fact')->filter()->unique('id');
+        $historicalRelationshipValue = (float) $resolvedFacts->sum('lifetime_net_revenue');
         if ($historicalRelationshipValue <= 0 && $isAccountBased) {
             $historicalRelationshipValue = (float) $findings->map(function ($f) {
                 $ev = is_array($f->evidence_json) ? $f->evidence_json : json_decode($f->evidence_json ?? '[]', true);
@@ -824,7 +848,7 @@ class InitiativeAggregationService
             'has_relationship_value'     => $hasRelationshipValue,
             'historical_relationship_value' => round($historicalRelationshipValue, 2),
             'formatted_relationship_value'  => $hasRelationshipValue ? CommerceCurrency::format($historicalRelationshipValue, $currency) : null,
-            'relationship_value_definition' => $hasRelationshipValue ? 'Cumulative lifetime net purchases across all qualifying accounts in this initiative.' : null,
+            'relationship_value_definition' => $hasRelationshipValue ? 'Cumulative historical net purchases across deduplicated canonical accounts in this initiative (prior realized spend — not modeled winback or pipeline opportunity).' : null,
             'review_progress'            => $reviewProgress,
             'measured_outcome_summary'   => $measuredOutcomeSummary,
             'financial_metrics'          => [

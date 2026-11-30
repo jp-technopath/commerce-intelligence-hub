@@ -30,15 +30,37 @@ class RecentFindingsWidget extends BaseWidget
 
     public function table(Table $table): Table
     {
+        /** @var \App\Models\User|null $user */
+        $user = auth()->user();
+
+        $query = Finding::with('client')
+            ->whereHas('client', fn ($q) => $q->external())
+            ->whereIn('status', [
+                FindingStatus::New->value,
+                FindingStatus::Investigating->value,
+            ]);
+
+        if (! $user) {
+            $query->whereRaw('1 = 0');
+        } elseif (! $user->isSuperAdmin()) {
+            $assignedClientIds = $user->getAssignedClientIds();
+            if (! in_array('*', $assignedClientIds, true)) {
+                $query->whereIn('client_id', $assignedClientIds);
+            }
+
+            if ($user->hasRole([\App\Models\Role::ROLE_CUSTOMER_ADMIN, \App\Models\Role::ROLE_CLIENT_USER])
+                && ! $user->hasRole([\App\Models\Role::ROLE_PRODUCT_OWNER, \App\Models\Role::ROLE_ANALYST, \App\Models\Role::ROLE_ENGINEER])) {
+                $query->customerVisible()
+                    ->whereNotIn('visibility_classification', [
+                        \App\Services\VisibilityService::CLASSIFICATION_RESTRICTED_TECHNICAL,
+                        \App\Services\VisibilityService::CLASSIFICATION_RESTRICTED_FINANCIAL,
+                    ]);
+            }
+        }
+
         return $table
             ->query(
-                Finding::with('client')
-                    ->whereHas('client', fn ($q) => $q->external())
-                    ->whereIn('status', [
-                        FindingStatus::New->value,
-                        FindingStatus::Investigating->value,
-                    ])
-                    ->latest('detected_at')
+                $query->latest('detected_at')
                     ->limit(10)
             )
             ->heading('Recent Open Findings')
@@ -47,11 +69,12 @@ class RecentFindingsWidget extends BaseWidget
                     ->label('Client'),
 
                 Tables\Columns\TextColumn::make('title')
+                    ->formatStateUsing(fn (Finding $record): string => app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($record))
                     ->limit(60)
                     ->description(function (Finding $record): ?string {
-                        if (!empty($record->account_identity_hash)) {
-                            $display = app(\App\Services\Intelligence\CustomerPurchaseAnalysisService::class)
-                                ->resolveCustomerIdentityDisplay($record->client_id, $record->account_identity_hash);
+                        if (! empty($record->account_identity_hash)) {
+                            $display = app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)
+                                ->resolveForFinding($record);
                             return $display['account_label'];
                         }
                         return null;

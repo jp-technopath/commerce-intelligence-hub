@@ -6,6 +6,7 @@ use App\Models\Client;
 use App\Models\CommerceCustomerIdentityMapping;
 use App\Models\CommerceCustomerPurchaseFact;
 use App\Models\CommerceOrder;
+use App\Models\Finding;
 use App\Services\Intelligence\DataQualification\HistoricalCoverageEvaluator;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -236,73 +237,13 @@ class CustomerPurchaseAnalysisService
      */
     protected static array $resolvedCustomerDisplayCache = [];
 
-    public function resolveCustomerIdentityDisplay(Client|int $client, ?string $customerIdentityHash): array
+    public function resolveCustomerIdentityDisplay(Client|int $client, ?string $customerIdentityHash, ?Finding $finding = null): array
     {
-        if (empty($customerIdentityHash)) {
-            return self::formatCustomerDisplay(null);
-        }
-
-        $clientId = $client instanceof Client ? $client->id : (int) $client;
-        $cacheKey = "{$clientId}:{$customerIdentityHash}";
-
-        if (isset(self::$resolvedCustomerDisplayCache[$cacheKey])) {
-            return self::$resolvedCustomerDisplayCache[$cacheKey];
-        }
-
-        // 1. Check purchase facts (reconciled, verified), including canonical mapping fallback
-        $fact = CommerceCustomerPurchaseFact::where('client_id', $clientId)
-            ->where('customer_identity_hash', $customerIdentityHash)
-            ->first();
-
-        if (! $fact) {
-            $mappedCanonical = CommerceCustomerIdentityMapping::where('client_id', $clientId)
-                ->where('identity_type', 'source_identity_hash')
-                ->where('identity_value', $customerIdentityHash)
-                ->where('is_active', true)
-                ->value('canonical_account_id');
-
-            if (! empty($mappedCanonical)) {
-                $fact = CommerceCustomerPurchaseFact::where('client_id', $clientId)
-                    ->where('canonical_account_id', $mappedCanonical)
-                    ->first();
-            }
-        }
-
-        $custId = $fact?->customer_id;
-        $custEmail = $fact?->customer_email;
-        $custName = $fact?->customer_name;
-        $companyName = $fact?->company_name;
-
-        // 2. Fallback to latest valid order with contact info if fact is missing details
-        if (empty($custEmail) || (empty($custName) && empty($companyName))) {
-            $latestOrder = CommerceOrder::where('client_id', $clientId)
-                ->where('customer_identity_hash', $customerIdentityHash)
-                ->where('is_valid', true)
-                ->where(function ($query) {
-                    $query->whereNotNull('customer_email')
-                        ->orWhereNotNull('customer_name')
-                        ->orWhereNotNull('company_name');
-                })
-                ->orderBy('order_date', 'desc')
-                ->first();
-
-            if ($latestOrder) {
-                $custId = $custId ?: $latestOrder->registered_customer_id;
-                $custEmail = $custEmail ?: $latestOrder->customer_email;
-                $custName = $custName ?: $latestOrder->customer_name;
-                $companyName = $companyName ?: $latestOrder->company_name;
-            }
-        }
-
-        $formatted = self::formatCustomerDisplay(
+        return app(CanonicalCustomerIdentityDisplayService::class)->resolveForHash(
+            client: $client,
             customerIdentityHash: $customerIdentityHash,
-            customerId: $custId,
-            customerEmail: $custEmail,
-            customerName: $custName,
-            companyName: $companyName
+            finding: $finding
         );
-
-        return self::$resolvedCustomerDisplayCache[$cacheKey] = $formatted;
     }
 
     /**
@@ -310,26 +251,76 @@ class CustomerPurchaseAnalysisService
      * pre-dormancy 12-month spend, peak ordering months) for Winback accounts in one query.
      *
      * @param  array<int, string>  $accountHashes
+     * @param  array<string, string>  $canonicalByHash
      * @return array<string, array<string, mixed>>
      */
-    public function getWinbackOrderSummariesForHashes(int $clientId, array $accountHashes): array
+    public function getWinbackOrderSummariesForHashes(int $clientId, array $accountHashes, array $canonicalByHash = []): array
     {
         $hashes = array_values(array_filter(array_unique($accountHashes)));
         if (empty($hashes)) {
             return [];
         }
 
-        $facts = CommerceCustomerPurchaseFact::where('client_id', $clientId)
-            ->whereIn('customer_identity_hash', $hashes)
-            ->get(['customer_identity_hash', 'canonical_account_id'])
-            ->keyBy('customer_identity_hash');
+        $providedCanonicals = array_values(array_filter(array_unique(array_values($canonicalByHash))));
 
-        $canonicalIds = $facts->pluck('canonical_account_id')->filter()->unique()->values()->all();
+        $mappings = CommerceCustomerIdentityMapping::where('client_id', $clientId)
+            ->where('identity_type', 'source_identity_hash')
+            ->where('is_active', true)
+            ->where(function ($q) use ($hashes, $providedCanonicals) {
+                $q->whereIn('identity_value', $hashes);
+                if (! empty($providedCanonicals)) {
+                    $q->orWhereIn('canonical_account_id', $providedCanonicals);
+                }
+            })
+            ->get(['identity_value', 'canonical_account_id']);
+
+        $mappingByHash = [];
+        $mappedCanonicals = [];
+        foreach ($mappings as $m) {
+            if (! empty($m->identity_value) && ! empty($m->canonical_account_id)) {
+                $mappingByHash[(string) $m->identity_value] = (string) $m->canonical_account_id;
+                $mappedCanonicals[] = (string) $m->canonical_account_id;
+            }
+        }
+
+        $allCanonicals = array_values(array_filter(array_unique(array_merge($providedCanonicals, $mappedCanonicals))));
+
+        $facts = CommerceCustomerPurchaseFact::where('client_id', $clientId)
+            ->where(function ($q) use ($hashes, $allCanonicals) {
+                $q->whereIn('customer_identity_hash', $hashes);
+                if (! empty($allCanonicals)) {
+                    $q->orWhereIn('canonical_account_id', $allCanonicals);
+                }
+            })
+            ->get(['customer_identity_hash', 'canonical_account_id']);
+
+        $factByHash = $facts->keyBy('customer_identity_hash');
+        $canonicalIds = array_values(array_filter(array_unique(array_merge(
+            $allCanonicals,
+            $facts->pluck('canonical_account_id')->filter()->all()
+        ))));
+
+        $allOrderHashes = array_values(array_filter(array_unique(array_merge(
+            $hashes,
+            $facts->pluck('customer_identity_hash')->filter()->all(),
+            array_keys($mappingByHash)
+        ))));
+
+        if (! empty($canonicalIds)) {
+            $extraMappedHashes = CommerceCustomerIdentityMapping::where('client_id', $clientId)
+                ->where('identity_type', 'source_identity_hash')
+                ->where('is_active', true)
+                ->whereIn('canonical_account_id', $canonicalIds)
+                ->pluck('identity_value')
+                ->filter()
+                ->all();
+            $allOrderHashes = array_values(array_filter(array_unique(array_merge($allOrderHashes, $extraMappedHashes))));
+        }
 
         $orders = CommerceOrder::where('client_id', $clientId)
             ->where('is_valid', true)
-            ->where(function ($q) use ($hashes, $canonicalIds) {
-                $q->whereIn('customer_identity_hash', $hashes);
+            ->where(function ($q) use ($allOrderHashes, $canonicalIds) {
+                $q->whereIn('customer_identity_hash', $allOrderHashes);
                 if (! empty($canonicalIds)) {
                     $q->orWhereIn('canonical_account_id', $canonicalIds);
                 }
@@ -342,7 +333,9 @@ class CustomerPurchaseAnalysisService
 
         $result = [];
         foreach ($hashes as $hash) {
-            $canonicalId = $facts->get($hash)?->canonical_account_id;
+            $canonicalId = $canonicalByHash[$hash]
+                ?? $mappingByHash[$hash]
+                ?? $factByHash->get($hash)?->canonical_account_id;
             $acctOrders = ($canonicalId && $byCanonical->has($canonicalId))
                 ? $byCanonical->get($canonicalId)
                 : $byHash->get($hash, collect());
@@ -391,7 +384,8 @@ class CustomerPurchaseAnalysisService
         ?string $customerId = null,
         ?string $customerEmail = null,
         ?string $customerName = null,
-        ?string $companyName = null
+        ?string $companyName = null,
+        ?bool $isGuest = null
     ): array {
         $shortHash = $customerIdentityHash ? substr($customerIdentityHash, 0, 8) : null;
         $hasEmail = ! empty($customerEmail);
@@ -415,6 +409,8 @@ class CustomerPurchaseAnalysisService
             $primaryName = trim($customerName);
         } elseif ($hasId) {
             $primaryName = "Customer #{$customerId}";
+        } elseif ($hasEmail) {
+            $primaryName = $isGuest === true ? "Guest Buyer · {$customerEmail}" : $customerEmail;
         } elseif ($shortHash) {
             $primaryName = "Account #{$shortHash}";
         } else {
@@ -422,12 +418,14 @@ class CustomerPurchaseAnalysisService
         }
 
         if ($hasEmail) {
-            $displayLabel = "{$primaryName} ({$customerEmail})";
+            $displayLabel = (! $hasCompany && ! $hasName && ! $hasId)
+                ? ($isGuest === true ? "Guest Buyer ({$customerEmail})" : $customerEmail)
+                : "{$primaryName} ({$customerEmail})";
         } else {
             $displayLabel = "{$primaryName} (Email unavailable)";
         }
 
-        $secondaryBadge = $hasId ? "CID: #{$customerId}" : ($shortHash ? "#{$shortHash}" : null);
+        $secondaryBadge = $hasId ? "CID: #{$customerId}" : ($isGuest === true ? 'Guest Account' : ($shortHash ? "#{$shortHash}" : null));
 
         return [
             'customer_identity_hash' => $customerIdentityHash,
@@ -892,6 +890,8 @@ class CustomerPurchaseAnalysisService
     {
         $this->baselinesCache = [];
         $this->accountProfileCache = [];
+        self::$resolvedCustomerDisplayCache = [];
+        CanonicalCustomerIdentityDisplayService::clearCache();
     }
 
     /**

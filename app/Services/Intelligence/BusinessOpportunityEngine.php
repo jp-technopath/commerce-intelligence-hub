@@ -621,6 +621,9 @@ class BusinessOpportunityEngine
             $fresh = Finding::where('id', $finding->id)->lockForUpdate()->firstOrFail();
             $oldMeta = is_array($fresh->metadata_json) ? $fresh->metadata_json : [];
             $oldEvidence = is_array($fresh->evidence_json) ? $fresh->evidence_json : [];
+            $resolvedCanonical = $canonicalId
+                ?: ($data->evidence['canonical_account_id'] ?? null)
+                ?: ($oldEvidence['canonical_account_id'] ?? ($oldMeta['canonical_account_id'] ?? null));
 
             $history = is_array($oldMeta['observation_history'] ?? null) ? $oldMeta['observation_history'] : [];
             if (! empty($oldEvidence) && (($oldEvidence['days_since_last_order'] ?? null) !== ($data->evidence['days_since_last_order'] ?? null))) {
@@ -640,11 +643,11 @@ class BusinessOpportunityEngine
                 'estimated_revenue_impact' => $data->estimatedRevenueImpact,
                 'impact_assumptions_json'  => $data->impactAssumptions,
                 'evidence_json'            => array_merge($oldEvidence, $data->evidence, [
-                    'canonical_account_id'  => $canonicalId,
+                    'canonical_account_id'  => $resolvedCanonical,
                     'observation_refreshed' => true,
                 ]),
                 'metadata_json'            => array_merge($oldMeta, $data->metadata, [
-                    'canonical_account_id' => $canonicalId,
+                    'canonical_account_id' => $resolvedCanonical,
                     'last_revalidated_at'  => $now->toIso8601String(),
                     'observation_history'  => $history,
                 ]),

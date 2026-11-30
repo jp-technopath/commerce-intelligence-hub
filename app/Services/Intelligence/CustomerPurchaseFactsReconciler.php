@@ -506,6 +506,70 @@ class CustomerPurchaseFactsReconciler
             $grouped[$canonicalId][] = $b;
         }
 
+        // Preload latest-order identity attributes per canonical account/hash (preferring registered, newest order_date/id)
+        // so multi-contact accounts display the most recent valid order contact instead of alphabetical SQL MAX().
+        $bucketHashes = $rawBuckets->pluck('customer_identity_hash')->filter()->unique()->values()->all();
+        $groupCanIds = array_keys($grouped);
+        $hashToGroupCanonical = [];
+        foreach ($grouped as $canonicalId => $buckets) {
+            foreach ($buckets as $b) {
+                $hashToGroupCanonical[(string) $b->customer_identity_hash] = (string) $canonicalId;
+            }
+        }
+
+        $latestOrderAttrsByCanonical = [];
+        if (! empty($bucketHashes) || ! empty($groupCanIds)) {
+            $orderedOrders = DB::table('commerce_orders')
+                ->where('client_id', $clientId)
+                ->where('is_valid', true)
+                ->where(function ($q) use ($bucketHashes, $groupCanIds) {
+                    $has = false;
+                    if (! empty($bucketHashes)) {
+                        $q->whereIn('customer_identity_hash', $bucketHashes);
+                        $has = true;
+                    }
+                    if (! empty($groupCanIds)) {
+                        $method = $has ? 'orWhereIn' : 'whereIn';
+                        $q->{$method}('canonical_account_id', $groupCanIds);
+                    }
+                })
+                ->orderByRaw("CASE WHEN registered_customer_id IS NOT NULL AND registered_customer_id != '' THEN 1 ELSE 0 END DESC")
+                ->orderBy('order_date', 'desc')
+                ->orderBy('id', 'desc')
+                ->get(['customer_identity_hash', 'canonical_account_id', 'registered_customer_id', 'customer_email', 'customer_name', 'company_name']);
+
+            foreach ($orderedOrders as $ord) {
+                $rawOrdCan = trim((string) ($ord->canonical_account_id ?? ''));
+                $targetCan = ($rawOrdCan !== '' && isset($grouped[$rawOrdCan]))
+                    ? $rawOrdCan
+                    : ($hashToGroupCanonical[(string) ($ord->customer_identity_hash ?? '')] ?? null);
+
+                if ($targetCan === null) {
+                    continue;
+                }
+
+                $latestOrderAttrsByCanonical[$targetCan] ??= [
+                    'customer_id'    => null,
+                    'customer_email' => null,
+                    'customer_name'  => null,
+                    'company_name'   => null,
+                ];
+
+                if (empty($latestOrderAttrsByCanonical[$targetCan]['customer_id']) && ! empty($ord->registered_customer_id)) {
+                    $latestOrderAttrsByCanonical[$targetCan]['customer_id'] = trim((string) $ord->registered_customer_id);
+                }
+                if (empty($latestOrderAttrsByCanonical[$targetCan]['customer_email']) && ! empty($ord->customer_email)) {
+                    $latestOrderAttrsByCanonical[$targetCan]['customer_email'] = trim((string) $ord->customer_email);
+                }
+                if (empty($latestOrderAttrsByCanonical[$targetCan]['customer_name']) && ! empty($ord->customer_name)) {
+                    $latestOrderAttrsByCanonical[$targetCan]['customer_name'] = trim((string) $ord->customer_name);
+                }
+                if (empty($latestOrderAttrsByCanonical[$targetCan]['company_name']) && ! empty($ord->company_name)) {
+                    $latestOrderAttrsByCanonical[$targetCan]['company_name'] = trim((string) $ord->company_name);
+                }
+            }
+        }
+
         $result = [];
 
         foreach ($grouped as $canonicalId => $buckets) {
@@ -539,10 +603,11 @@ class CustomerPurchaseFactsReconciler
             $netRevenue = 0.0;
             $isRegistered = 0;
 
-            $bestCid = null;
-            $bestEmail = null;
-            $bestName = null;
-            $bestCompany = null;
+            $latestAttrs = $latestOrderAttrsByCanonical[$canonicalId] ?? [];
+            $bestCid = $latestAttrs['customer_id'] ?? null;
+            $bestEmail = $latestAttrs['customer_email'] ?? null;
+            $bestName = $latestAttrs['customer_name'] ?? null;
+            $bestCompany = $latestAttrs['company_name'] ?? null;
 
             // Prefer registered/most-recent bucket attributes
             $attrBuckets = $buckets;

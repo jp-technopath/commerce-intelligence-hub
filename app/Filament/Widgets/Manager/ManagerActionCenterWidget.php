@@ -50,7 +50,13 @@ class ManagerActionCenterWidget extends BaseWidget
                         $q->whereNull('snoozed_until')
                           ->orWhere('snoozed_until', '<=', now());
                     })
-                    ->when(! empty(array_diff($clientIds, ['*'])), fn ($q) => $q->whereIn('client_id', array_diff($clientIds, ['*'])))
+                    ->when(
+                        ! $user,
+                        fn ($q) => $q->whereRaw('1 = 0'),
+                        fn ($q) => (! $user->isSuperAdmin() && ! in_array('*', $clientIds, true))
+                            ? $q->whereIn('client_id', array_values(array_filter($clientIds, fn ($id) => $id !== '*')))
+                            : $q
+                    )
                     ->orderByRaw("CASE WHEN severity = 'critical' THEN 1 WHEN severity = 'high' THEN 2 WHEN severity = 'medium' THEN 3 ELSE 4 END")
                     ->latest('detected_at')
             )
@@ -74,6 +80,7 @@ class ManagerActionCenterWidget extends BaseWidget
 
                 Tables\Columns\TextColumn::make('title')
                     ->label('Finding Title')
+                    ->formatStateUsing(fn (Finding $record): string => app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($record))
                     ->weight('semibold')
                     ->limit(55)
                     ->searchable()
@@ -81,9 +88,9 @@ class ManagerActionCenterWidget extends BaseWidget
                     ->openUrlInNewTab()
                     ->color(fn (Finding $record): ?string => $record->jira_url ? 'primary' : null)
                     ->description(function (Finding $record): ?string {
-                        if (!empty($record->account_identity_hash)) {
-                            $display = app(\App\Services\Intelligence\CustomerPurchaseAnalysisService::class)
-                                ->resolveCustomerIdentityDisplay($record->client_id, $record->account_identity_hash);
+                        if (! empty($record->account_identity_hash)) {
+                            $display = app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)
+                                ->resolveForFinding($record);
                             return $display['account_label'];
                         }
                         return null;

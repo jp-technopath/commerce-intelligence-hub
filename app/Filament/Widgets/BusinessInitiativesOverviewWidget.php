@@ -11,6 +11,7 @@ use App\Models\Finding;
 use App\Models\PmProject;
 use App\Models\PmWorkItem;
 use App\Models\User;
+use App\Services\Intelligence\CanonicalCustomerIdentityDisplayService;
 use App\Services\Intelligence\CustomerPurchaseAnalysisService;
 use App\Services\Intelligence\InitiativeAggregationService;
 use App\Services\PM\FindingPmSyncService;
@@ -104,8 +105,13 @@ class BusinessInitiativesOverviewWidget extends Widget
             return null;
         }
 
-        return app(CustomerPurchaseAnalysisService::class)
-            ->resolveCustomerIdentityDisplay($finding->client_id, $finding->account_identity_hash);
+        $user = Auth::user();
+        if (! $user || (! $user->isSuperAdmin() && ! $user->canAccessClient((int) $finding->client_id))) {
+            return null;
+        }
+
+        return app(CanonicalCustomerIdentityDisplayService::class)
+            ->resolveForFinding($finding);
     }
 
     public function mount(): void
@@ -205,15 +211,37 @@ class BusinessInitiativesOverviewWidget extends Widget
      */
     public function getAssignableUsersProperty(): Collection
     {
+        $user = Auth::user();
+        if (! $user) {
+            return collect();
+        }
+
         if ($this->assignFindingId) {
             $finding = Finding::find($this->assignFindingId);
             if ($finding) {
+                if (! $user->isSuperAdmin() && ! $user->canAccessClient((int) $finding->client_id)) {
+                    return collect();
+                }
                 return User::getAuthorizedUsersForClient($finding->client_id)->pluck('name', 'id');
             }
         }
 
         if ($this->selectedClientId) {
+            if (! $user->isSuperAdmin() && ! $user->canAccessClient((int) $this->selectedClientId)) {
+                return collect();
+            }
             return User::getAuthorizedUsersForClient($this->selectedClientId)->pluck('name', 'id');
+        }
+
+        if (! $user->isSuperAdmin()) {
+            $assigned = $user->getAssignedClientIds();
+            if (! in_array('*', $assigned, true)) {
+                return collect($assigned)
+                    ->flatMap(fn ($cid) => User::getAuthorizedUsersForClient((int) $cid))
+                    ->unique('id')
+                    ->sortBy('name')
+                    ->pluck('name', 'id');
+            }
         }
 
         return User::orderBy('name')->pluck('name', 'id');
@@ -306,9 +334,11 @@ class BusinessInitiativesOverviewWidget extends Widget
         $user = Auth::user();
         $finding->transitionTo(FindingStatus::UnderReview, $user, 'Reviewed in Initiative Management Console');
 
+        $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
+
         Notification::make()
             ->title('Finding Marked Under Review')
-            ->body("Account {$finding->title} is now under review.")
+            ->body("Account {$displayTitle} is now under review.")
             ->success()
             ->send();
     }
@@ -320,10 +350,11 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         $user = Auth::user();
         $finding->transitionTo(FindingStatus::Approved, $user, 'Approved in Initiative Management Console');
+        $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
 
         Notification::make()
             ->title('Finding Approved')
-            ->body("Account {$finding->title} approved for sales engagement.")
+            ->body("Account {$displayTitle} approved for sales engagement.")
             ->success()
             ->send();
     }
@@ -337,7 +368,7 @@ class BusinessInitiativesOverviewWidget extends Widget
         $this->assigneeUserId = $finding->responsible_user_id ?? Auth::id();
         $this->assignTargetRole = $finding->target_role ?? 'sales';
         $this->assignNotes = null;
-        $this->activeFindingCustomerDisplay = app(CustomerPurchaseAnalysisService::class)->resolveCustomerIdentityDisplay($finding->client_id, $finding->account_identity_hash);
+        $this->activeFindingCustomerDisplay = app(CanonicalCustomerIdentityDisplayService::class)->resolveForFinding($finding);
     }
 
     public function closeAssignModal(): void
@@ -376,9 +407,11 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         $this->closeAssignModal();
 
+        $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
+
         Notification::make()
             ->title('Finding Assigned')
-            ->body("Account {$finding->title} successfully assigned to {$assignee->name}.")
+            ->body("Account {$displayTitle} successfully assigned to {$assignee->name}.")
             ->success()
             ->send();
     }
@@ -406,10 +439,10 @@ class BusinessInitiativesOverviewWidget extends Widget
             return;
         }
 
+        $resolver = app(CanonicalCustomerIdentityDisplayService::class);
+        $display = $resolver->resolveForFinding($finding);
         $this->createPmFindingId = $findingId;
-        $this->createPmTitle = "[{$finding->client->name}] " . $finding->title;
-
-        $display = app(CustomerPurchaseAnalysisService::class)->resolveCustomerIdentityDisplay($finding->client_id, $finding->account_identity_hash);
+        $this->createPmTitle = "[{$finding->client->name}] " . $resolver->formatFindingTitle($finding, $display);
         $this->activeFindingCustomerDisplay = $display;
         $accountLabel = $display['primary_name'] ?? ($display['customer_id'] ? "Customer #{$display['customer_id']}" : ($display['short_hash'] ? "Account #{$display['short_hash']}" : ($finding->metadata_json['account_label'] ?? 'Target Account')));
         $currency = \App\Support\CommerceCurrency::resolveForClient($finding->client_id);
@@ -417,10 +450,11 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         $this->createPmDescription = "### Commercial Opportunity Summary\n\n"
             . "**Account:** {$accountLabel}\n"
+            . (! empty($display['customer_email']) ? "**Recorded Contact Email:** {$display['customer_email']}\n" : '')
             . "**Opportunity Value:** {$revenue}\n"
             . "**Strategic Pillar:** " . ($finding->finding_pillar?->label() ?? 'Growth Opportunity') . "\n\n"
             . "### Description\n"
-            . $finding->description . "\n\n"
+            . $resolver->formatFindingDescription($finding, $display) . "\n\n"
             . "### Recommended Next Actions\n"
             . "- Review historical purchasing cadence\n"
             . "- Coordinate outreach with client account team\n"
@@ -545,6 +579,10 @@ class BusinessInitiativesOverviewWidget extends Widget
         if (! $finding) {
             return collect();
         }
+        $user = Auth::user();
+        if (! $user || (! $user->isSuperAdmin() && ! $user->canAccessClient((int) $finding->client_id))) {
+            return collect();
+        }
         return PmProject::where('client_id', $finding->client_id)
             ->where('is_active', true)
             ->orderBy('name')
@@ -558,6 +596,10 @@ class BusinessInitiativesOverviewWidget extends Widget
         }
         $finding = Finding::find($this->linkPmFindingId);
         if (! $finding) {
+            return collect();
+        }
+        $user = Auth::user();
+        if (! $user || (! $user->isSuperAdmin() && ! $user->canAccessClient((int) $finding->client_id))) {
             return collect();
         }
         return PmWorkItem::where('client_id', $finding->client_id)
@@ -574,7 +616,7 @@ class BusinessInitiativesOverviewWidget extends Widget
         $this->resolveFindingId = $findingId;
         $this->resolutionNotes = null;
         $this->businessOutcome = 'reorder_secured';
-        $this->activeFindingCustomerDisplay = app(CustomerPurchaseAnalysisService::class)->resolveCustomerIdentityDisplay($finding->client_id, $finding->account_identity_hash);
+        $this->activeFindingCustomerDisplay = app(CanonicalCustomerIdentityDisplayService::class)->resolveForFinding($finding);
     }
 
     public function closeResolveModal(): void
@@ -603,11 +645,12 @@ class BusinessInitiativesOverviewWidget extends Widget
         $currentUser = Auth::user();
         $finding->transitionTo(FindingStatus::Resolved, $currentUser, $cleanNotes, null, $this->businessOutcome);
 
+        $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
         $this->closeResolveModal();
 
         Notification::make()
             ->title('Action Marked Completed')
-            ->body("Commercial action recorded for {$finding->title}. Transferred to outcome observation window (no revenue recovery is assumed).")
+            ->body("Commercial action recorded for {$displayTitle}. Transferred to outcome observation window (no revenue recovery is assumed).")
             ->success()
             ->send();
     }
@@ -645,11 +688,12 @@ class BusinessInitiativesOverviewWidget extends Widget
         $currentUser = Auth::user();
         $finding->transitionTo(FindingStatus::Dismissed, $currentUser, $cleanReason);
 
+        $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
         $this->closeDismissModal();
 
         Notification::make()
             ->title('Finding Dismissed')
-            ->body("Account {$finding->title} dismissed.")
+            ->body("Account {$displayTitle} dismissed.")
             ->info()
             ->send();
     }
@@ -660,7 +704,7 @@ class BusinessInitiativesOverviewWidget extends Widget
         $this->authorizeFindingAccess($finding, 'view');
 
         $this->auditFindingId = $findingId;
-        $this->activeFindingCustomerDisplay = app(CustomerPurchaseAnalysisService::class)->resolveCustomerIdentityDisplay($finding->client_id, $finding->account_identity_hash);
+        $this->activeFindingCustomerDisplay = app(CanonicalCustomerIdentityDisplayService::class)->resolveForFinding($finding);
     }
 
     public function closeAuditModal(): void

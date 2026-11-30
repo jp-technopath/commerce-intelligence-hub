@@ -6,6 +6,7 @@ use App\Enums\ClientStatus;
 use App\Enums\FindingStatus;
 use App\Models\Client;
 use App\Models\Finding;
+use App\Services\Intelligence\AccountFindingIdentityAcceptanceValidator;
 use App\Services\Intelligence\BusinessOpportunityEngine;
 use App\Support\CommerceCurrency;
 use Illuminate\Console\Command;
@@ -206,6 +207,16 @@ class PublishReviewedOpportunitiesCommand extends Command
                 ->count();
         }
 
+        // Permanent Customer Identification & Source Traceability Acceptance Gate
+        $identityValidator = app(AccountFindingIdentityAcceptanceValidator::class);
+        $createdIdentityReport = ($apply && ! empty($createdIds))
+            ? $identityValidator->validateFindings($createdIds)
+            : null;
+        $portfolioIdentityReport = $identityValidator->validateOpenPortfolio($clientIds);
+        if ($apply && $createdIdentityReport && ! $createdIdentityReport['passed']) {
+            $guardViolations += (int) ($createdIdentityReport['violations_count'] ?? 1);
+        }
+
         $receiptPath = null;
         if ($apply) {
             $receiptDir = storage_path('app/private/publication-receipts');
@@ -223,6 +234,10 @@ class PublishReviewedOpportunitiesCommand extends Command
                 'created_count'         => $totalCreated,
                 'held_count'            => count($heldCandidates),
                 'guard_violations'      => $guardViolations,
+                'identity_acceptance'   => [
+                    'created'        => $createdIdentityReport,
+                    'open_portfolio' => $portfolioIdentityReport,
+                ],
                 'clients'               => $clientReports,
                 'held_candidates'       => $heldCandidates,
                 'created_findings'      => $candidateRows,
@@ -241,6 +256,10 @@ class PublishReviewedOpportunitiesCommand extends Command
             'created_total'                  => $totalCreated,
             'held_total'                     => count($heldCandidates),
             'guard_violations'               => $guardViolations,
+            'identity_acceptance'            => [
+                'created'        => $createdIdentityReport,
+                'open_portfolio' => $portfolioIdentityReport,
+            ],
             'receipt_path'                   => $receiptPath,
             'before_open_by_client_pillar'   => $beforeOpenByClientPillar,
             'after_open_by_client_pillar'    => $apply ? $actualAfterByClientPillar : $projectedAfterByClientPillar,

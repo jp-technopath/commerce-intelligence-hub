@@ -706,7 +706,7 @@
                                         } }};"></span>
                                     <div style="min-width: 0; flex: 1;">
                                         <div style="font-size: 0.75rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" class="text-gray-900 dark:text-white">
-                                            {{ Str::limit($f->title, 50) }}
+                                            {{ Str::limit(app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($f), 50) }}
                                         </div>
                                         <div style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.375rem;">
                                             <span style="font-size: 0.5625rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 0.125rem 0.375rem; border-radius: 0.25rem;

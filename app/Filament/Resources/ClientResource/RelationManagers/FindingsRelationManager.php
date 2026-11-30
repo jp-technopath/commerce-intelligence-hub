@@ -39,6 +39,15 @@ class FindingsRelationManager extends RelationManager
         return $table
             ->columns([
                 Tables\Columns\TextColumn::make('title')
+                    ->formatStateUsing(fn (\App\Models\Finding $record): string => app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($record))
+                    ->description(function (\App\Models\Finding $record): ?string {
+                        if (! empty($record->account_identity_hash)) {
+                            $display = app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)
+                                ->resolveForFinding($record);
+                            return $display['account_label'];
+                        }
+                        return null;
+                    })
                     ->searchable()
                     ->limit(60),
 

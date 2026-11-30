@@ -3,6 +3,8 @@
 namespace App\Jobs\Security;
 
 use App\Models\Integration;
+use App\Services\Intelligence\AccountFindingIdentityAcceptanceValidator;
+use App\Services\Intelligence\CanonicalCustomerIdentityDisplayService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -90,15 +92,20 @@ class VerifyIntegrationOwnershipJob implements ShouldQueue
             ];
         }
 
+        $identityAcceptance = app(AccountFindingIdentityAcceptanceValidator::class)->validateOpenPortfolio();
+
         $payload = [
-            'audit_id'                               => $this->auditId,
-            'verified_at'                            => now()->toIso8601String(),
-            'status'                                 => $crossTenantTotal === 0 ? 'verified_clean' : 'cross_tenant_mismatch_detected',
-            'cross_tenant_order_mismatches'          => $crossTenantTotal,
-            'opportunity_execution_enabled'          => (bool) config('intelligence.opportunity_execution.enabled', true),
+            'audit_id'                                     => $this->auditId,
+            'verified_at'                                  => now()->toIso8601String(),
+            'status'                                       => $crossTenantTotal === 0 ? 'verified_clean' : 'cross_tenant_mismatch_detected',
+            'cross_tenant_order_mismatches'                => $crossTenantTotal,
+            'opportunity_execution_enabled'                => (bool) config('intelligence.opportunity_execution.enabled', true),
             'opportunity_publish_new_candidates_effective' => (bool) config('intelligence.opportunity_execution.publish_new_candidates', false),
-            'opportunity_run_time_utc'               => (string) config('intelligence.opportunity_execution.run_time', '02:15'),
-            'integrations'                           => $rows,
+            'opportunity_run_time_utc'                     => (string) config('intelligence.opportunity_execution.run_time', '02:15'),
+            'identity_display_resolver_deployed'           => class_exists(CanonicalCustomerIdentityDisplayService::class),
+            'identity_acceptance_validator_deployed'       => true,
+            'account_identity_acceptance'                  => $identityAcceptance,
+            'integrations'                                 => $rows,
         ];
 
         Cache::put(self::CACHE_KEY, $payload, now()->addMinutes(30));

@@ -118,14 +118,52 @@ class FindingResource extends Resource
 
                 Tables\Columns\TextColumn::make('title')
                     ->label('Finding')
-                    ->searchable()
-                    ->limit(50)
-                    ->tooltip(fn (Finding $record) => $record->title)
+                    ->formatStateUsing(fn (Finding $record): string => app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($record))
+                    ->searchable(query: function (Builder $query, string $search): Builder {
+                        $like = '%' . $search . '%';
+                        return $query->where(function (Builder $q) use ($like) {
+                            $q->where('findings.title', 'like', $like)
+                                ->orWhereExists(function ($sub) use ($like) {
+                                    $sub->selectRaw('1')
+                                        ->from('commerce_customer_purchase_facts as ccpf')
+                                        ->whereColumn('ccpf.client_id', 'findings.client_id')
+                                        ->where(function ($w) use ($like) {
+                                            $w->where('ccpf.company_name', 'like', $like)
+                                                ->orWhere('ccpf.customer_name', 'like', $like)
+                                                ->orWhere('ccpf.customer_email', 'like', $like)
+                                                ->orWhere('ccpf.customer_id', 'like', $like);
+                                        })
+                                        ->where(function ($link) {
+                                            $link->whereColumn('ccpf.customer_identity_hash', 'findings.account_identity_hash')
+                                                ->orWhereExists(function ($map) {
+                                                    $map->selectRaw('1')
+                                                        ->from('commerce_customer_identity_mappings as ccim')
+                                                        ->whereColumn('ccim.client_id', 'findings.client_id')
+                                                        ->where('ccim.identity_type', 'source_identity_hash')
+                                                        ->where('ccim.is_active', true)
+                                                        ->whereColumn('ccim.identity_value', 'findings.account_identity_hash')
+                                                        ->whereColumn('ccim.canonical_account_id', 'ccpf.canonical_account_id');
+                                                });
+                                        });
+                                });
+                        });
+                    })
+                    ->limit(60)
+                    ->tooltip(fn (Finding $record) => app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($record))
                     ->description(function (Finding $record): ?string {
-                        if (!empty($record->account_identity_hash)) {
-                            $display = app(\App\Services\Intelligence\CustomerPurchaseAnalysisService::class)
-                                ->resolveCustomerIdentityDisplay($record->client_id, $record->account_identity_hash);
-                            return $display['account_label'];
+                        if (! empty($record->account_identity_hash)) {
+                            $display = app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)
+                                ->resolveForFinding($record);
+                            $parts = [$display['account_label']];
+                            if (! empty($display['customer_id'])) {
+                                $parts[] = "CID #{$display['customer_id']}";
+                            } elseif (! empty($display['is_guest_account'])) {
+                                $parts[] = 'Guest';
+                            }
+                            if (! empty($display['latest_order_increment_id'])) {
+                                $parts[] = "Order #{$display['latest_order_increment_id']}";
+                            }
+                            return implode(' · ', $parts);
                         }
                         return null;
                     })
@@ -434,23 +472,40 @@ class FindingResource extends Resource
 
                     Infolists\Components\TextEntry::make('customer_account_display')
                         ->label('Customer Account')
-                        ->visible(fn (Finding $record): bool => !empty($record->account_identity_hash))
+                        ->visible(fn (Finding $record): bool => ! empty($record->account_identity_hash) || ! empty($record->evidence_json['canonical_account_id']))
                         ->state(function (Finding $record): string {
-                            $display = app(\App\Services\Intelligence\CustomerPurchaseAnalysisService::class)
-                                ->resolveCustomerIdentityDisplay($record->client_id, $record->account_identity_hash);
+                            $display = app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)
+                                ->resolveForFinding($record);
                             return $display['account_label'];
                         })
                         ->helperText(function (Finding $record): ?string {
-                            $display = app(\App\Services\Intelligence\CustomerPurchaseAnalysisService::class)
-                                ->resolveCustomerIdentityDisplay($record->client_id, $record->account_identity_hash);
-                            return $display['secondary_badge'] ? "Reference: {$display['secondary_badge']}" : null;
+                            $display = app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)
+                                ->resolveForFinding($record);
+                            $parts = [];
+                            if (! empty($display['secondary_badge'])) {
+                                $parts[] = "Reference: {$display['secondary_badge']}";
+                            }
+                            if (! empty($display['latest_order_increment_id'])) {
+                                $parts[] = "Latest Order #{$display['latest_order_increment_id']}";
+                            }
+                            return ! empty($parts) ? implode(' · ', $parts) : null;
                         }),
+                ]),
+
+            Infolists\Components\Section::make('Customer Identification & Source Traceability')
+                ->visible(fn (Finding $record): bool => ! empty($record->account_identity_hash) || ! empty($record->evidence_json['canonical_account_id']))
+                ->schema([
+                    Infolists\Components\ViewEntry::make('customer_identity_traceability')
+                        ->hiddenLabel()
+                        ->view('filament.resources.finding-resource.entries.customer-identity-traceability')
+                        ->columnSpanFull(),
                 ]),
 
             Infolists\Components\Section::make('Description')
                 ->schema([
                     Infolists\Components\TextEntry::make('description')
                         ->hiddenLabel()
+                        ->formatStateUsing(fn (Finding $record): string => app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)->formatFindingDescription($record))
                         ->markdown(),
                 ]),
 
@@ -525,7 +580,9 @@ class FindingResource extends Resource
         }
 
         $assignedClientIds = $currentUser->getAssignedClientIds();
-        $query->whereIn('client_id', $assignedClientIds);
+        if (! in_array('*', $assignedClientIds, true)) {
+            $query->whereIn('client_id', $assignedClientIds);
+        }
 
         // Filter by visibility classification if customer role
         if ($currentUser->hasRole([\App\Models\Role::ROLE_CUSTOMER_ADMIN, \App\Models\Role::ROLE_CLIENT_USER])

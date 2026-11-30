@@ -67,7 +67,12 @@ class BusinessDashboard extends Page
 
     public function updatedSelectedClientId($value): void
     {
-        session(['dashboard.selectedClientId' => $value]);
+        $allowed = $this->getClients();
+        if (! $value || ! array_key_exists((int) $value, $allowed)) {
+            $this->selectedClientId = array_key_first($allowed);
+        }
+
+        session(['dashboard.selectedClientId' => $this->selectedClientId]);
     }
 
     public function updatedPeriod($value): void
@@ -163,6 +168,10 @@ class BusinessDashboard extends Page
             return true;
         }
 
+        if ($this->selectedClientId && ! $user->canAccessClient((int) $this->selectedClientId)) {
+            return false;
+        }
+
         return $user->hasPermission('findings.view_any')
             || $user->hasPermission('findings.view', $this->selectedClientId);
     }
@@ -200,6 +209,9 @@ class BusinessDashboard extends Page
     public function getSelectedClientProperty(): ?Client
     {
         if (! $this->selectedClientId) return null;
+        if (! array_key_exists((int) $this->selectedClientId, $this->getClients())) {
+            return null;
+        }
         $client = Client::find($this->selectedClientId);
         if (! $client || $client->isInternal()) {
             return null;

@@ -55,12 +55,27 @@ class OpportunityExplanationService
         }
 
         if ($customerDisplay === null) {
-            $customerDisplay = [
-                'primary_name'   => $finding->title ?? 'Account Opportunity',
-                'customer_name'  => $finding->customer_name ?? ($evidence['customer_name'] ?? null) ?? ($finding->metadata_json['customer_name'] ?? null),
-                'customer_email' => $finding->customer_email ?? ($evidence['customer_email'] ?? null) ?? ($finding->metadata_json['customer_email'] ?? null),
-                'company_name'   => $finding->company_name ?? ($evidence['company_name'] ?? null) ?? ($finding->metadata_json['company_name'] ?? null),
-            ];
+            if (! empty($finding->client_id) && (
+                ! empty($finding->account_identity_hash)
+                || ! empty($evidence['canonical_account_id'])
+                || ! empty($finding->metadata_json['canonical_account_id'])
+            )) {
+                try {
+                    $customerDisplay = app(CanonicalCustomerIdentityDisplayService::class)
+                        ->resolveForFinding($finding, enforceAuth: false);
+                } catch (\Throwable) {
+                    $customerDisplay = null;
+                }
+            }
+
+            if ($customerDisplay === null) {
+                $customerDisplay = [
+                    'primary_name'   => $finding->title ?? 'Account Opportunity',
+                    'customer_name'  => $finding->customer_name ?? ($evidence['customer_name'] ?? null) ?? ($finding->metadata_json['customer_name'] ?? null),
+                    'customer_email' => $finding->customer_email ?? ($evidence['customer_email'] ?? null) ?? ($finding->metadata_json['customer_email'] ?? null),
+                    'company_name'   => $finding->company_name ?? ($evidence['company_name'] ?? null) ?? ($finding->metadata_json['company_name'] ?? null),
+                ];
+            }
         }
 
         $rawKey = (string) (
@@ -95,12 +110,20 @@ class OpportunityExplanationService
 
         $contactMetadata = $finding->metadata_json['contact_verification'] 
             ?? ($evidence['contact_verification'] ?? []);
+        $contactMetadata = is_array($contactMetadata) ? $contactMetadata : [];
+        if (! empty($customerDisplay['historical_contacts'])) {
+            $contactMetadata['historical_contacts'] = $customerDisplay['historical_contacts'];
+        }
+        if (! empty($customerDisplay['has_conflicting_contacts'])) {
+            $contactMetadata['has_conflicting_contacts'] = true;
+            $contactMetadata['contact_conflict_summary'] = $customerDisplay['contact_conflict_summary'] ?? null;
+        }
 
         $contactAssessment = static::assessContactConsistency(
             customerName: $customerDisplay['customer_name'] ?? $finding->customer_name ?? ($evidence['customer_name'] ?? null) ?? $fact?->customer_name,
             customerEmail: $customerDisplay['customer_email'] ?? $finding->customer_email ?? ($evidence['customer_email'] ?? null) ?? $fact?->customer_email,
             companyName: $customerDisplay['company_name'] ?? $finding->company_name ?? ($evidence['company_name'] ?? null) ?? $fact?->company_name,
-            contactMetadata: is_array($contactMetadata) ? $contactMetadata : []
+            contactMetadata: $contactMetadata
         );
 
         $revalidation = $this->validateFindingEvidence($finding, $evidence, $fact);
@@ -139,6 +162,8 @@ class OpportunityExplanationService
             $res['contact_status_label']   = $contactAssessment['status_label'];
             $res['contact_provenance']    = $contactAssessment['provenance'];
             $res['contact_is_verified']   = (bool) ($contactAssessment['is_verified'] ?? false);
+            $res['has_conflicting_contacts'] = (bool) ($contactAssessment['has_conflicting_contacts'] ?? false);
+            $res['historical_contacts']   = $customerDisplay['historical_contacts'] ?? [];
         } else {
             $res['is_account_opportunity'] = false;
         }
@@ -1616,7 +1641,16 @@ class OpportunityExplanationService
         $requiresReviewReason = null;
         $requiresReviewAction = null;
 
-        if (empty($customerEmail)) {
+        if (! empty($contactMetadata['has_conflicting_contacts'])) {
+            $conflictSummary = ! empty($contactMetadata['contact_conflict_summary'])
+                ? (string) $contactMetadata['contact_conflict_summary']
+                : "Multiple conflicting historical buyer contacts have ordered for {$companyLabel}. Do not treat unverified historical contacts as the confirmed procurement decision-maker.";
+            $requiresReviewReason = $conflictSummary;
+            $latestDisplay = $customerEmail
+                ? ($customerName ? "{$customerName} ({$customerEmail})" : $customerEmail)
+                : ($customerName ?: $companyLabel);
+            $requiresReviewAction = "Confirm the active procurement contact at {$companyLabel} before outreach (most recent order lists {$latestDisplay}; multiple historical contacts exist across order history).";
+        } elseif (empty($customerEmail)) {
             $requiresReviewReason = "Recorded contact '{$customerName}' has no email address in store records. Confirm current buyer email before outreach.";
             $requiresReviewAction = "Confirm email and purchasing role for {$customerName} ({$companyLabel}) in CRM/ERP records before outreach.";
         } elseif ($isSharedRoleInbox) {
@@ -1636,17 +1670,21 @@ class OpportunityExplanationService
         }
 
         if ($requiresReviewReason !== null) {
+            $hasConflicts = ! empty($contactMetadata['has_conflicting_contacts']);
             return [
                 'status_key'                => 'requires_review',
                 'badge_text'                => 'Contact Requiring Review',
                 'badge_color'               => 'amber',
-                'status_label'              => 'Contact requiring review',
+                'status_label'              => $hasConflicts
+                    ? 'Conflicting historical contact information — verification required'
+                    : 'Contact requiring review',
                 'is_verified'               => false,
                 'is_verified_buyer'         => false,
                 'is_independently_verified' => false,
                 'is_records_consistent'     => false,
-                'is_discordant'             => ! $companyMatchesDomain || ! $nameMatchesEmail,
-                'name_email_concordant'     => $nameMatchesEmail,
+                'is_discordant'             => true,
+                'has_conflicting_contacts'  => $hasConflicts,
+                'name_email_concordant'     => $nameMatchesEmail && ! $hasConflicts,
                 'email_domain_concordant'   => $companyMatchesDomain,
                 'is_free_email_provider'    => $isFreeEmail,
                 'is_shared_role_inbox'      => $isSharedRoleInbox,
@@ -1654,7 +1692,9 @@ class OpportunityExplanationService
                 'recommended_action'        => $requiresReviewAction,
                 'reason'                    => $requiresReviewReason,
                 'notes'                     => $requiresReviewReason,
-                'contact_label'             => "{$customerName} ({$customerEmail} · requires verification)",
+                'contact_label'             => $customerEmail
+                    ? trim(($customerName ? "{$customerName} " : '') . "({$customerEmail} · requires verification)")
+                    : "{$customerName} (requires verification)",
                 'buyer_name'                => $customerName,
                 'buyer_email'               => $customerEmail,
                 'provenance'                => null,
