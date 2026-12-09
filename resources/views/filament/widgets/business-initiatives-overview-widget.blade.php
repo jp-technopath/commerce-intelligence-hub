@@ -110,6 +110,7 @@
                         <option value="">All Pillars</option>
                         <option value="growth_opportunity">Growth Opportunities</option>
                         <option value="business_risk">Business Risks</option>
+                        <option value="business_performance">Business Performance</option>
                         <option value="technical_health">Technical Health</option>
                     </select>
                 </div>
@@ -172,26 +173,31 @@
                         Measured Outcomes
                     </span>
                     @php
-                        $measuredCurrencySym = '$';
-                        $activeMeasuredSyms = $initiatives
-                            ->filter(fn($i) => ($i['measured_outcome_summary']['measured_count'] ?? 0) > 0)
-                            ->pluck('currency_symbol')
-                            ->filter()
-                            ->unique()
-                            ->values();
-                        if ($activeMeasuredSyms->count() === 1) {
-                            $measuredCurrencySym = $activeMeasuredSyms->first();
-                        } elseif (!empty($this->selectedClientId)) {
-                            $measuredCurrencySym = \App\Support\CommerceCurrency::symbol(\App\Support\CommerceCurrency::resolveForClient((int) $this->selectedClientId));
+                        $measuredBySym = [];
+                        foreach ($initiatives as $initItem) {
+                            $mCount = (int) ($initItem['measured_outcome_summary']['measured_count'] ?? 0);
+                            $mVal = (float) ($initItem['measured_outcome_summary']['value'] ?? 0.0);
+                            if ($mCount > 0) {
+                                $sym = (string) ($initItem['currency_symbol'] ?? '$');
+                                $measuredBySym[$sym] = ($measuredBySym[$sym] ?? 0.0) + $mVal;
+                            }
+                        }
+                        $fallbackSym = '$';
+                        if (!empty($this->selectedClientId)) {
+                            $fallbackSym = \App\Support\CommerceCurrency::symbol(\App\Support\CommerceCurrency::resolveForClient((int) $this->selectedClientId));
+                        }
+                        $formattedMeasuredParts = [];
+                        foreach ($measuredBySym as $sym => $amt) {
+                            $formattedMeasuredParts[] = $sym . number_format($amt, 0);
                         }
                     @endphp
                     <div class="text-2xl font-black {{ $totalMeasuredCount > 0 && $totalMeasuredRevenue > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-gray-900 dark:text-gray-100' }} mt-0.5 tabular-nums">
-                        @if ($totalMeasuredCount > 0)
-                            {{ $measuredCurrencySym }}{{ number_format($totalMeasuredRevenue, 0) }}
+                        @if ($totalMeasuredCount > 0 && !empty($formattedMeasuredParts))
+                            {{ implode(' · ', $formattedMeasuredParts) }}
                         @elseif ($totalInObservation > 0)
                             {{ $totalInObservation }} active
                         @else
-                            {{ $measuredCurrencySym }}0
+                            {{ $fallbackSym }}0
                         @endif
                     </div>
                     <span class="text-xs text-gray-500 dark:text-gray-400">
@@ -208,20 +214,125 @@
         </div>
     </div>
 
+    {{-- Business Objectives Scorecard Panel (Persisted Versioned Snapshots Only) --}}
+    @php $scorecards = $this->objectiveScorecards; @endphp
+    @if (!empty($scorecards))
+        <div class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl shadow-sm p-5 space-y-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                    <h3 class="text-sm font-bold text-gray-900 dark:text-gray-100">Business Objectives Scorecard</h3>
+                    <p class="text-xs text-gray-500 dark:text-gray-400">Continuous closed-period &amp; pacing telemetry across active customer objectives (findings emit only for sustained or material developments).</p>
+                </div>
+                <span class="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+                    {{ count($scorecards) }} Active {{ \Illuminate\Support\Str::plural('Objective', count($scorecards)) }}
+                </span>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                @foreach ($scorecards as $sc)
+                    @php
+                        $sColor = $sc['state_color'] ?? 'gray';
+                        $sBadgeClass = match ($sColor) {
+                            'emerald' => 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+                            'amber'   => 'bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+                            'blue'    => 'bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border-blue-200 dark:border-blue-800',
+                            default   => 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300 border-gray-200 dark:border-gray-700',
+                        };
+                    @endphp
+                    <div wire:key="scorecard-{{ $sc['id'] }}" class="p-3.5 rounded-xl bg-gray-50/70 dark:bg-gray-800/40 border border-gray-200/80 dark:border-gray-800 space-y-2">
+                        <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0">
+                                @if (empty($this->selectedClientId))
+                                    <div class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">{{ $sc['client_name'] }}</div>
+                                @endif
+                                <div class="text-xs font-bold text-gray-900 dark:text-gray-100 truncate" title="{{ $sc['name'] }}">{{ $sc['name'] }}</div>
+                                <div class="text-[11px] text-gray-500 dark:text-gray-400">{{ $sc['period_key'] }} &middot; {{ $sc['origin_badge'] }}</div>
+                            </div>
+                            <span class="px-2 py-0.5 text-[10px] font-semibold rounded-md border shrink-0 {{ $sBadgeClass }}">
+                                {{ $sc['state_label'] }}
+                            </span>
+                        </div>
+                        <div class="flex items-baseline justify-between gap-2 pt-0.5">
+                            <div>
+                                <div class="text-[10px] uppercase tracking-wider text-gray-400">Actual Revenue</div>
+                                <span class="text-lg font-black text-gray-900 dark:text-gray-100 tabular-nums">{{ $sc['formatted_actual'] }}</span>
+                            </div>
+                            @if ($sc['target_progress_pct'] !== null)
+                                <div class="text-right">
+                                    <div class="text-[10px] uppercase tracking-wider text-gray-400">Target Progress</div>
+                                    <span class="text-xs font-bold tabular-nums text-primary-700 dark:text-primary-300">{{ number_format($sc['target_progress_pct'], 1) }}%</span>
+                                </div>
+                            @endif
+                        </div>
+                        <div class="grid grid-cols-2 gap-x-2 gap-y-1 text-[11px] pt-1 border-t border-gray-200/60 dark:border-gray-700/60">
+                            <div class="text-gray-500 dark:text-gray-400">
+                                <span>Comp. Base:</span>
+                                <strong class="text-gray-800 dark:text-gray-200 tabular-nums">{{ $sc['formatted_comparable_baseline'] }}</strong>
+                            </div>
+                            <div class="text-right">
+                                @if ($sc['delta_pct'] !== null)
+                                    <span class="font-semibold tabular-nums {{ $sc['delta_pct'] >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400' }}">
+                                        {{ $sc['formatted_growth_vs_baseline'] }} ({{ $sc['delta_pct'] >= 0 ? '+' : '' }}{{ number_format($sc['delta_pct'], 1) }}% vs base)
+                                    </span>
+                                @endif
+                            </div>
+                            @if ($sc['target_value'] !== null)
+                                <div class="text-gray-500 dark:text-gray-400">
+                                    <span>Target{{ !empty($sc['target_rule_badge']) ? ' (' . str_replace(' target', '', $sc['target_rule_badge']) . ')' : '' }}:</span>
+                                    <strong class="text-gray-800 dark:text-gray-200 tabular-nums">{{ $sc['formatted_target'] }}</strong>
+                                </div>
+                                <div class="text-right">
+                                    @if ($sc['variance_vs_target_pct'] !== null)
+                                        <span class="font-semibold tabular-nums {{ $sc['variance_vs_target_pct'] >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400' }}">
+                                            {{ $sc['formatted_variance_vs_target'] }} ({{ $sc['variance_vs_target_pct'] >= 0 ? '+' : '' }}{{ number_format($sc['variance_vs_target_pct'], 1) }}% vs tgt)
+                                        </span>
+                                    @endif
+                                </div>
+                            @endif
+                        </div>
+                        @if (!empty($sc['has_distinct_full_baseline']) || (!$sc['is_period_closed'] && $sc['expected_paced_value'] !== null))
+                            <div class="text-[10px] text-gray-500 dark:text-gray-400 flex flex-wrap justify-between gap-1">
+                                @if (!empty($sc['has_distinct_full_baseline']))
+                                    <span>Full Prior Year: <strong class="text-gray-700 dark:text-gray-300">{{ $sc['formatted_baseline'] }}</strong></span>
+                                @endif
+                                @if (!$sc['is_period_closed'] && $sc['expected_paced_value'] !== null)
+                                    <span>Paced: <strong class="text-gray-700 dark:text-gray-300">{{ $sc['formatted_paced'] }}</strong> ({{ $sc['formatted_variance_vs_paced'] }})</span>
+                                @endif
+                            </div>
+                        @endif
+                        @if (!empty($sc['period_breakdown']))
+                            <div class="flex flex-wrap gap-1 pt-0.5">
+                                @foreach ($sc['period_breakdown'] as $pb)
+                                    <span class="px-1.5 py-0.5 text-[10px] rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/80">
+                                        {{ $pb['period_key'] }}: +{{ \App\Support\CommerceCurrency::format((float) ($pb['delta_amount'] ?? 0), $sc['currency_code'] ?? 'USD', 0) }} (+{{ number_format((float) ($pb['delta_pct'] ?? 0), 1) }}%)
+                                    </span>
+                                @endforeach
+                            </div>
+                        @endif
+                        @if (($sc['core_deposit_deducted'] ?? 0) > 0)
+                            <div class="text-[10px] text-gray-500 dark:text-gray-400">Core deposits deducted: {{ \App\Support\CommerceCurrency::format((float) $sc['core_deposit_deducted'], $sc['currency_code'] ?? 'USD') }}</div>
+                        @endif
+                    </div>
+                @endforeach
+            </div>
+        </div>
+    @endif
+
     {{-- Simplified Executive Initiative Cards Grid (Natural Card Heights) --}}
     @if ($initiatives->isEmpty())
         @php
             $emptyStateTitle = match ($this->selectedPillar) {
-                'growth_opportunity' => 'No Active Growth Opportunities',
-                'business_risk'      => 'No Active Business Risk Findings',
-                'technical_health'   => 'No Active Technical & Data Health Findings',
-                default              => 'No Active Strategic Initiatives',
+                'growth_opportunity'   => 'No Active Growth Opportunities',
+                'business_risk'        => 'No Active Business Risk Findings',
+                'business_performance' => 'No Material Business Performance Findings',
+                'technical_health'     => 'No Active Technical & Data Health Findings',
+                default                => 'No Active Strategic Initiatives',
             };
             $emptyStateBody = match ($this->selectedPillar) {
-                'growth_opportunity' => 'No qualifying winback, reactivation, replenishment, or expansion opportunities currently match this filter.',
-                'business_risk'      => 'No open conversion, revenue deterioration, or account contraction risk findings match this filter. Check integration sync status before assuming normal performance.',
-                'technical_health'   => 'No open storefront script error, attribution variance, or traffic anomaly findings match this filter. Absence of active alerts does not guarantee error-free integrations.',
-                default              => 'No active strategic initiatives match the selected customer and pillar filter.',
+                'growth_opportunity'   => 'No qualifying winback, reactivation, replenishment, or expansion opportunities currently match this filter.',
+                'business_risk'        => 'No open conversion, revenue deterioration, or account contraction risk findings match this filter. Check integration sync status before assuming normal performance.',
+                'business_performance' => 'No material positive achievements or below-benchmark shortfalls require executive escalation right now. Routine objective progress is tracked in the scorecard above.',
+                'technical_health'     => 'No open storefront script error, attribution variance, or traffic anomaly findings match this filter. Absence of active alerts does not guarantee error-free integrations.',
+                default                => 'No active strategic initiatives match the selected customer and pillar filter.',
             };
         @endphp
         <div class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl p-12 text-center">
@@ -788,9 +899,15 @@
                                                         {{ $acc['freshness_badge'] }}
                                                     </span>
                                                 @endif
+                                                @if (($acc['finding_pillar'] ?? '') === 'business_performance')
+                                                    @php $v = $acc['finding_valence'] ?? 'informational'; @endphp
+                                                    <span class="px-2 py-0.5 text-[10px] font-semibold rounded-md {{ $v === 'positive' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800' : ($v === 'negative' ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800' : 'bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800') }}">
+                                                        {{ $v === 'positive' ? 'Positive Achievement' : ($v === 'negative' ? 'Target Shortfall' : 'Informational') }}
+                                                    </span>
+                                                @endif
                                             </div>
-                                            @if (!empty($acc['freshness_note']) && !empty($acc['is_outdated']))
-                                                <div class="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+                                            @if (!empty($acc['freshness_note']) && (!empty($acc['is_outdated']) || ($acc['finding_pillar'] ?? '') === 'business_performance'))
+                                                <div class="text-[11px] {{ ($acc['finding_pillar'] ?? '') === 'business_performance' ? 'text-blue-700 dark:text-blue-300' : 'text-amber-600 dark:text-amber-400' }} font-medium">
                                                     {{ $acc['freshness_note'] }}
                                                 </div>
                                             @endif
@@ -801,52 +918,71 @@
                                             <span class="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300">
                                                 {{ $acc['status_label'] }}
                                             </span>
-                                            @if ($acc['status'] === 'new')
+                                            @if (($acc['finding_pillar'] ?? '') === 'business_performance' && in_array($acc['finding_valence'] ?? '', ['positive', 'informational'], true))
+                                                @if ($acc['status'] !== 'acknowledged')
+                                                    <button
+                                                        type="button"
+                                                        wire:click="acknowledgeFinding({{ $acc['finding_id'] }})"
+                                                        class="px-2.5 py-1 text-xs font-medium rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition"
+                                                    >
+                                                        Acknowledge
+                                                    </button>
+                                                @endif
                                                 <button
                                                     type="button"
-                                                    wire:click="reviewFinding({{ $acc['finding_id'] }})"
-                                                    class="px-2.5 py-1 text-xs font-medium rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 transition"
+                                                    wire:click="toggleClientReview({{ $acc['finding_id'] }})"
+                                                    class="px-2.5 py-1 text-xs font-medium rounded-lg {{ !empty($acc['included_in_client_review']) ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-700' : 'bg-gray-50 text-gray-700 hover:bg-gray-100 dark:bg-gray-800 dark:text-gray-300 border border-gray-200 dark:border-gray-700' }} transition"
                                                 >
-                                                    Review
+                                                    {{ !empty($acc['included_in_client_review']) ? 'In Client Review ✓' : '+ Client Review' }}
                                                 </button>
-                                            @endif
-                                            @if (in_array($acc['status'], ['new', 'under_review']))
-                                                <button
-                                                    type="button"
-                                                    wire:click="approveFinding({{ $acc['finding_id'] }})"
-                                                    class="px-2.5 py-1 text-xs font-medium rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition"
-                                                >
-                                                    Approve
-                                                </button>
-                                            @endif
-                                            @if (in_array($acc['status'], ['approved', 'assigned']))
-                                                <button
-                                                    type="button"
-                                                    wire:click="openAssignModal({{ $acc['finding_id'] }})"
-                                                    class="px-2.5 py-1 text-xs font-medium rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800 transition"
-                                                >
-                                                    Assign
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    wire:click="openResolveModal({{ $acc['finding_id'] }})"
-                                                    class="px-2.5 py-1 text-xs font-medium rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition"
-                                                >
-                                                    Complete
-                                                </button>
-                                            @endif
-                                            @if (!empty($acc['pm_work_item_key']))
-                                                <span class="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-                                                    Jira: {{ $acc['pm_work_item_key'] }}
-                                                </span>
-                                            @elseif (in_array($acc['status'], ['approved', 'assigned']))
-                                                <button
-                                                    type="button"
-                                                    wire:click="openCreatePmModal({{ $acc['finding_id'] }})"
-                                                    class="px-2 py-1 text-xs font-medium rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 transition"
-                                                >
-                                                    + Jira
-                                                </button>
+                                            @else
+                                                @if ($acc['status'] === 'new')
+                                                    <button
+                                                        type="button"
+                                                        wire:click="reviewFinding({{ $acc['finding_id'] }})"
+                                                        class="px-2.5 py-1 text-xs font-medium rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950 dark:text-amber-300 border border-amber-200 dark:border-amber-800 transition"
+                                                    >
+                                                        Review
+                                                    </button>
+                                                @endif
+                                                @if (in_array($acc['status'], ['new', 'under_review']))
+                                                    <button
+                                                        type="button"
+                                                        wire:click="approveFinding({{ $acc['finding_id'] }})"
+                                                        class="px-2.5 py-1 text-xs font-medium rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition"
+                                                    >
+                                                        Approve
+                                                    </button>
+                                                @endif
+                                                @if (in_array($acc['status'], ['approved', 'assigned']))
+                                                    <button
+                                                        type="button"
+                                                        wire:click="openAssignModal({{ $acc['finding_id'] }})"
+                                                        class="px-2.5 py-1 text-xs font-medium rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800 transition"
+                                                    >
+                                                        Assign
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        wire:click="openResolveModal({{ $acc['finding_id'] }})"
+                                                        class="px-2.5 py-1 text-xs font-medium rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition"
+                                                    >
+                                                        Complete
+                                                    </button>
+                                                @endif
+                                                @if (!empty($acc['pm_work_item_key']))
+                                                    <span class="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                                        Jira: {{ $acc['pm_work_item_key'] }}
+                                                    </span>
+                                                @elseif (in_array($acc['status'], ['approved', 'assigned']))
+                                                    <button
+                                                        type="button"
+                                                        wire:click="openCreatePmModal({{ $acc['finding_id'] }})"
+                                                        class="px-2 py-1 text-xs font-medium rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 transition"
+                                                    >
+                                                        + Jira
+                                                    </button>
+                                                @endif
                                             @endif
                                             <button
                                                 type="button"
@@ -878,12 +1014,13 @@
                                         @endforeach
                                     </div>
 
-                                    {{-- 3-Part Findings Section: Confirmed Observation, Possible Implication, Recommended Action --}}
+                                    {{-- 3-Part Findings Section: 1) What Happened, 2) How It Relates to Objective / Implication, 3) Why It Matters & Next Step --}}
+                                    @php $isBizPerf = ($acc['finding_pillar'] ?? '') === 'business_performance'; @endphp
                                     <div class="space-y-2 pt-1">
                                         @if (!empty($acc['confirmed_observation']))
                                             <div class="p-2.5 rounded-lg bg-blue-50/40 dark:bg-blue-950/20 border border-blue-200/50 dark:border-blue-900/30 text-xs">
                                                 <div class="flex items-start gap-2">
-                                                    <span class="font-bold text-blue-900 dark:text-blue-300 flex-shrink-0">Confirmed Observation:</span>
+                                                    <span class="font-bold text-blue-900 dark:text-blue-300 flex-shrink-0">{{ $isBizPerf ? 'What Happened:' : 'Confirmed Observation:' }}</span>
                                                     <span class="text-gray-700 dark:text-gray-300 leading-relaxed">{{ $acc['confirmed_observation'] }}</span>
                                                 </div>
                                             </div>
@@ -892,7 +1029,7 @@
                                         @if (!empty($acc['possible_implication']))
                                             <div class="p-2.5 rounded-lg bg-amber-50/40 dark:bg-amber-950/20 border border-amber-200/50 dark:border-amber-900/30 text-xs">
                                                 <div class="flex items-start gap-2">
-                                                    <span class="font-bold text-amber-900 dark:text-amber-300 flex-shrink-0">Possible Business Implication:</span>
+                                                    <span class="font-bold text-amber-900 dark:text-amber-300 flex-shrink-0">{{ $isBizPerf ? 'How It Relates to Objective:' : 'Possible Business Implication:' }}</span>
                                                     <span class="text-gray-700 dark:text-gray-300 leading-relaxed">{{ $acc['possible_implication'] }}</span>
                                                 </div>
                                             </div>
@@ -903,7 +1040,7 @@
                                                 <div class="flex items-start gap-2">
                                                     <x-heroicon-m-arrow-right-circle class="w-4 h-4 text-emerald-600 dark:text-emerald-400 flex-shrink-0 mt-0.5" />
                                                     <div class="leading-relaxed">
-                                                        <span class="font-bold text-emerald-900 dark:text-emerald-300">Recommended Action:</span>
+                                                        <span class="font-bold text-emerald-900 dark:text-emerald-300">{{ $isBizPerf ? 'Why It Matters & Next Step:' : 'Recommended Action:' }}</span>
                                                         <span class="text-gray-700 dark:text-gray-300 ml-1">{{ $acc['recommended_action'] }}</span>
                                                     </div>
                                                 </div>
@@ -921,7 +1058,7 @@
                                             wire:click="toggleExpandFinding({{ $acc['finding_id'] }})"
                                             class="inline-flex items-center gap-1 text-[11px] font-medium text-primary-600 dark:text-primary-400 hover:underline px-1.5 py-0.5 rounded hover:bg-primary-50 dark:hover:bg-primary-950/40"
                                         >
-                                            <span>{{ $isExpanded ? 'Hide Diagnostic Details' : 'View Diagnostic Evidence' }}</span>
+                                            <span>{{ $isExpanded ? ($isBizPerf ? 'Hide Objective Evidence' : 'Hide Diagnostic Details') : ($isBizPerf ? 'View Objective Evidence' : 'View Diagnostic Evidence') }}</span>
                                             <x-heroicon-m-chevron-down class="w-3.5 h-3.5 transition-transform duration-150 {{ $isExpanded ? 'rotate-180' : '' }}" />
                                         </button>
                                     </div>
@@ -953,6 +1090,25 @@
                                                 @if (!empty($details['diagnostic_details']['detector_description']))
                                                     <div class="pt-1 text-gray-500 text-[10px] leading-relaxed">
                                                         {{ $details['diagnostic_details']['detector_description'] }}
+                                                    </div>
+                                                @endif
+                                                @if (!empty($details['period_breakdown']))
+                                                    <div class="pt-1 space-y-0.5">
+                                                        <div class="font-semibold text-gray-700 dark:text-gray-300">Period Breakdown:</div>
+                                                        @foreach ($details['period_breakdown'] as $pb)
+                                                            <div>&bull; {{ $pb['period_key'] }}: <strong class="text-gray-800 dark:text-gray-200">{{ \App\Support\CommerceCurrency::format((float) ($pb['actual'] ?? 0), $details['currency'] ?? 'USD') }}</strong> vs {{ \App\Support\CommerceCurrency::format((float) ($pb['baseline'] ?? 0), $details['currency'] ?? 'USD') }} (+{{ \App\Support\CommerceCurrency::format(abs((float) ($pb['delta_amount'] ?? 0)), $details['currency'] ?? 'USD') }}, +{{ number_format((float) ($pb['delta_pct'] ?? 0), 2) }}%)</div>
+                                                        @endforeach
+                                                    </div>
+                                                @endif
+                                                @if (!empty($details['paypal_settlement_unverified']['orders']))
+                                                    <div>PayPal Unverified Qualified: <strong class="text-gray-800 dark:text-gray-200">{{ \App\Support\CommerceCurrency::format((float) $details['paypal_settlement_unverified']['net_revenue'], $details['currency'] ?? 'USD') }}</strong> ({{ $details['paypal_settlement_unverified']['orders'] }} {{ \Illuminate\Support\Str::plural('order', (int) $details['paypal_settlement_unverified']['orders']) }})</div>
+                                                @endif
+                                                @if (!empty($details['core_deposit_deducted']) && (float) $details['core_deposit_deducted'] > 0)
+                                                    <div>Core Deposits Deducted: <strong class="text-gray-800 dark:text-gray-200">{{ \App\Support\CommerceCurrency::format((float) $details['core_deposit_deducted'], $details['currency'] ?? 'USD') }}</strong></div>
+                                                @endif
+                                                @if (!empty($details['overlap']['note']))
+                                                    <div class="text-blue-700 dark:text-blue-300 text-[10px] leading-relaxed pt-1">
+                                                        {{ $details['overlap']['note'] }}
                                                     </div>
                                                 @endif
                                             </div>

@@ -474,7 +474,8 @@ class CanonicalCustomerIdentityDisplayService
         }
 
         // 4. Assemble per-finding display & traceability arrays
-        $currency = CommerceCurrency::resolveForClient($clientId);
+        $firstPreparedEv = ! empty($prepared) ? (reset($prepared)['evidence'] ?? null) : null;
+        $currency = CommerceCurrency::resolveForClient($clientId, is_array($firstPreparedEv) ? $firstPreparedEv : null);
         $currencySymbol = CommerceCurrency::symbol($currency);
 
         foreach ($prepared as $key => $item) {

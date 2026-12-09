@@ -278,17 +278,23 @@ class FindingRuleEvaluator
         $severityString = strtolower($rule['severity'] ?? 'medium');
         $severity = FindingSeverity::tryFrom($severityString) ?? FindingSeverity::Medium;
 
+        $currencyCode = \App\Support\CommerceCurrency::resolveForClient($client->id);
+        $currencySymbol = \App\Support\CommerceCurrency::symbol($currencyCode);
+
         // ── Title & Description ────────────────────────────────────────────────
         $title = "{$rule['name']} ({$diffPct}% Discrepancy)";
         if ($operator === 'percentage_difference') {
             $title = "{$rule['name']} ({$diffPct}% Discrepancy)";
             $description = sprintf(
-                "Over the last %d days, %s reported \$%s, while %s recorded \$%s — an attribution variance of \$%s (%.1f%%), exceeding the configured %.1f%% threshold.\n\nAttribution variance between platforms is common due to differences in attribution windows (e.g. Klaviyo 5-day click vs GA4 data-driven attribution), UTM tracking parameters, or cookie consent limitations.",
+                "Over the last %d days, %s reported %s%s, while %s recorded %s%s — an attribution variance of %s%s (%.1f%%), exceeding the configured %.1f%% threshold.\n\nAttribution variance between platforms is common due to differences in attribution windows (e.g. Klaviyo 5-day click vs GA4 data-driven attribution), UTM tracking parameters, or cookie consent limitations.",
                 $periodDays,
                 $evidence['metric_b']['label'],
+                $currencySymbol,
                 number_format((float) $valB, 2),
                 $evidence['metric_a']['label'],
+                $currencySymbol,
                 number_format((float) $valA, 2),
+                $currencySymbol,
                 number_format($diffAmount, 2),
                 $diffPct,
                 $threshold
@@ -361,7 +367,7 @@ class FindingRuleEvaluator
                         'amount'       => $estimatedRevenueImpact,
                         'formula'      => 'lost_orders * baseline_aov',
                         'baseline_aov' => round($baselineAov, 2),
-                        'assumptions'  => sprintf('Modeled estimate: %.0f lost orders multiplied by prior period AOV of $%.2f.', $orderDrop, $baselineAov),
+                        'assumptions'  => sprintf('Modeled estimate: %.0f lost orders multiplied by prior period AOV of %s%.2f.', $orderDrop, $currencySymbol, $baselineAov),
                     ];
                 } else {
                     $impactCalculation['reason'] = 'Baseline AOV could not be determined defensibly.';
@@ -400,7 +406,7 @@ class FindingRuleEvaluator
                             'amount'       => $estimatedRevenueImpact,
                             'formula'      => '(cvr_prev - cvr_current) * current_sessions * prior_aov',
                             'baseline_aov' => round($baselineAov, 2),
-                            'assumptions'  => sprintf('Modeled estimate under stable traffic (+/-%.1f%%): lost conversions (%.4f) * %d sessions * $%.2f baseline AOV.', $sessionChangePct, $cvrDelta, $curSessions, $baselineAov),
+                            'assumptions'  => sprintf('Modeled estimate under stable traffic (+/-%.1f%%): lost conversions (%.4f) * %d sessions * %s%.2f baseline AOV.', $sessionChangePct, $cvrDelta, $curSessions, $currencySymbol, $baselineAov),
                         ];
                     } else {
                         $impactCalculation['reason'] = 'Baseline AOV unavailable for conversion loss modeling.';

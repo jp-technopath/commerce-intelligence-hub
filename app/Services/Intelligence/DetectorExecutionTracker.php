@@ -201,6 +201,16 @@ class DetectorExecutionTracker
             'default_skip'   => $ruleCount > 0 ? null : 'no_active_custom_rules_configured',
         ];
 
+        $objectiveCount = $activeConfig ? count(array_filter($activeConfig->configuration_json['performance_objectives'] ?? [], fn ($o) => ! empty($o['enabled']))) : 0;
+        $catalog[] = [
+            'detector_key'   => 'business_objectives',
+            'name'           => 'Business Performance Objectives',
+            'detector_group' => 'business_objective',
+            'enabled'        => $objectiveCount > 0,
+            'frequency'      => 'hourly_local_close',
+            'default_skip'   => $objectiveCount > 0 ? null : 'no_active_performance_objectives_configured',
+        ];
+
         $logsByKey = collect();
         if ($this->hasLogsTable()) {
             $logsByKey = DetectorExecutionLog::where('client_id', $client->id)
@@ -223,12 +233,14 @@ class DetectorExecutionTracker
                 'custom_json_rule'     => $activeConfig
                     ? Finding::where('client_id', $client->id)->whereIn('finding_type', array_column($activeConfig->configuration_json['rules'] ?? [], 'key'))->whereNotIn('status', ['dismissed', 'ignored'])->count()
                     : 0,
-                default => 0,
+                'business_objective'   => Finding::where('client_id', $client->id)->where('finding_pillar', 'business_performance')->whereNotIn('status', ['dismissed', 'ignored'])->count(),
+                default                => 0,
             };
 
             $lastDbDetected = match ($entry['detector_group']) {
                 'stage2_builtin'       => Finding::where('client_id', $client->id)->where('finding_type', $key)->max('detected_at'),
                 'business_opportunity' => Finding::where('client_id', $client->id)->where('source_id', $key)->max('detected_at'),
+                'business_objective'   => Finding::where('client_id', $client->id)->where('finding_pillar', 'business_performance')->max('detected_at'),
                 default                => null,
             };
 

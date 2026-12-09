@@ -104,6 +104,8 @@ class VerifyIntegrationOwnershipJob implements ShouldQueue
             'opportunity_run_time_utc'                     => (string) config('intelligence.opportunity_execution.run_time', '02:15'),
             'identity_display_resolver_deployed'           => class_exists(CanonicalCustomerIdentityDisplayService::class),
             'identity_acceptance_validator_deployed'       => true,
+            'business_objective_evaluator_deployed'        => class_exists(\App\Services\Intelligence\BusinessObjectiveEvaluator::class),
+            'objective_overlap_dp_deployed'                => method_exists(\App\Services\Intelligence\ObjectiveOverlapResolver::class, 'computeNonAdditiveSummary'),
             'account_identity_acceptance'                  => $identityAcceptance,
             'integrations'                                 => $rows,
         ];

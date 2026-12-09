@@ -5,6 +5,7 @@ namespace App\Services\Intelligence;
 use App\Models\BehavioralMetric;
 use App\Models\Client;
 use App\Models\CommerceMetric;
+use App\Models\CommerceOrder;
 use App\Models\EmailMarketingMetric;
 use Carbon\Carbon;
 
@@ -258,6 +259,10 @@ class FindingMetricRegistry
                 'label'        => 'Clarity Script Errors',
                 'source'       => 'clarity',
                 'type'         => 'number',
+                'unit'         => 'count',
+                'aggregation'  => 'additive_sum',
+                'supports_cumulative_pacing' => false,
+                'supports_annualization'     => false,
                 'availability' => fn (Client $c) => self::hasSource($c, 'clarity', BehavioralMetric::class),
                 'resolver'     => function (Client $c, Carbon $from, Carbon $to): float {
                     return (float) BehavioralMetric::where('client_id', $c->id)
@@ -269,6 +274,10 @@ class FindingMetricRegistry
                 'label'        => 'Clarity Sessions',
                 'source'       => 'clarity',
                 'type'         => 'number',
+                'unit'         => 'count',
+                'aggregation'  => 'additive_sum',
+                'supports_cumulative_pacing' => false,
+                'supports_annualization'     => false,
                 'availability' => fn (Client $c) => self::hasSource($c, 'clarity', BehavioralMetric::class),
                 'resolver'     => function (Client $c, Carbon $from, Carbon $to): float {
                     return (float) BehavioralMetric::where('client_id', $c->id)
@@ -280,11 +289,94 @@ class FindingMetricRegistry
                 'label'        => 'Clarity Friction Score',
                 'source'       => 'clarity',
                 'type'         => 'number',
+                'unit'         => 'percentage',
+                'aggregation'  => 'non_additive_mean',
+                'supports_cumulative_pacing' => false,
+                'supports_annualization'     => false,
                 'availability' => fn (Client $c) => self::hasSource($c, 'clarity', BehavioralMetric::class),
                 'resolver'     => function (Client $c, Carbon $from, Carbon $to): float {
                     return (float) (BehavioralMetric::where('client_id', $c->id)
                         ->whereBetween('date', self::dateRange($from, $to))
                         ->avg('friction_score') ?? 0.0);
+                },
+            ],
+
+            // ─── Authoritative Qualified Commerce Order Ledger Metrics ──────────
+            'commerce.qualified_net_revenue' => [
+                'label'                      => 'Qualified Net Commerce Revenue',
+                'source'                     => 'commerce_orders',
+                'type'                       => 'currency',
+                'unit'                       => 'currency',
+                'aggregation'                => 'additive_sum',
+                'supports_cumulative_pacing' => true,
+                'supports_annualization'     => true,
+                'availability'               => fn (Client $c) => self::hasQualifiedCommerceOrders($c),
+                'resolver'                   => function (Client $c, Carbon $from, Carbon $to): float {
+                    return round((float) CommerceOrder::where('client_id', $c->id)
+                        ->where('is_valid', true)
+                        ->whereBetween('order_date', [$from->copy()->utc(), $to->copy()->utc()])
+                        ->sum('net_revenue'), 2);
+                },
+            ],
+            'commerce.qualified_orders' => [
+                'label'                      => 'Qualified Commercial Orders',
+                'source'                     => 'commerce_orders',
+                'type'                       => 'number',
+                'unit'                       => 'count',
+                'aggregation'                => 'additive_sum',
+                'supports_cumulative_pacing' => true,
+                'supports_annualization'     => true,
+                'availability'               => fn (Client $c) => self::hasQualifiedCommerceOrders($c),
+                'resolver'                   => function (Client $c, Carbon $from, Carbon $to): float {
+                    return (float) CommerceOrder::where('client_id', $c->id)
+                        ->where('is_valid', true)
+                        ->whereBetween('order_date', [$from->copy()->utc(), $to->copy()->utc()])
+                        ->count();
+                },
+            ],
+            'commerce.qualified_aov' => [
+                'label'                      => 'Qualified Average Order Value',
+                'source'                     => 'commerce_orders',
+                'type'                       => 'currency',
+                'unit'                       => 'average_currency',
+                'aggregation'                => 'ratio_from_components',
+                'supports_cumulative_pacing' => false,
+                'supports_annualization'     => false,
+                'availability'               => fn (Client $c) => self::hasQualifiedCommerceOrders($c),
+                'resolver'                   => function (Client $c, Carbon $from, Carbon $to): float {
+                    $row = CommerceOrder::where('client_id', $c->id)
+                        ->where('is_valid', true)
+                        ->whereBetween('order_date', [$from->copy()->utc(), $to->copy()->utc()])
+                        ->selectRaw('COALESCE(SUM(net_revenue), 0) as rev, COUNT(*) as cnt')
+                        ->first();
+
+                    $orders = (int) ($row->cnt ?? 0);
+                    return $orders > 0 ? round(((float) ($row->rev ?? 0)) / $orders, 2) : 0.0;
+                },
+            ],
+
+            // ─── Contractual ERP-Derived Attribution Metric (Strict Fail-Closed) ─
+            'erp.internet_derived_net_revenue' => [
+                'label'                      => 'ERP Internet-Derived Net Revenue',
+                'source'                     => 'erp_attribution',
+                'type'                       => 'currency',
+                'unit'                       => 'currency',
+                'aggregation'                => 'additive_sum',
+                'supports_cumulative_pacing' => true,
+                'supports_annualization'     => true,
+                'availability'               => fn (Client $c) => $c->hasVerifiedErpAttributionIntegration(),
+                'resolver'                   => function (Client $c, Carbon $from, Carbon $to): ?float {
+                    if (! $c->hasVerifiedErpAttributionIntegration()) {
+                        // Never substitute Magento commerce_orders or GA4 revenue for contractual ERP attribution
+                        return null;
+                    }
+
+                    $sum = CommerceMetric::where('client_id', $c->id)
+                        ->where('source', 'erp_attribution')
+                        ->whereBetween('date', self::dateRange($from, $to))
+                        ->sum('revenue');
+
+                    return $sum !== null ? round((float) $sum, 2) : null;
                 },
             ],
         ];
@@ -303,16 +395,77 @@ class FindingMetricRegistry
         foreach ($all as $key => $meta) {
             $isAvail = ($meta['availability'])($client);
             if ($isAvail) {
+                $sem = self::getMetricSemantics($key);
                 $available[] = [
-                    'key'    => $key,
-                    'label'  => $meta['label'],
-                    'source' => $meta['source'],
-                    'type'   => $meta['type'],
+                    'key'                        => $key,
+                    'label'                      => $meta['label'],
+                    'source'                     => $meta['source'],
+                    'type'                       => $meta['type'],
+                    'unit'                       => $sem['unit'],
+                    'aggregation'                => $sem['aggregation'],
+                    'supports_cumulative_pacing' => $sem['supports_cumulative_pacing'],
+                    'supports_annualization'     => $sem['supports_annualization'],
                 ];
             }
         }
 
         return $available;
+    }
+
+    /**
+     * Resolve explicit unit, aggregation semantics, and pacing/annualization eligibility for a metric.
+     *
+     * @return array{
+     *   unit: string,
+     *   aggregation: string,
+     *   supports_cumulative_pacing: bool,
+     *   supports_annualization: bool,
+     *   source: string,
+     *   label: string
+     * }
+     */
+    public static function getMetricSemantics(string $key): array
+    {
+        $all = self::getRegisteredMetrics();
+        $meta = $all[$key] ?? null;
+
+        if (! $meta) {
+            return [
+                'unit'                       => 'unknown',
+                'aggregation'                => 'unknown',
+                'supports_cumulative_pacing' => false,
+                'supports_annualization'     => false,
+                'source'                     => 'unknown',
+                'label'                      => $key,
+            ];
+        }
+
+        $unit = $meta['unit'] ?? match (true) {
+            str_ends_with($key, '.conversion_rate') => 'percentage',
+            str_ends_with($key, '.aov')             => 'average_currency',
+            ($meta['type'] ?? '') === 'currency'    => 'currency',
+            default                                 => 'count',
+        };
+
+        $aggregation = $meta['aggregation'] ?? match ($unit) {
+            'percentage', 'average_currency' => 'ratio_from_components',
+            'currency', 'count'              => 'additive_sum',
+            default                          => 'unknown',
+        };
+
+        $supportsPacing = $meta['supports_cumulative_pacing']
+            ?? ($unit === 'currency' || $unit === 'count') && $aggregation === 'additive_sum';
+        $supportsAnnualization = $meta['supports_annualization']
+            ?? ($unit === 'currency' || $unit === 'count') && $aggregation === 'additive_sum';
+
+        return [
+            'unit'                       => $unit,
+            'aggregation'                => $aggregation,
+            'supports_cumulative_pacing' => (bool) $supportsPacing,
+            'supports_annualization'     => (bool) $supportsAnnualization,
+            'source'                     => (string) ($meta['source'] ?? 'unknown'),
+            'label'                      => (string) ($meta['label'] ?? $key),
+        ];
     }
 
     /**
@@ -346,7 +499,20 @@ class FindingMetricRegistry
             return null;
         }
 
-        return (float) ($all[$key]['resolver'])($client, $from, $to);
+        $val = ($all[$key]['resolver'])($client, $from, $to);
+
+        return $val === null ? null : (float) $val;
+    }
+
+    private static function hasQualifiedCommerceOrders(Client $client): bool
+    {
+        $activeIntegrations = array_map('strtolower', $client->getActiveIntegrationTypes());
+        if (in_array('adobe_commerce', $activeIntegrations, true) || in_array('shopify', $activeIntegrations, true)) {
+            return true;
+        }
+
+        return CommerceOrder::where('client_id', $client->id)->where('is_valid', true)->exists()
+            || CommerceMetric::where('client_id', $client->id)->whereIn('source', ['adobe_commerce', 'shopify'])->exists();
     }
 
     /**

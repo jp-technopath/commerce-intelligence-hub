@@ -80,10 +80,42 @@ Route::get('/server-ip', function () {
 // Client Findings Configuration Activation / Rollback
 Route::middleware(['web', 'auth'])->group(function () {
     Route::post('/clients/{client}/findings-config/{config}/activate', function (\App\Models\Client $client, \App\Models\ClientFindingConfiguration $config) {
-        if ($config->client_id !== $client->id) {
+        \Illuminate\Support\Facades\Gate::authorize('update', $client);
+
+        if ((int) $config->client_id !== (int) $client->id) {
             abort(403);
         }
+
+        $previousActive = \App\Models\ClientFindingConfiguration::forClient($client->id)
+            ->active()
+            ->orderByDesc('version')
+            ->first();
+
         $config->activate();
+
+        app(\App\Services\Configuration\ClientConfigurationManager::class)->recordAudit(
+            clientId: (int) $client->id,
+            integrationId: null,
+            actorUserId: auth()->id(),
+            configScope: 'client.finding_configuration',
+            version: (int) $config->version,
+            changedKeys: ['active_configuration_version', 'schema_version'],
+            before: [
+                'configuration_id' => $previousActive?->id,
+                'version'          => $previousActive?->version,
+                'schema_version'   => $previousActive?->schema_version,
+                'status'           => $previousActive?->status,
+            ],
+            after: [
+                'configuration_id' => $config->id,
+                'version'          => $config->version,
+                'schema_version'   => $config->schema_version,
+                'status'           => \App\Models\ClientFindingConfiguration::STATUS_ACTIVE,
+            ],
+            source: 'web_config_activate',
+            ipAddress: request()->ip(),
+        );
+
         return back();
     })->name('clients.findings-config.activate');
 

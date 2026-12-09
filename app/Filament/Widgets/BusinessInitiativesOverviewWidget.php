@@ -99,6 +99,10 @@ class BusinessInitiativesOverviewWidget extends Widget
     protected ?string $memoizedInitiativesKey = null;
     protected ?array $memoizedSelectedInitiative = null;
     protected ?string $memoizedSelectedInitiativeKey = null;
+    protected ?array $memoizedScorecards = null;
+    protected ?string $memoizedScorecardsKey = null;
+    protected ?Client $memoizedSelectedClient = null;
+    protected ?int $memoizedSelectedClientKey = null;
     protected ?Collection $memoizedClients = null;
     protected ?Collection $memoizedAssignableUsers = null;
     protected ?string $memoizedAssignableKey = null;
@@ -109,9 +113,26 @@ class BusinessInitiativesOverviewWidget extends Widget
         $this->memoizedInitiativesKey = null;
         $this->memoizedSelectedInitiative = null;
         $this->memoizedSelectedInitiativeKey = null;
+        $this->memoizedScorecards = null;
+        $this->memoizedScorecardsKey = null;
+        $this->memoizedSelectedClient = null;
+        $this->memoizedSelectedClientKey = null;
         $this->memoizedAssignableUsers = null;
         $this->memoizedAssignableKey = null;
         $this->activeFindingCustomerDisplay = null;
+    }
+
+    protected function resolveSelectedClient(): ?Client
+    {
+        if (! $this->selectedClientId) {
+            return null;
+        }
+        $cid = (int) $this->selectedClientId;
+        if ($this->memoizedSelectedClientKey === $cid) {
+            return $this->memoizedSelectedClient;
+        }
+        $this->memoizedSelectedClientKey = $cid;
+        return $this->memoizedSelectedClient = Client::select(['id', 'name', 'is_internal', 'status', 'timezone', 'currency'])->find($cid);
     }
 
     public function getActiveFindingCustomerDisplay(): ?array
@@ -318,10 +339,29 @@ class BusinessInitiativesOverviewWidget extends Widget
         /** @var FindingDashboardCacheService $cacheService */
         $cacheService = app(FindingDashboardCacheService::class);
 
-        $client = $this->selectedClientId ? Client::find($this->selectedClientId) : null;
+        $client = $this->resolveSelectedClient();
 
         $this->memoizedInitiativesKey = $cacheKey;
         return $this->memoizedInitiatives = $cacheService->getInitiativeSummaries($client, $this->selectedPillar);
+    }
+
+    public function getObjectiveScorecardsProperty(): array
+    {
+        if (! in_array($this->selectedPillar, [null, '', FindingPillar::BusinessPerformance->value], true)) {
+            return [];
+        }
+
+        $key = ($this->selectedClientId ?? 'all') . ':' . (Auth::id() ?? '0');
+        if ($this->memoizedScorecards !== null && $this->memoizedScorecardsKey === $key) {
+            return $this->memoizedScorecards;
+        }
+
+        /** @var FindingDashboardCacheService $cacheService */
+        $cacheService = app(FindingDashboardCacheService::class);
+        $client = $this->resolveSelectedClient();
+
+        $this->memoizedScorecardsKey = $key;
+        return $this->memoizedScorecards = $cacheService->getObjectiveScorecards($client);
     }
 
     public function getSelectedInitiativeProperty(): ?array
@@ -338,7 +378,7 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         /** @var InitiativeAggregationService $service */
         $service = app(InitiativeAggregationService::class);
-        $client = $this->selectedClientId ? Client::find($this->selectedClientId) : null;
+        $client = $this->resolveSelectedClient();
         $precomputedSummary = $this->getInitiativesProperty()->firstWhere('id', $this->selectedInitiativeId);
 
         $this->memoizedSelectedInitiativeKey = $key;
@@ -487,6 +527,38 @@ class BusinessInitiativesOverviewWidget extends Widget
         Notification::make()
             ->title('Finding Approved')
             ->body("Account {$displayTitle} approved for sales engagement.")
+            ->success()
+            ->send();
+    }
+
+    public function acknowledgeFinding(int $findingId, bool $includeInReview = false): void
+    {
+        $finding = Finding::findOrFail($findingId);
+        $this->authorizeFindingAccess($finding, 'update');
+
+        $finding->acknowledgeAchievement(Auth::user(), null, $includeInReview);
+        $this->flushMemoizedData();
+        app(FindingDashboardCacheService::class)->invalidateForClient((int) $finding->client_id);
+
+        Notification::make()
+            ->title('Achievement Acknowledged')
+            ->body("Performance finding '{$finding->title}' acknowledged" . ($includeInReview ? ' and flagged for client review.' : '.'))
+            ->success()
+            ->send();
+    }
+
+    public function toggleClientReview(int $findingId): void
+    {
+        $finding = Finding::findOrFail($findingId);
+        $this->authorizeFindingAccess($finding, 'update');
+
+        $included = $finding->toggleClientReviewInclusion(Auth::user());
+        $this->flushMemoizedData();
+        app(FindingDashboardCacheService::class)->invalidateForClient((int) $finding->client_id);
+
+        Notification::make()
+            ->title($included ? 'Added to Client Review' : 'Removed from Client Review')
+            ->body($included ? 'Flagged for inclusion in customer business review / QBR packs.' : 'Removed from customer review highlights.')
             ->success()
             ->send();
     }

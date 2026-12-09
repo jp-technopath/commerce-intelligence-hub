@@ -3,7 +3,10 @@
 namespace App\Services\Intelligence;
 
 use App\Enums\FindingOutcomeStatus;
+use App\Enums\FindingPillar;
 use App\Enums\FindingStatus;
+use App\Enums\FindingValence;
+use App\Enums\ImpactNature;
 use App\Models\CommerceCustomerPurchaseFact;
 use App\Models\Finding;
 use App\Services\Intelligence\Detectors\AccountContractionDetector;
@@ -804,6 +807,14 @@ class OpportunityExplanationService
         array $evidence,
         array $revalidation = []
     ): array {
+        $pillar = $finding->finding_pillar instanceof FindingPillar
+            ? $finding->finding_pillar
+            : FindingPillar::tryFrom((string) ($finding->finding_pillar ?? ''));
+
+        if ($pillar === FindingPillar::BusinessPerformance) {
+            return $this->explainBusinessPerformanceFinding($finding, $evidence, $revalidation);
+        }
+
         $metadata = is_array($finding->metadata_json)
             ? $finding->metadata_json
             : (json_decode($finding->metadata_json ?? '[]', true) ?: []);
@@ -1198,6 +1209,167 @@ class OpportunityExplanationService
     }
 
     /**
+     * Format persisted Business Performance objective findings strictly from snapshot/finding metadata
+     * with zero raw commerce_orders/commerce_metrics queries and explicit non-causal semantics.
+     */
+    protected function explainBusinessPerformanceFinding(
+        Finding $finding,
+        array $evidence,
+        array $revalidation = []
+    ): array {
+        $metadata = is_array($finding->metadata_json)
+            ? $finding->metadata_json
+            : (json_decode($finding->metadata_json ?? '[]', true) ?: []);
+
+        $currency = CommerceCurrency::resolveForClient($finding->client_id, $evidence);
+        $valence = $finding->finding_valence instanceof FindingValence
+            ? $finding->finding_valence->value
+            : (string) ($finding->finding_valence ?? 'informational');
+        $nature = $finding->impact_nature instanceof ImpactNature
+            ? $finding->impact_nature->value
+            : (string) ($finding->impact_nature ?? '');
+
+        $periodKey = (string) ($evidence['period_key'] ?? $metadata['period_key'] ?? 'Current Period');
+        $wStart = $evidence['window_start'] ?? ($metadata['window_start'] ?? null);
+        $wEnd = $evidence['window_end'] ?? ($metadata['window_end'] ?? null);
+        $periodWindow = ($wStart && $wEnd) ? "{$wStart} to {$wEnd}" : $periodKey;
+
+        $actualVal = isset($evidence['actual_value']) ? (float) $evidence['actual_value'] : null;
+        $baseVal = isset($evidence['baseline_value']) ? (float) $evidence['baseline_value'] : null;
+        $deltaPct = isset($evidence['delta_pct']) ? (float) $evidence['delta_pct'] : null;
+        $impactAmt = (float) ($finding->estimated_revenue_impact ?? 0.0);
+
+        if ($nature === ImpactNature::ObservedGrowthAboveBaseline->value || $valence === FindingValence::Positive->value) {
+            $primaryMetricLabel = 'Observed Growth Above Baseline';
+            $primaryMetricValue = '+' . CommerceCurrency::format($impactAmt, $currency)
+                . ($deltaPct !== null ? (' (+' . number_format($deltaPct, 1) . '%)') : '');
+            $implication = 'Sustained or material positive performance relative to baseline; causal attribution to specific campaigns or Technopath interventions is not assumed without independent attribution evidence.';
+            $defaultAction = 'Acknowledge performance milestone or include in customer review / QBR packs.';
+        } elseif ($nature === ImpactNature::TargetShortfall->value || $valence === FindingValence::Negative->value) {
+            $primaryMetricLabel = 'Target Shortfall (vs. Benchmark)';
+            $primaryMetricValue = CommerceCurrency::format($impactAmt, $currency)
+                . ($deltaPct !== null ? (' (' . number_format($deltaPct, 1) . '%)') : '');
+            $implication = 'Target shortfall reflects variance against configured benchmark rather than confirmed lost revenue.';
+            $defaultAction = 'Review period revenue drivers, customer order cadence, and channel mix with the account team.';
+        } else {
+            $primaryMetricLabel = 'Performance Telemetry';
+            $primaryMetricValue = $actualVal !== null ? CommerceCurrency::format($actualVal, $currency) : 'Tracked';
+            $implication = 'Informational performance observation logged against configured objective gates.';
+            $defaultAction = 'Continue monitoring scorecard telemetry until closed-period evaluation thresholds trigger.';
+        }
+
+        $ordersCount = (int) ($evidence['orders_count'] ?? 0);
+        $uniqueAccounts = (int) ($evidence['unique_accounts'] ?? 0);
+        $paypalUnverified = is_array($evidence['paypal_settlement_unverified'] ?? null)
+            ? $evidence['paypal_settlement_unverified']
+            : null;
+        $coreDepositDeducted = (float) ($evidence['core_deposit_deducted'] ?? 0.0);
+        $overlap = is_array($metadata['overlap'] ?? null)
+            ? $metadata['overlap']
+            : (is_array($evidence['overlap'] ?? null) ? $evidence['overlap'] : []);
+        $periodBreakdown = is_array($evidence['period_breakdown'] ?? null)
+            ? $evidence['period_breakdown']
+            : [];
+
+        $targetVal = isset($evidence['target_value']) ? (float) $evidence['target_value'] : null;
+        $targetParam = $evidence['target_param_pct'] ?? null;
+        $targetAchievePct = isset($evidence['target_achievement_pct'])
+            ? (float) $evidence['target_achievement_pct']
+            : (($actualVal !== null && $targetVal !== null && $targetVal > 0) ? round(($actualVal / $targetVal) * 100, 1) : null);
+        $targetVarAmt = ($actualVal !== null && $targetVal !== null) ? round($actualVal - $targetVal, 2) : null;
+        $targetVarStr = $targetVarAmt !== null
+            ? (($targetVarAmt >= 0 ? '+' : '-') . CommerceCurrency::format(abs($targetVarAmt), $currency) . ' vs target')
+            : $periodWindow;
+
+        if ($targetVal !== null) {
+            $implication = ($valence === FindingValence::Positive->value
+                ? 'Strong verified growth reaching ' . number_format((float) $targetAchievePct, 1) . '% of configured target (' . $targetVarStr . '). '
+                : 'Variance against configured benchmark target (' . $targetVarStr . '), not confirmed lost revenue. ')
+                . ($valence === FindingValence::Positive->value
+                    ? 'Suitable for customer executive acknowledgment without implying campaign causality.'
+                    : 'Inspect channel/cohort mix before taking corrective action.');
+        }
+
+        $supportingMetrics = [
+            [
+                'label'   => 'Actual Revenue',
+                'value'   => $actualVal !== null ? CommerceCurrency::format($actualVal, $currency) : 'N/A',
+                'subtext' => "{$ordersCount} valid orders · {$uniqueAccounts} accounts",
+                'color'   => $valence === 'positive' ? 'emerald' : ($valence === 'negative' ? 'amber' : 'blue'),
+            ],
+            [
+                'label'   => 'Comparable Baseline',
+                'value'   => $baseVal !== null ? CommerceCurrency::format($baseVal, $currency) : 'N/A',
+                'subtext' => ! empty($evidence['baseline_start']) && ! empty($evidence['baseline_end'])
+                    ? "{$evidence['baseline_start']} to {$evidence['baseline_end']}"
+                    : 'Prior baseline window',
+                'color'   => 'gray',
+            ],
+            [
+                'label'   => $targetVal !== null ? ('Configured Target' . ($targetParam !== null ? " (+{$targetParam}%)" : '')) : 'Period Window',
+                'value'   => $targetVal !== null ? CommerceCurrency::format($targetVal, $currency) : $periodKey,
+                'subtext' => $targetVal !== null
+                    ? ($targetAchievePct !== null ? (number_format($targetAchievePct, 1) . '% progress · ' . $targetVarStr) : $targetVarStr)
+                    : $periodWindow,
+                'color'   => 'primary',
+            ],
+        ];
+
+        $confirmedObservation = $finding->description
+            ?: "Observed {$primaryMetricLabel} of {$primaryMetricValue} during {$periodWindow}.";
+
+        return [
+            'is_account_opportunity' => false,
+            'finding_pillar'         => FindingPillar::BusinessPerformance->value,
+            'finding_valence'        => $valence,
+            'included_in_client_review' => ! empty($metadata['included_in_client_review']),
+            'opportunity_type'       => (string) ($evidence['objective_name'] ?? Str::headline((string) ($finding->finding_type ?? 'Business Performance Objective'))),
+            'title'                  => (string) $finding->title,
+            'scope_label'            => 'Storewide: ' . ($evidence['objective_key'] ?? $finding->objective_key ?? 'objective'),
+            'target_team'            => (string) ($finding->target_role ?? 'account_manager'),
+            'target_team_label'      => Str::headline((string) ($finding->target_role ?? 'account_manager')),
+            'freshness_badge'        => 'Verified Snapshot',
+            'freshness_color'        => 'emerald',
+            'freshness_note'         => $overlap['note'] ?? null,
+            'freshness_state'        => 'verified',
+            'is_outdated'            => false,
+            'requires_revalidation'  => false,
+            'revalidation_reason'    => null,
+            'observation_period'     => $periodWindow,
+            'primary_metric_label'   => $primaryMetricLabel,
+            'primary_metric_value'   => $primaryMetricValue,
+            'concise_explanation'    => $confirmedObservation,
+            'confirmed_observation'  => $confirmedObservation,
+            'possible_implication'   => $implication,
+            'recommended_action'     => $finding->suggested_action ?: $defaultAction,
+            'supporting_metrics'     => $supportingMetrics,
+            'outcome_presentation'   => $this->buildOutcomePresentation($finding),
+            'expandable_details'     => [
+                'detector_name'                => (string) ($evidence['objective_name'] ?? 'Business Performance Objective'),
+                'objective_key'                => $evidence['objective_key'] ?? $finding->objective_key,
+                'observation_period'           => $periodWindow,
+                'baseline_period'              => ! empty($evidence['baseline_start']) && ! empty($evidence['baseline_end'])
+                    ? "{$evidence['baseline_start']} to {$evidence['baseline_end']}"
+                    : null,
+                'first_detected_at'            => $finding->detected_at?->toIso8601String(),
+                'evaluated_at'                 => $finding->detected_at?->toIso8601String(),
+                'orders_count'                 => $ordersCount,
+                'unique_accounts'              => $uniqueAccounts,
+                'top_order_share_pct'          => $evidence['top_order_share_pct'] ?? null,
+                'period_breakdown'             => $periodBreakdown,
+                'target_value'                 => $targetVal,
+                'target_variance_amount'       => $targetVarAmt,
+                'target_achievement_pct'       => $targetAchievePct,
+                'paypal_settlement_unverified' => $paypalUnverified,
+                'core_deposit_deducted'        => $coreDepositDeducted,
+                'overlap'                      => $overlap,
+                'attribution_disclaimer'       => $evidence['attribution_disclaimer'] ?? $implication,
+                'currency'                     => $currency,
+            ],
+        ];
+    }
+
+    /**
      * Fallback explanation for generic or technical findings.
      */
     protected function explainGenericOrTechnical(
@@ -1313,7 +1485,8 @@ class OpportunityExplanationService
             ? $finding->outcome_status
             : ($finding->outcome_status ? FindingOutcomeStatus::tryFrom($finding->outcome_status) : null);
 
-        $currency = CommerceCurrency::resolveForClient($finding->client_id);
+        $evArr = is_array($finding->evidence_json) ? $finding->evidence_json : (json_decode($finding->evidence_json ?? '[]', true) ?: null);
+        $currency = CommerceCurrency::resolveForClient($finding->client_id, is_array($evArr) ? $evArr : null);
         $sym = CommerceCurrency::symbol($currency);
 
         $rawTypeKey = strtolower(trim((string) (

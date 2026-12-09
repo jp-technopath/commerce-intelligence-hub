@@ -9,6 +9,7 @@ enum FindingOutcomeStatus: string
     case OutcomeMeasured  = 'outcome_measured';
     case NoOrdersObserved = 'no_orders_observed';
     case Dismissed        = 'dismissed';
+    case NotApplicable    = 'not_applicable';
 
     public function label(): string
     {
@@ -18,6 +19,7 @@ enum FindingOutcomeStatus: string
             self::OutcomeMeasured  => 'Outcome Measured',
             self::NoOrdersObserved => 'No Orders Observed',
             self::Dismissed        => 'Dismissed',
+            self::NotApplicable    => 'Not Applicable',
         };
     }
 
@@ -29,6 +31,7 @@ enum FindingOutcomeStatus: string
             self::OutcomeMeasured  => 'success',
             self::NoOrdersObserved => 'danger',
             self::Dismissed        => 'gray',
+            self::NotApplicable    => 'gray',
         };
     }
 
@@ -40,6 +43,7 @@ enum FindingOutcomeStatus: string
             self::OutcomeMeasured  => 'heroicon-o-banknotes',
             self::NoOrdersObserved => 'heroicon-o-x-circle',
             self::Dismissed        => 'heroicon-o-no-symbol',
+            self::NotApplicable    => 'heroicon-o-minus-circle',
         };
     }
 }

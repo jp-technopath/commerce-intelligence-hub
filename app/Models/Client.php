@@ -119,6 +119,21 @@ class Client extends Model
     }
 
     /**
+     * Whether this client has an authoritative ERP attribution integration and agreed
+     * ScaleSmart/Internet-derived attribution methodology configured.
+     */
+    public function hasVerifiedErpAttributionIntegration(): bool
+    {
+        $activeTypes = array_map('strtolower', $this->getActiveIntegrationTypes());
+        if (in_array('erp_attribution', $activeTypes, true)) {
+            return true;
+        }
+
+        return ! empty($this->monitoring_config['erp_attribution']['verified'])
+            && ! empty($this->monitoring_config['erp_attribution']['methodology_agreed']);
+    }
+
+    /**
      * Get the integration types this client actually has connected.
      * Returns array like ['ga4', 'adobe_commerce', 'clarity'].
      */

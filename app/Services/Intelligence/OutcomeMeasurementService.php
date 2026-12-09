@@ -58,6 +58,12 @@ class OutcomeMeasurementService
             );
         }
 
+        if ($finding->finding_pillar === \App\Enums\FindingPillar::BusinessPerformance) {
+            throw new \InvalidArgumentException(
+                "Cannot run account-level post-action order attribution on storewide Business Performance Finding #{$finding->id}; this prevents double-counting realized storewide revenue."
+            );
+        }
+
         // 1. Safeguard: Verify Action Completed
         if ($finding->execution_status !== FindingExecutionStatus::ActionCompleted && $finding->execution_status !== FindingExecutionStatus::Closed) {
             throw new \InvalidArgumentException(

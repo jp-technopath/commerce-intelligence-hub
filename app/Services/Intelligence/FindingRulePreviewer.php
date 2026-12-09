@@ -9,11 +9,15 @@ class FindingRulePreviewer
      *
      * @return array<int, array{key: string, name: string, enabled: bool, severity: string, plain_english: string, details: array}>
      */
-    public function generatePreview(array $configData): array
+    public function generatePreview(array $configData, ?string $currencyCode = null): array
     {
         $rules = $configData['rules'] ?? [];
         $registered = FindingMetricRegistry::getRegisteredMetrics();
         $preview = [];
+
+        $clientId = isset($configData['client']['id']) ? (int) $configData['client']['id'] : null;
+        $resolvedCurrency = $currencyCode ?? ($clientId ? \App\Support\CommerceCurrency::resolveForClient($clientId) : 'USD');
+        $currencySymbol = \App\Support\CommerceCurrency::symbol($resolvedCurrency);
 
         foreach ($rules as $rule) {
             $name     = $rule['name'] ?? 'Unnamed Rule';
@@ -62,7 +66,7 @@ class FindingRulePreviewer
             if (! empty($rule['quality_gates'])) {
                 $gates = [];
                 if (isset($rule['quality_gates']['minimum_revenue'])) {
-                    $gates[] = "At least \$" . number_format($rule['quality_gates']['minimum_revenue'], 2) . " in revenue";
+                    $gates[] = "At least {$currencySymbol}" . number_format($rule['quality_gates']['minimum_revenue'], 2) . " in revenue";
                 }
                 if (isset($rule['quality_gates']['minimum_sessions'])) {
                     $gates[] = "At least " . number_format($rule['quality_gates']['minimum_sessions']) . " sessions";
@@ -90,6 +94,54 @@ class FindingRulePreviewer
                     'period_days'   => $period,
                     'quality_gates' => $rule['quality_gates'] ?? [],
                 ],
+            ];
+        }
+
+        foreach (($configData['performance_objectives'] ?? []) as $obj) {
+            if (! is_array($obj)) {
+                continue;
+            }
+            $name = $obj['name'] ?? ($obj['key'] ?? 'Unnamed Objective');
+            $enabled = (bool) ($obj['enabled'] ?? false);
+            $originType = $obj['origin']['type'] ?? 'operational_benchmark';
+            $verStatus = $obj['origin']['verification_status'] ?? 'operational_active';
+            $objType = $obj['objective_type'] ?? 'baseline_growth';
+
+            $lines = [];
+            $lines[] = '• **Status**: ' . ($enabled ? 'Active / Enabled' : "Disabled / {$verStatus}");
+            $lines[] = "• **Type & Origin**: {$objType} ({$originType} / {$verStatus})";
+            $lines[] = '• **Period**: ' . ($obj['measurement_period']['type'] ?? 'calendar_month');
+            $lines[] = '• **Baseline**: ' . ($obj['baseline']['mode'] ?? 'prior_year_same_period');
+
+            if (! empty($obj['commitment_alternatives'])) {
+                $altLabels = array_map(
+                    fn ($a) => ($a['label'] ?? $a['key'] ?? 'alt') . ' (+' . ($a['target']['value'] ?? '?') . '%)',
+                    $obj['commitment_alternatives']
+                );
+                $modeLabel = strtoupper((string) ($obj['satisfaction_mode'] ?? 'any_of'));
+                $lines[] = "• **Alternatives ({$modeLabel})**: " . implode(' OR ', $altLabels);
+            } elseif (isset($obj['target']['value'])) {
+                $lines[] = "• **Target**: {$obj['target']['mode']} = {$obj['target']['value']}"
+                    . (! empty($obj['target']['tolerance_basis']) ? " (tolerance basis: {$obj['target']['tolerance_basis']})" : '');
+            }
+
+            if (! empty($obj['baseline_sufficiency'])) {
+                $bs = $obj['baseline_sufficiency'];
+                $lines[] = "• **Baseline Sufficiency**: min {$currencySymbol}" . number_format((float) ($bs['min_baseline_value'] ?? 0), 2) . ', ' . ($bs['min_coverage_days'] ?? 0) . 'd coverage';
+            }
+
+            if (! empty($obj['materiality_gates'])) {
+                $mg = $obj['materiality_gates'];
+                $lines[] = "• **Materiality Gates**: min delta {$currencySymbol}" . number_format((float) ($mg['min_absolute_delta_amount'] ?? 0), 2) . ', min ' . ($mg['min_current_orders'] ?? 0) . ' orders';
+            }
+
+            $preview[] = [
+                'key'           => (string) ($obj['key'] ?? ''),
+                'name'          => '[Objective] ' . $name,
+                'enabled'       => $enabled,
+                'severity'      => $verStatus === 'confirmed_contractual' ? 'Contractual' : ($verStatus === 'discussion_draft_unconfirmed' ? 'Draft' : 'Operational'),
+                'plain_english' => implode("\n", $lines),
+                'details'       => $obj,
             ];
         }
 

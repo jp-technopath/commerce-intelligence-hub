@@ -10,6 +10,8 @@ enum ImpactNature: string
     case ModeledOpportunity                     = 'modeled_opportunity';
     case VerifiedFinancialLoss                  = 'verified_financial_loss';
     case DirectionalOpportunity                 = 'directional_opportunity';
+    case ObservedGrowthAboveBaseline            = 'observed_growth_above_baseline';
+    case TargetShortfall                        = 'target_shortfall';
 
     public function label(): string
     {
@@ -20,6 +22,8 @@ enum ImpactNature: string
             self::ModeledOpportunity                   => 'Modeled Incremental Opportunity',
             self::VerifiedFinancialLoss                => 'Verified Financial Loss',
             self::DirectionalOpportunity               => 'Directional Opportunity',
+            self::ObservedGrowthAboveBaseline          => 'Observed Growth Above Baseline',
+            self::TargetShortfall                      => 'Target Shortfall',
         };
     }
 
@@ -32,6 +36,8 @@ enum ImpactNature: string
             self::ModeledOpportunity                   => 'Statistically modeled revenue recapture potential based on historical replenishment probabilities.',
             self::VerifiedFinancialLoss                => 'Confirmed financial deficit resulting from formal contract cancellation or account termination.',
             self::DirectionalOpportunity               => 'Directional indicator of commercial potential where precise order history is limited.',
+            self::ObservedGrowthAboveBaseline          => 'Verified qualified net revenue increase above configured baseline; reflects realized storewide performance and does not imply causal attribution without independent attribution evidence.',
+            self::TargetShortfall                      => 'Observed gap relative to a configured business or paced target; represents target variance, not automatically lost or at-risk revenue.',
         };
     }
 
@@ -44,6 +50,8 @@ enum ImpactNature: string
             self::ModeledOpportunity                   => 'success',
             self::VerifiedFinancialLoss                => 'danger',
             self::DirectionalOpportunity               => 'gray',
+            self::ObservedGrowthAboveBaseline          => 'success',
+            self::TargetShortfall                      => 'warning',
         };
     }
 }

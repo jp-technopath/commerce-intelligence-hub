@@ -6,6 +6,7 @@ use App\Enums\FindingExecutionStatus;
 use App\Enums\FindingOutcomeStatus;
 use App\Enums\FindingPillar;
 use App\Enums\FindingStatus;
+use App\Enums\FindingValence;
 use App\Enums\ImpactNature;
 use App\Models\Client;
 use App\Models\ClientFindingConfiguration;
@@ -307,7 +308,11 @@ class InitiativeAggregationService
 
         $clientIds = $findings->pluck('client_id')->filter()->unique()->values()->all();
         if (! empty($clientIds)) {
-            $configs = ClientFindingConfiguration::whereIn('client_id', $clientIds)->get()->keyBy('client_id');
+            $configs = ClientFindingConfiguration::whereIn('client_id', $clientIds)
+                ->active()
+                ->orderBy('version')
+                ->get()
+                ->keyBy('client_id');
             foreach ($clientIds as $cid) {
                 $this->configCache[(int) $cid] = $configs->get((int) $cid)?->configuration_json ?? [];
             }
@@ -326,20 +331,48 @@ class InitiativeAggregationService
             return;
         }
 
-        CommerceCurrency::preloadForClients($clientIds);
+        $nonPerfFindings = $findings->reject(function (Finding $f): bool {
+            $p = $f->finding_pillar instanceof FindingPillar ? $f->finding_pillar->value : (string) ($f->finding_pillar ?? '');
+            return $p === FindingPillar::BusinessPerformance->value;
+        });
+
+        $currencyClientIds = $findings
+            ->filter(function (Finding $f): bool {
+                $ev = is_array($f->evidence_json) ? $f->evidence_json : [];
+                return empty($ev['currency']);
+            })
+            ->pluck('client_id')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+        if (! empty($currencyClientIds)) {
+            CommerceCurrency::preloadForClients($currencyClientIds);
+        }
+
         $missingConfigIds = array_values(array_filter($clientIds, fn ($cid) => ! array_key_exists((int) $cid, $this->configCache)));
         if (! empty($missingConfigIds)) {
-            $configs = ClientFindingConfiguration::whereIn('client_id', $missingConfigIds)->get()->keyBy('client_id');
+            $configs = ClientFindingConfiguration::whereIn('client_id', $missingConfigIds)
+                ->active()
+                ->orderBy('version')
+                ->get()
+                ->keyBy('client_id');
             foreach ($missingConfigIds as $cid) {
                 $this->configCache[(int) $cid] = $configs->get((int) $cid)?->configuration_json ?? [];
             }
         }
-        $this->freshnessService->preloadClients($clientIds);
-        app(CanonicalCustomerIdentityDisplayService::class)->preloadForFindings(
-            $findings,
-            $currentUser,
-            $currentUser !== null
-        );
+
+        $freshnessClientIds = $nonPerfFindings->pluck('client_id')->filter()->unique()->values()->all();
+        if (! empty($freshnessClientIds)) {
+            $this->freshnessService->preloadClients($freshnessClientIds);
+        }
+        if ($findings->contains(fn (Finding $f) => ! empty($f->account_identity_hash))) {
+            app(CanonicalCustomerIdentityDisplayService::class)->preloadForFindings(
+                $findings,
+                $currentUser,
+                $currentUser !== null
+            );
+        }
     }
 
     /**
@@ -493,24 +526,79 @@ class InitiativeAggregationService
         $provenAccountsCount = $provenFindings->pluck('account_identity_hash')->filter()->unique()->count() ?: $provenFindings->count();
         $provisionalAccountsCount = $provisionalFindings->pluck('account_identity_hash')->filter()->unique()->count() ?: $provisionalFindings->count();
 
-        // 4. Segregate Financials (Prioritize verified historical purchasing evidence)
-        $historicalPurchasingEpisodeBenchmark = (float) $provenFindings->where('impact_nature', \App\Enums\ImpactNature::HistoricalPurchasingEpisodeBenchmark)->sum('estimated_revenue_impact');
-        $historicalReorderValue = (float) $provenFindings->where('impact_nature', \App\Enums\ImpactNature::HistoricalReorderValue)->sum('estimated_revenue_impact');
-        $observedSpendingDecline = (float) $provenFindings->where('impact_nature', \App\Enums\ImpactNature::ObservedSpendingDecline)->sum('estimated_revenue_impact');
-        $verifiedFinancialLoss = (float) $provenFindings->where('impact_nature', \App\Enums\ImpactNature::VerifiedFinancialLoss)->sum('estimated_revenue_impact');
-        $directionalOpportunity = (float) $findings->where('impact_nature', \App\Enums\ImpactNature::DirectionalOpportunity)->sum('estimated_revenue_impact');
-        $provisionalSpendTotal = (float) $provisionalFindings->sum('estimated_revenue_impact');
-
-        $directRevenueImpact = (float) $findings->sum('estimated_revenue_impact');
-
-        $currency = CommerceCurrency::resolveForClient($clientId ? (int) $clientId : null);
+        // 4. Segregate Financials (Prioritize verified historical purchasing evidence & isolate BusinessPerformance)
+        $isBusinessPerformance = $pillar === FindingPillar::BusinessPerformance;
+        $firstEv = is_array($findings->first()?->evidence_json) ? $findings->first()->evidence_json : null;
+        $currency = CommerceCurrency::resolveForClient($clientId ? (int) $clientId : null, $firstEv);
         $currencySymbol = CommerceCurrency::symbol($currency);
+
+        $overlapSummary = null;
+        $observedGrowthAboveBaseline = 0.0;
+        $targetShortfall = 0.0;
+
+        if ($isBusinessPerformance) {
+            $overlapSummary = app(ObjectiveOverlapResolver::class)->computeNonAdditiveSummary($findings);
+            $observedGrowthAboveBaseline = (float) ($overlapSummary['positive_envelope'] ?? 0.0);
+            $targetShortfall = (float) ($overlapSummary['shortfall_envelope'] ?? 0.0);
+            $historicalPurchasingEpisodeBenchmark = 0.0;
+            $historicalReorderValue = 0.0;
+            $observedSpendingDecline = 0.0;
+            $verifiedFinancialLoss = 0.0;
+            $directionalOpportunity = 0.0;
+            $provisionalSpendTotal = 0.0;
+            $directRevenueImpact = 0.0;
+        } else {
+            $historicalPurchasingEpisodeBenchmark = (float) $provenFindings->where('impact_nature', \App\Enums\ImpactNature::HistoricalPurchasingEpisodeBenchmark)->sum('estimated_revenue_impact');
+            $historicalReorderValue = (float) $provenFindings->where('impact_nature', \App\Enums\ImpactNature::HistoricalReorderValue)->sum('estimated_revenue_impact');
+            $observedSpendingDecline = (float) $provenFindings->where('impact_nature', \App\Enums\ImpactNature::ObservedSpendingDecline)->sum('estimated_revenue_impact');
+            $verifiedFinancialLoss = (float) $provenFindings->where('impact_nature', \App\Enums\ImpactNature::VerifiedFinancialLoss)->sum('estimated_revenue_impact');
+            $directionalOpportunity = (float) $findings->where('impact_nature', \App\Enums\ImpactNature::DirectionalOpportunity)->sum('estimated_revenue_impact');
+            $provisionalSpendTotal = (float) $provisionalFindings->sum('estimated_revenue_impact');
+            $directRevenueImpact = (float) $findings->sum('estimated_revenue_impact');
+        }
 
         $hasMonetaryMetric = false;
         $primaryMetricSubtext = null;
         $contextMetricBadge = null;
 
-        if ($observedSpendingDecline > 0 && $pillar === FindingPillar::BusinessRisk) {
+        if ($isBusinessPerformance && is_array($overlapSummary)) {
+            $cls = (string) ($overlapSummary['classification'] ?? 'informational');
+            $envAmt = (float) ($overlapSummary['envelope_amount'] ?? 0.0);
+            $hasOverlap = ! empty($overlapSummary['has_overlap']);
+
+            if ($cls === \App\Enums\ImpactNature::ObservedGrowthAboveBaseline->value && $envAmt > 0) {
+                $hasMonetaryMetric = true;
+                $primaryFinancialLabel = 'Observed Growth Above Baseline';
+                $primaryFinancialValue = $envAmt;
+                $formattedPrimaryFinancial = '+' . CommerceCurrency::format($envAmt, $currency);
+                $primaryFinancialNature = 'observed_growth_above_baseline';
+                $primaryFinancialColor = 'emerald';
+                $primaryMetricSubtext = $hasOverlap
+                    ? 'Broadest non-overlapping window envelope; overlapping period milestones excluded from sum.'
+                    : 'Verified storewide growth relative to comparable baseline (non-causal).';
+                if ($hasOverlap) {
+                    $contextMetricBadge = 'Non-overlapping envelope (avoided double-counting ' . CommerceCurrency::format((float) ($overlapSummary['deduplicated_amount_avoided'] ?? 0.0), $currency) . ')';
+                }
+            } elseif ($cls === \App\Enums\ImpactNature::TargetShortfall->value && $envAmt > 0) {
+                $hasMonetaryMetric = true;
+                $primaryFinancialLabel = 'Target Shortfall (vs. Benchmark)';
+                $primaryFinancialValue = $envAmt;
+                $formattedPrimaryFinancial = CommerceCurrency::format($envAmt, $currency);
+                $primaryFinancialNature = 'target_shortfall';
+                $primaryFinancialColor = 'amber';
+                $primaryMetricSubtext = $hasOverlap
+                    ? 'Broadest non-overlapping shortfall vs. benchmark (not lost revenue); overlapping windows excluded.'
+                    : 'Variance against configured target benchmark — not confirmed lost revenue.';
+            } else {
+                $hasMonetaryMetric = false;
+                $primaryFinancialLabel = 'Objective Performance Telemetry';
+                $primaryFinancialValue = 0.0;
+                $formattedPrimaryFinancial = $findings->count() . ' ' . Str::plural('Update', $findings->count());
+                $primaryFinancialNature = 'informational_telemetry';
+                $primaryFinancialColor = 'blue';
+                $primaryMetricSubtext = 'Informational performance milestones and scorecard telemetry.';
+            }
+        } elseif ($observedSpendingDecline > 0 && $pillar === FindingPillar::BusinessRisk) {
             $hasMonetaryMetric = true;
             $primaryFinancialLabel = 'Observed Spending Decline';
             $primaryFinancialValue = $observedSpendingDecline;
@@ -919,11 +1007,14 @@ class InitiativeAggregationService
             'relationship_value_definition' => $hasRelationshipValue ? 'Cumulative historical net purchases across deduplicated canonical accounts in this initiative (prior realized spend — not modeled winback or pipeline opportunity).' : null,
             'review_progress'            => $reviewProgress,
             'measured_outcome_summary'   => $measuredOutcomeSummary,
+            'overlap_summary'            => $overlapSummary,
             'financial_metrics'          => [
-                'historical_reorder_value'  => round($historicalReorderValue, 2),
-                'observed_spending_decline' => round($observedSpendingDecline, 2),
-                'directional_opportunity'   => round($directionalOpportunity, 2),
-                'provisional_spend_total'   => round($provisionalSpendTotal, 2),
+                'historical_reorder_value'       => round($historicalReorderValue, 2),
+                'observed_spending_decline'      => round($observedSpendingDecline, 2),
+                'directional_opportunity'        => round($directionalOpportunity, 2),
+                'provisional_spend_total'        => round($provisionalSpendTotal, 2),
+                'observed_growth_above_baseline' => round($observedGrowthAboveBaseline, 2),
+                'target_shortfall'               => round($targetShortfall, 2),
             ],
             'has_monetary_metric'        => $hasMonetaryMetric,
             'primary_financial_label'    => $primaryFinancialLabel,
@@ -1007,9 +1098,12 @@ class InitiativeAggregationService
             $cadence = "{$cadence} days";
         }
 
+        $resolvedPillar = $f->finding_pillar instanceof FindingPillar ? $f->finding_pillar->value : (string) ($f->finding_pillar ?? '');
+        $isPerfFinding = $resolvedPillar === FindingPillar::BusinessPerformance->value;
+
         $natureVal = $f->impact_nature instanceof \App\Enums\ImpactNature
             ? $f->impact_nature->value
-            : (string) ($f->impact_nature ?? 'directional_opportunity');
+            : ($isPerfFinding ? ($f->impact_nature ?: null) : (string) ($f->impact_nature ?? 'directional_opportunity'));
 
         $accHash = $f->account_identity_hash ?? ($evidence['account_hash'] ?? ($f->metadata_json['account_hash'] ?? null));
         $isProvisional = $this->isProvisionalFinding($f);
@@ -1025,7 +1119,7 @@ class InitiativeAggregationService
         }
 
         // Inject 6-timestamp freshness contract & stored operational diagnostics (zero read-time recalculations)
-        $isOperationalFinding = empty($accHash) && ! in_array($f->source_id ?? $f->finding_type, ['long_term_winback', 'opportunity.long_term_winback', 'b2b_account_reactivation', 'opportunity.b2b_account_reactivation', 'replenishment_cadence', 'opportunity.replenishment_cadence', 'account_contraction', 'risk.account_contraction'], true);
+        $isOperationalFinding = ! $isPerfFinding && empty($accHash) && ! in_array($f->source_id ?? $f->finding_type, ['long_term_winback', 'opportunity.long_term_winback', 'b2b_account_reactivation', 'opportunity.b2b_account_reactivation', 'replenishment_cadence', 'opportunity.replenishment_cadence', 'account_contraction', 'risk.account_contraction'], true);
         if ($isOperationalFinding) {
             $freshnessContract = $this->freshnessService->evaluateFinding($f);
             $evidence['freshness_contract'] = $freshnessContract;
@@ -1178,6 +1272,10 @@ class InitiativeAggregationService
             'pm_work_item_key'          => $f->pmWorkItem?->external_item_key,
             'pm_work_item_title'        => $f->pmWorkItem?->title,
             'pm_work_item_status'       => $f->pmWorkItem?->status,
+            'finding_pillar'            => $resolvedPillar,
+            'finding_valence'           => $f->finding_valence instanceof FindingValence ? $f->finding_valence->value : (string) ($f->finding_valence ?? ''),
+            'included_in_client_review' => ! empty($f->metadata_json['included_in_client_review']),
+            'overlap'                   => $f->metadata_json['overlap'] ?? ($evidence['overlap'] ?? null),
         ];
     }
 
@@ -1522,6 +1620,41 @@ class InitiativeAggregationService
             ];
         }
 
+        // 0. Business Performance Objectives (non-overlapping envelope metric & non-causal prose)
+        if ($pillar === FindingPillar::BusinessPerformance) {
+            $overlap = app(ObjectiveOverlapResolver::class)->computeNonAdditiveSummary($findings);
+            $envAmt = (float) ($overlap['envelope_amount'] ?? 0.0);
+            $cls = (string) ($overlap['classification'] ?? 'informational');
+            $count = $findings->count();
+
+            if ($cls === ImpactNature::ObservedGrowthAboveBaseline->value && $envAmt > 0) {
+                $metricValue = '+' . $this->formatExecutiveCurrency($envAmt, $currency);
+                $metricLabel = 'observed growth above baseline';
+                $summaryText = $overlap['has_overlap']
+                    ? "{$count} performance milestones achieved; weighted non-overlapping envelope is {$metricValue} (redundant sub-periods excluded from sum)."
+                    : "{$count} verified performance " . Str::plural('milestone', $count) . " recorded {$metricValue} above comparable baseline (non-causal).";
+                $nextStepText = 'Acknowledge milestone or include in customer business review / QBR packs.';
+            } elseif ($cls === ImpactNature::TargetShortfall->value && $envAmt > 0) {
+                $metricValue = $this->formatExecutiveCurrency($envAmt, $currency);
+                $metricLabel = 'target shortfall vs. benchmark';
+                $summaryText = "{$count} objective " . Str::plural('period', $count) . " finished below benchmark with non-overlapping variance of {$metricValue} (not lost revenue).";
+                $nextStepText = 'Review revenue drivers, customer retention cadence, and channel mix with account leadership.';
+            } else {
+                $metricValue = $count . ' ' . Str::plural('update', $count);
+                $metricLabel = 'performance telemetry';
+                $summaryText = "{$count} informational performance telemetry " . Str::plural('entry', $count) . ' tracked against configured objective gates.';
+                $nextStepText = 'Review objective scorecard progress until closed-period evaluation thresholds trigger.';
+            }
+
+            return [
+                'display_title'     => $strategicGoal,
+                'card_metric_value' => $metricValue,
+                'card_metric_label' => $metricLabel,
+                'card_summary'      => $summaryText,
+                'card_next_step'    => $nextStepText,
+            ];
+        }
+
         // Non-account operational, funnel, analytics, and technical initiatives
         $cvrFinding = $findings->first(fn(Finding $f) => $this->findingMatchesSignal($f, ['conversion_rate']));
         $campaignTaggingFinding = $findings->first(fn(Finding $f) => $this->findingMatchesSignal($f, ['campaign_tagging']));
@@ -1736,6 +1869,9 @@ class InitiativeAggregationService
     {
         if (! $isAccountBased) {
             $count = $findings ? $findings->count() : $accountCount;
+            if ($pillar === FindingPillar::BusinessPerformance) {
+                return "{$count} storewide business performance " . Str::plural('observation', $count) . " evaluated against configured objectives under '{$goal}'.";
+            }
             if ($findings) {
                 $revenueDropFinding = $findings->first(fn(Finding $f) => $this->findingMatchesSignal($f, ['revenue_drop']));
                 if ($revenueDropFinding && $findings->count() === 1) {
@@ -1779,10 +1915,20 @@ class InitiativeAggregationService
      */
     protected function synthesizeBusinessRationale(string $goal, int $accountCount, string $financialLabel, float $financialValue, ?string $formattedFinancial = null, ?Collection $findings = null, bool $isAccountBased = true): string
     {
-        $currency = CommerceCurrency::resolveForClient($findings?->first()?->client_id);
+        $firstEv = $findings?->first()?->evidence_json;
+        $currency = CommerceCurrency::resolveForClient($findings?->first()?->client_id, is_array($firstEv) ? $firstEv : null);
         $formattedValue = $formattedFinancial ?? CommerceCurrency::format($financialValue, $currency);
 
         if (! $isAccountBased) {
+            if ($findings && $findings->first()?->finding_pillar === FindingPillar::BusinessPerformance) {
+                if ($financialLabel === 'Observed Growth Above Baseline') {
+                    return "Observed {$formattedValue} above comparable baseline across non-overlapping measurement windows (causal attribution to specific campaigns is not assumed without independent attribution evidence).";
+                }
+                if (str_contains($financialLabel, 'Target Shortfall')) {
+                    return "Observed variance of {$formattedValue} below configured benchmark target (variance vs. goal, not confirmed lost revenue).";
+                }
+                return "Informational performance telemetry recorded under {$financialLabel}.";
+            }
             if ($findings) {
                 $revenueDropFinding = $findings->first(fn(Finding $f) => $this->findingMatchesSignal($f, ['revenue_drop']));
                 if ($revenueDropFinding && $findings->count() === 1) {
@@ -1844,6 +1990,12 @@ class InitiativeAggregationService
         $roleLabel = Str::headline($targetRole);
 
         if (! $isAccountBased) {
+            if ($findings && $findings->first()?->finding_pillar === FindingPillar::BusinessPerformance) {
+                $hasNeg = $findings->contains(fn (Finding $f) => $f->finding_valence === FindingValence::Negative);
+                return $hasNeg
+                    ? "Account leadership ({$roleLabel}) to review objective benchmark variance and underlying cohort demand."
+                    : 'Acknowledge achievement for customer QBR / executive review packs without remediation or Jira ticket creation.';
+            }
             if ($findings) {
                 $revenueDropFinding = $findings->first(fn(Finding $f) => $this->findingMatchesSignal($f, ['revenue_drop']));
                 if ($revenueDropFinding && $findings->count() === 1) {
@@ -1916,7 +2068,10 @@ class InitiativeAggregationService
             return $this->configCache[$clientId];
         }
 
-        $record = ClientFindingConfiguration::where('client_id', $clientId)->first();
+        $record = ClientFindingConfiguration::where('client_id', $clientId)
+            ->active()
+            ->orderByDesc('version')
+            ->first();
         return $this->configCache[$clientId] = ($record?->configuration_json ?? []);
     }
 

@@ -5,8 +5,10 @@ namespace App\Models;
 use App\Enums\FindingCategory;
 use App\Enums\FindingExecutionStatus;
 use App\Enums\FindingOutcomeStatus;
+use App\Enums\FindingPillar;
 use App\Enums\FindingSeverity;
 use App\Enums\FindingStatus;
+use App\Enums\FindingValence;
 use App\Enums\TargetBusinessRole;
 use App\Services\VisibilityService;
 use Illuminate\Database\Eloquent\Builder;
@@ -31,8 +33,13 @@ class Finding extends Model
         'project_id',
         'finding_type',
         'finding_pillar',
+        'finding_valence',
         'source_type',
         'source_id',
+        'objective_uid',
+        'objective_key',
+        'objective_dedupe_key',
+        'objective_snapshot_id',
         'fingerprint',
         'account_identity_hash',
         'finding_category',
@@ -72,6 +79,7 @@ class Finding extends Model
     protected $casts = [
         'finding_category'         => FindingCategory::class,
         'finding_pillar'           => \App\Enums\FindingPillar::class,
+        'finding_valence'          => FindingValence::class,
         'severity'                 => FindingSeverity::class,
         'status'                   => FindingStatus::class,
         'execution_status'         => FindingExecutionStatus::class,
@@ -135,6 +143,11 @@ class Finding extends Model
         return $this->belongsTo(PmWorkItem::class, 'pm_work_item_id');
     }
 
+    public function objectiveSnapshot(): BelongsTo
+    {
+        return $this->belongsTo(ClientBusinessObjectiveSnapshot::class, 'objective_snapshot_id');
+    }
+
     public function statusTransitions(): HasMany
     {
         return $this->hasMany(FindingStatusTransition::class)->orderBy('created_at', 'desc');
@@ -190,10 +203,15 @@ class Finding extends Model
             }
         }
 
-        // Enforce resolution requirements: meaningful outcome notes
+        // Enforce resolution requirements: meaningful outcome notes (except non-negative Business Performance achievements/informational telemetry)
+        $isNonNegativePerformance = $this->finding_pillar === FindingPillar::BusinessPerformance
+            && in_array($this->finding_valence, [FindingValence::Positive, FindingValence::Informational], true);
+
         if ($targetStatus === FindingStatus::Resolved) {
             $cleanNotes = trim((string) $notes);
-            if (empty($cleanNotes) || strlen($cleanNotes) < 10) {
+            if ($isNonNegativePerformance && $cleanNotes === '') {
+                $notes = 'Positive business performance achievement acknowledged and archived.';
+            } elseif (! $isNonNegativePerformance && (empty($cleanNotes) || strlen($cleanNotes) < 10)) {
                 throw new \InvalidArgumentException(
                     'Meaningful action notes (minimum 10 characters) detailing the action taken are required to resolve an opportunity.'
                 );
@@ -223,14 +241,17 @@ class Finding extends Model
                 FindingStatus::New                                       => FindingExecutionStatus::New,
                 FindingStatus::UnderReview, FindingStatus::Investigating => FindingExecutionStatus::UnderReview,
                 FindingStatus::Approved, FindingStatus::Accepted         => FindingExecutionStatus::Approved,
+                FindingStatus::Acknowledged                              => FindingExecutionStatus::Closed,
                 FindingStatus::Assigned                                  => FindingExecutionStatus::Assigned,
                 FindingStatus::Resolved                                  => FindingExecutionStatus::ActionCompleted,
                 FindingStatus::Dismissed, FindingStatus::Ignored         => FindingExecutionStatus::Dismissed,
                 default                                                  => $fromExecution,
             };
 
+            $isBusinessPerformance = $fresh->finding_pillar === FindingPillar::BusinessPerformance;
             $toOutcome = match ($targetStatus) {
-                FindingStatus::Resolved                          => FindingOutcomeStatus::AwaitingResults,
+                FindingStatus::Resolved                          => $isBusinessPerformance ? FindingOutcomeStatus::NotApplicable : FindingOutcomeStatus::AwaitingResults,
+                FindingStatus::Acknowledged                      => $isBusinessPerformance ? FindingOutcomeStatus::NotApplicable : $fromOutcome,
                 FindingStatus::Dismissed, FindingStatus::Ignored => FindingOutcomeStatus::Dismissed,
                 default                                          => $fromOutcome,
             };
@@ -272,6 +293,14 @@ class Finding extends Model
                     if ($user) {
                         $updates['approved_by_user_id'] = $user->id;
                     }
+                    break;
+                case FindingStatus::Acknowledged:
+                    $updates['approved_at'] = $fresh->approved_at ?? $now;
+                    if ($user && ! $fresh->approved_by_user_id) {
+                        $updates['approved_by_user_id'] = $user->id;
+                    }
+                    $updates['resolved_at'] = $now;
+                    $updates['resolution_notes'] = trim((string) $notes) !== '' ? $notes : 'Positive achievement acknowledged for stakeholder review.';
                     break;
                 case FindingStatus::Assigned:
                     $updates['assigned_at'] = $now;
@@ -323,6 +352,49 @@ class Finding extends Model
         });
 
         $this->refresh();
+    }
+
+    /**
+     * Acknowledge a positive or informational Business Performance finding without requiring remediation or Jira tasks.
+     */
+    public function acknowledgeAchievement(?User $user = null, ?string $notes = null, bool $includeInClientReview = false): void
+    {
+        $cleanNotes = trim((string) $notes);
+        $effectiveNotes = $cleanNotes !== ''
+            ? $cleanNotes
+            : ($includeInClientReview
+                ? 'Positive performance achievement acknowledged and included in customer review.'
+                : 'Positive performance achievement acknowledged.');
+
+        $this->transitionTo(FindingStatus::Acknowledged, $user, $effectiveNotes);
+
+        if ($includeInClientReview) {
+            $meta = is_array($this->metadata_json) ? $this->metadata_json : [];
+            $meta['included_in_client_review'] = true;
+            $meta['client_review_included_at'] = now()->toIso8601String();
+            $meta['client_review_included_by'] = $user?->name;
+            $this->update(['metadata_json' => $meta]);
+        }
+    }
+
+    /**
+     * Toggle inclusion of a performance finding in customer review / QBR packs without mutating workflow status.
+     */
+    public function toggleClientReviewInclusion(?User $user = null): bool
+    {
+        $meta = is_array($this->metadata_json) ? $this->metadata_json : [];
+        $next = empty($meta['included_in_client_review']);
+        $meta['included_in_client_review'] = $next;
+        if ($next) {
+            $meta['client_review_included_at'] = now()->toIso8601String();
+            $meta['client_review_included_by'] = $user?->name;
+        } else {
+            unset($meta['client_review_included_at'], $meta['client_review_included_by']);
+        }
+
+        $this->update(['metadata_json' => $meta]);
+
+        return $next;
     }
 
     public function transitionExecutionState(

@@ -3,8 +3,10 @@
 namespace App\Filament\Resources;
 
 use App\Enums\FindingCategory;
+use App\Enums\FindingPillar;
 use App\Enums\FindingSeverity;
 use App\Enums\FindingStatus;
+use App\Enums\FindingValence;
 use App\Filament\Resources\FindingResource\Pages;
 use App\Filament\Resources\FindingResource\RelationManagers;
 use App\Models\Client;
@@ -103,8 +105,12 @@ class FindingResource extends Resource
             ->columns([
                 Tables\Columns\TextColumn::make('severity')
                     ->badge()
-                    ->color(fn (FindingSeverity $state) => $state->color())
-                    ->formatStateUsing(fn (FindingSeverity $state) => $state->label())
+                    ->color(fn (FindingSeverity $state, Finding $record) => $record->finding_valence === FindingValence::Positive
+                        ? 'success'
+                        : ($record->finding_valence === FindingValence::Informational ? 'info' : $state->color()))
+                    ->formatStateUsing(fn (FindingSeverity $state, Finding $record) => $record->finding_valence === FindingValence::Positive
+                        ? ('Positive · ' . $state->label())
+                        : $state->label())
                     ->sortable()
                     ->grow(false),
 
@@ -210,7 +216,7 @@ class FindingResource extends Resource
                 Tables\Columns\TextColumn::make('estimated_revenue_impact')
                     ->label('Impact')
                     ->formatStateUsing(fn ($state, Finding $record) => $state !== null
-                        ? \App\Support\CommerceCurrency::format((float) $state, \App\Support\CommerceCurrency::resolveForClient($record->client_id))
+                        ? \App\Support\CommerceCurrency::format((float) $state, \App\Support\CommerceCurrency::resolveForClient($record->client_id, is_array($record->evidence_json) ? $record->evidence_json : null))
                         : '—')
                     ->description(fn (Finding $record): ?string => $record->impact_nature instanceof \App\Enums\ImpactNature
                         ? $record->impact_nature->label()
@@ -284,6 +290,13 @@ class FindingResource extends Resource
                 Tables\Filters\SelectFilter::make('severity')
                     ->options(collect(FindingSeverity::cases())->mapWithKeys(
                         fn ($s) => [$s->value => $s->label()]
+                    ))
+                    ->multiple(),
+
+                Tables\Filters\SelectFilter::make('finding_pillar')
+                    ->label('Pillar')
+                    ->options(collect(FindingPillar::cases())->mapWithKeys(
+                        fn ($p) => [$p->value => $p->label()]
                     ))
                     ->multiple(),
 

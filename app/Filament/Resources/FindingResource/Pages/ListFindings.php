@@ -129,8 +129,12 @@ class ListFindings extends ListRecords
 
         if ($this->selectedPillar === FindingPillar::TechnicalHealth->value) {
             $this->activeTab = 'technical_health';
-        } elseif (in_array($this->selectedPillar, [FindingPillar::GrowthOpportunity->value, FindingPillar::BusinessRisk->value], true)) {
+        } elseif ($this->selectedPillar === FindingPillar::BusinessPerformance->value) {
             if ($this->activeTab === 'technical_health') {
+                $this->activeTab = 'business_performance';
+            }
+        } elseif (in_array($this->selectedPillar, [FindingPillar::GrowthOpportunity->value, FindingPillar::BusinessRisk->value], true)) {
+            if (in_array($this->activeTab, ['technical_health', 'business_performance'], true)) {
                 $this->activeTab = 'initiatives';
             }
         }
@@ -283,6 +287,7 @@ class ListFindings extends ListRecords
             $unclassifiedLookup = array_flip($unclassifiedIds);
 
             $initiativesOpen = 0;
+            $businessPerformanceOpen = 0;
             $allCommercialOpen = 0;
             $techOpen = 0;
             $unclassifiedOpen = 0;
@@ -309,6 +314,9 @@ class ListFindings extends ListRecords
                 $allCommercialOpen += $cnt;
                 if ($pillar === FindingPillar::TechnicalHealth->value) {
                     $techOpen += $cnt;
+                } elseif ($pillar === FindingPillar::BusinessPerformance->value) {
+                    $businessPerformanceOpen += $cnt;
+                    $initiativesOpen += $cnt;
                 } else {
                     $initiativesOpen += $cnt;
                 }
@@ -343,6 +351,7 @@ class ListFindings extends ListRecords
 
             return [
                 'initiatives_open'          => $initiativesOpen,
+                'business_performance_open' => $businessPerformanceOpen,
                 'all_commercial_open'       => $allCommercialOpen,
                 'tech_open'                 => $techOpen,
                 'unclassified_open'         => $unclassifiedOpen,
@@ -358,6 +367,7 @@ class ListFindings extends ListRecords
             : $computeTabSummary();
 
         $initiativesOpen = $tabSummary['initiatives_open'];
+        $businessPerformanceOpen = $tabSummary['business_performance_open'] ?? 0;
         $allCommercialOpen = $tabSummary['all_commercial_open'];
         $techOpen = $tabSummary['tech_open'];
         $unclassifiedOpen = $tabSummary['unclassified_open'];
@@ -391,6 +401,14 @@ class ListFindings extends ListRecords
                 ->badge($initiativesOpen)
                 ->badgeColor('primary')
                 ->modifyQueryUsing(fn (Builder $query) => $applyNonTechFilter($query)
+                    ->whereNotIn('status', $closedStatuses)),
+
+            'business_performance' => Tab::make('Business Performance')
+                ->icon('heroicon-m-chart-bar-square')
+                ->badge($businessPerformanceOpen)
+                ->badgeColor('info')
+                ->modifyQueryUsing(fn (Builder $query) => $query
+                    ->where('finding_pillar', FindingPillar::BusinessPerformance->value)
                     ->whereNotIn('status', $closedStatuses)),
 
             'all_commercial' => Tab::make('All Commercial & Operational')
