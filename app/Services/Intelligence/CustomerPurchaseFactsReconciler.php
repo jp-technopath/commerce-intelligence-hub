@@ -381,8 +381,9 @@ class CustomerPurchaseFactsReconciler
             && ($finalFactOrders === $ordersValidCount)
             && (abs($finalFactRevenue - $ordersValidRevenue) < 0.01);
 
-        // 6. Invalidate profile and baseline memory caches
+        // 6. Invalidate profile, baseline memory caches, and dashboard Tier-1 summary caches
         $this->analysisService->clearCache();
+        app(FindingDashboardCacheService::class)->invalidateForClient($clientId);
 
         Log::info('CustomerPurchaseFactsReconciler: completed reconciliation', [
             'client_id'          => $clientId,

@@ -42,7 +42,8 @@ class OpportunityExplanationService
         mixed $evidenceOrFact = null,
         mixed $factOrDisplay = null,
         ?array $customerDisplay = null,
-        ?array $profile = null
+        ?array $profile = null,
+        bool $includeExpandableDetails = true
     ): array {
         if (is_array($evidenceOrFact)) {
             $evidence = $evidenceOrFact;
@@ -170,6 +171,9 @@ class OpportunityExplanationService
 
         $res['currency'] = $currency;
         $res['currency_symbol'] = $currencySymbol;
+        if (! $includeExpandableDetails) {
+            $res['expandable_details'] = null;
+        }
 
         return $res;
     }
@@ -855,7 +859,7 @@ class OpportunityExplanationService
         $periodDays = $metadata['period_days'] ?? ($evidence['period_days'] ?? null);
 
         $isOutdated = (bool) ($freshness['is_outdated'] ?? false);
-        $requiresRevalidation = (bool) ($freshness['requires_revalidation'] ?? $isOutdated);
+        $requiresRevalidation = (bool) (($evidence['requires_revalidation'] ?? false) || ($freshness['requires_revalidation'] ?? $isOutdated));
         $freshnessBadge = $freshness['badge'] ?? 'Observation Window Unverified';
         $freshnessColor = $freshness['color'] ?? 'gray';
         $freshnessNote = $freshness['note'] ?? 'Source observation telemetry recorded.';
@@ -1165,6 +1169,7 @@ class OpportunityExplanationService
             'freshness_state'        => $freshness['state'] ?? ($isOutdated ? 'historical_observation' : 'current'),
             'is_outdated'            => $isOutdated,
             'requires_revalidation'  => $requiresRevalidation,
+            'revalidation_reason'    => $requiresRevalidation ? ($evidence['revalidation_reason'] ?? $freshnessNote) : null,
             'observation_period'     => $observationPeriodText,
             'primary_metric_label'   => $primaryMetricLabel,
             'primary_metric_value'   => $primaryMetricValue,
@@ -1187,7 +1192,7 @@ class OpportunityExplanationService
                 'scope'                    => $scopeLabel,
                 'target_team'              => $targetTeamLabel,
                 'requires_revalidation'    => $requiresRevalidation,
-                'revalidation_reason'      => $requiresRevalidation ? $freshnessNote : null,
+                'revalidation_reason'      => $requiresRevalidation ? ($evidence['revalidation_reason'] ?? $freshnessNote) : null,
             ],
         ];
     }
@@ -1296,101 +1301,176 @@ class OpportunityExplanationService
 
     /**
      * Build outcome presentation structure.
-     * Prevents misleading '$0.00' display for unworked or actively observing opportunities.
+     * Preserves strict distinction between: not yet measured, not applicable,
+     * missing evidence, verified measured zero, and verified financial results
+     * (without firing extra outcome SQL queries when outcomes are eager-loaded).
      */
     public function buildOutcomePresentation(Finding $finding): array
     {
         $windowDays = $this->resolveObservationWindowDays($finding);
 
-        $outcomeStatus = $finding->outcome_status instanceof FindingOutcomeStatus 
-            ? $finding->outcome_status 
+        $outcomeStatus = $finding->outcome_status instanceof FindingOutcomeStatus
+            ? $finding->outcome_status
             : ($finding->outcome_status ? FindingOutcomeStatus::tryFrom($finding->outcome_status) : null);
 
-        // 1. Post-action observation completed: true measured outcome
-        if ($outcomeStatus === FindingOutcomeStatus::OutcomeMeasured) {
-            $observedRevenue = (float) (
-                $finding->attributes['observed_post_action_revenue']
-                ?? $finding->observed_post_action_revenue
-                ?? ($finding->relationLoaded('outcomes') ? $finding->outcomes->max('observed_revenue') : null)
-                ?? (method_exists($finding, 'getObservedPostActionRevenue') && $finding->exists ? $finding->getObservedPostActionRevenue() : null)
-                ?? 0.00
-            );
+        $currency = CommerceCurrency::resolveForClient($finding->client_id);
+        $sym = CommerceCurrency::symbol($currency);
 
-            $hasOrders = $observedRevenue > 0;
-            if (! $hasOrders && $finding->exists && method_exists($finding, 'hasObservedPostActionOrders')) {
+        $rawTypeKey = strtolower(trim((string) (
+            $finding->source_id
+            ?? $finding->detector_key
+            ?? ($finding->finding_type ?? '')
+        )));
+        $hasAccountHash = ! empty($finding->account_identity_hash)
+            || ! empty($finding->evidence_json['account_hash'])
+            || ! empty($finding->metadata_json['account_hash']);
+        $isDiagnosticOrOperational = ! $hasAccountHash && (
+            str_contains($rawTypeKey, 'script_error')
+            || str_contains($rawTypeKey, 'volume_surge')
+            || str_contains($rawTypeKey, 'traffic')
+            || str_contains($rawTypeKey, 'platform_variance')
+            || str_contains($rawTypeKey, 'attribution_variance')
+            || str_contains($rawTypeKey, 'conversion_rate')
+            || str_contains($rawTypeKey, 'technical')
+            || str_contains($rawTypeKey, 'clarity')
+        );
+
+        $hasExplicitMeasuredAttr = array_key_exists('observed_post_action_revenue', $finding->attributes ?? [])
+            || isset($finding->observed_post_action_revenue);
+
+        // 1. Post-action observation completed: true measured outcome or explicit measured zero
+        if ($outcomeStatus === FindingOutcomeStatus::OutcomeMeasured || $outcomeStatus === FindingOutcomeStatus::NoOrdersObserved) {
+            $loadedOutcomes = $finding->relationLoaded('outcomes') ? $finding->outcomes : null;
+            $hasOutcomeRecord = $hasExplicitMeasuredAttr
+                || ($loadedOutcomes !== null ? $loadedOutcomes->isNotEmpty() : ($finding->exists && $finding->outcomes()->exists()));
+
+            if (! $hasOutcomeRecord && $finding->exists) {
+                return [
+                    'state'                => 'missing_evidence',
+                    'label'                => 'Outcome evidence missing',
+                    'badge_color'          => 'amber',
+                    'description'          => 'Finding is marked outcome-measured, but no verified recommendation_outcomes record is attached.',
+                    'is_measured'          => false,
+                    'has_revenue'          => false,
+                    'is_causally_verified' => false,
+                    'verification_tier'    => 'missing_evidence',
+                    'value'                => null,
+                    'observed_revenue'     => null,
+                    'modeled_lift'         => null,
+                    'window_days'          => $windowDays,
+                ];
+            }
+
+            $observedRevenue = $hasExplicitMeasuredAttr
+                ? (float) ($finding->attributes['observed_post_action_revenue'] ?? $finding->observed_post_action_revenue ?? 0.00)
+                : ($loadedOutcomes !== null
+                    ? (float) ($loadedOutcomes->max('observed_revenue') ?? 0.00)
+                    : (float) ($finding->exists ? $finding->getObservedPostActionRevenue() : 0.00));
+
+            $hasOrders = $outcomeStatus === FindingOutcomeStatus::OutcomeMeasured && $observedRevenue > 0;
+            if (! $hasOrders && $outcomeStatus === FindingOutcomeStatus::OutcomeMeasured && $finding->exists && ! $hasExplicitMeasuredAttr) {
                 $hasOrders = $finding->hasObservedPostActionOrders();
             }
 
             if ($hasOrders && $observedRevenue > 0) {
-                $lift = (float) (
-                    $finding->attributes['modeled_lift_revenue']
-                    ?? $finding->modeled_lift_revenue
-                    ?? ($finding->relationLoaded('outcomes') ? $finding->outcomes->max('actual_incremental_impact') : null)
-                    ?? (method_exists($finding, 'getModeledIncrementalLift') && $finding->exists ? $finding->getModeledIncrementalLift() : null)
-                    ?? 0.00
-                );
-                $sym = CommerceCurrency::symbol(CommerceCurrency::resolveForClient($finding->client_id));
+                $lift = (array_key_exists('modeled_lift_revenue', $finding->attributes ?? []) || isset($finding->modeled_lift_revenue))
+                    ? (float) ($finding->attributes['modeled_lift_revenue'] ?? $finding->modeled_lift_revenue ?? 0.00)
+                    : ($loadedOutcomes !== null
+                        ? (float) ($loadedOutcomes->max('actual_incremental_impact') ?? 0.00)
+                        : (float) ($finding->exists ? $finding->getModeledIncrementalLift() : 0.00));
+
+                $isCausallyVerified = $finding->exists && $finding->hasCausallyVerifiedRecovery();
                 $liftNote = $lift > 0
-                    ? (" Includes {$sym}" . number_format($lift, 2) . ' modeled incremental lift.')
+                    ? ($isCausallyVerified
+                        ? " Includes {$sym}" . number_format($lift, 2) . ' causally verified incremental lift.'
+                        : " Includes {$sym}" . number_format($lift, 2) . ' modeled incremental lift.')
                     : '';
 
                 return [
-                    'state'            => 'measured_positive',
-                    'label'            => $sym . number_format($observedRevenue, 2) . ' observed reorders',
-                    'badge_color'      => 'emerald',
-                    'description'      => "Verified orders placed during the {$windowDays}-day post-action window.{$liftNote}",
-                    'is_measured'      => true,
-                    'has_revenue'      => true,
-                    'value'            => $observedRevenue,
-                    'observed_revenue' => $observedRevenue,
-                    'modeled_lift'     => $lift,
-                    'window_days'      => $windowDays,
+                    'state'                => 'measured_positive',
+                    'label'                => $sym . number_format($observedRevenue, 2) . ' observed reorders',
+                    'badge_color'          => 'emerald',
+                    'description'          => "Verified orders placed during the {$windowDays}-day post-action window.{$liftNote}",
+                    'is_measured'          => true,
+                    'has_revenue'          => true,
+                    'is_causally_verified' => $isCausallyVerified,
+                    'verification_tier'    => $isCausallyVerified
+                        ? 'causally_verified'
+                        : ($lift > 0 ? 'modeled_incremental_lift' : 'observed_post_action_orders'),
+                    'value'                => $observedRevenue,
+                    'observed_revenue'     => $observedRevenue,
+                    'modeled_lift'         => $lift,
+                    'window_days'          => $windowDays,
                 ];
             }
 
             // Valid measured zero! (Observation window finished with 0 orders)
             return [
-                'state'            => 'measured_zero',
-                'label'            => '$0.00 observed (0 orders)',
-                'badge_color'      => 'gray',
-                'description'      => "0 post-action reorders observed during the completed {$windowDays}-day observation window.",
-                'is_measured'      => true,
-                'has_revenue'      => true,
-                'value'            => 0.00,
-                'observed_revenue' => 0.00,
-                'modeled_lift'     => 0.00,
-                'window_days'      => $windowDays,
+                'state'                => 'measured_zero',
+                'label'                => $sym . '0.00 observed (0 orders)',
+                'badge_color'          => 'gray',
+                'description'          => "0 post-action reorders observed during the completed {$windowDays}-day observation window.",
+                'is_measured'          => true,
+                'has_revenue'          => true,
+                'is_causally_verified' => false,
+                'verification_tier'    => 'verified_zero_outcome',
+                'value'                => 0.00,
+                'observed_revenue'     => 0.00,
+                'modeled_lift'         => 0.00,
+                'window_days'          => $windowDays,
             ];
         }
 
         // 2. Outreach completed, active observation window
         if ($outcomeStatus === FindingOutcomeStatus::AwaitingResults) {
             return [
-                'state'            => 'in_observation',
-                'label'            => 'In Observation',
-                'badge_color'      => 'amber',
-                'description'      => "Action completed; currently active in the {$windowDays}-day post-action observation window.",
-                'is_measured'      => false,
-                'has_revenue'      => false,
-                'value'            => null,
-                'observed_revenue' => null,
-                'modeled_lift'     => null,
-                'window_days'      => $windowDays,
+                'state'                => 'in_observation',
+                'label'                => 'In Observation',
+                'badge_color'          => 'amber',
+                'description'          => "Action completed; currently active in the {$windowDays}-day post-action observation window.",
+                'is_measured'          => false,
+                'has_revenue'          => false,
+                'is_causally_verified' => false,
+                'verification_tier'    => 'in_observation',
+                'value'                => null,
+                'observed_revenue'     => null,
+                'modeled_lift'         => null,
+                'window_days'          => $windowDays,
             ];
         }
 
-        // 3. Unworked opportunities
+        // 3. Diagnostic / Technical findings where post-action reorder attribution does not apply
+        if ($isDiagnosticOrOperational) {
+            return [
+                'state'                => 'not_applicable',
+                'label'                => 'Not applicable',
+                'badge_color'          => 'gray',
+                'description'          => 'Operational/technical finding — tracked via operational resolution rather than commercial reorder recovery.',
+                'is_measured'          => false,
+                'has_revenue'          => false,
+                'is_causally_verified' => false,
+                'verification_tier'    => 'not_applicable',
+                'value'                => null,
+                'observed_revenue'     => null,
+                'modeled_lift'         => null,
+                'window_days'          => $windowDays,
+            ];
+        }
+
+        // 4. Unworked opportunities
         return [
-            'state'            => 'not_yet_measured',
-            'label'            => 'Not yet measured',
-            'badge_color'      => 'gray',
-            'description'      => 'Measurement begins after outreach is executed.',
-            'is_measured'      => false,
-            'has_revenue'      => false,
-            'value'            => null,
-            'observed_revenue' => null,
-            'modeled_lift'     => null,
-            'window_days'      => $windowDays,
+            'state'                => 'not_yet_measured',
+            'label'                => 'Not yet measured',
+            'badge_color'          => 'gray',
+            'description'          => 'Measurement begins after outreach is executed.',
+            'is_measured'          => false,
+            'has_revenue'          => false,
+            'is_causally_verified' => false,
+            'verification_tier'    => 'not_yet_measured',
+            'value'                => null,
+            'observed_revenue'     => null,
+            'modeled_lift'         => null,
+            'window_days'          => $windowDays,
         ];
     }
 

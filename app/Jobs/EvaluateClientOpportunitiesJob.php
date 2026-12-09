@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\Client;
 use App\Services\Intelligence\BusinessOpportunityEngine;
+use App\Services\Intelligence\FindingDashboardCacheService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -49,6 +50,8 @@ class EvaluateClientOpportunitiesJob implements ShouldQueue
             'record_execution_log'   => true,
             'execution_mode'         => 'live',
         ]);
+
+        app(FindingDashboardCacheService::class)->invalidateForClient((int) $client->id);
 
         Log::info('EvaluateClientOpportunitiesJob completed for client', [
             'client_id'              => $client->id,

@@ -5,6 +5,8 @@ namespace App\Observers;
 use App\Enums\FindingStatus;
 use App\Models\Finding;
 use App\Models\IntelligenceMemory;
+use App\Services\Intelligence\FindingDashboardCacheService;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -16,6 +18,22 @@ use Illuminate\Support\Facades\Log;
  */
 class FindingObserver
 {
+    public function saved(Finding $finding): void
+    {
+        $clientId = $finding->client_id ? (int) $finding->client_id : null;
+        DB::afterCommit(function () use ($clientId): void {
+            app(FindingDashboardCacheService::class)->invalidateForClient($clientId);
+        });
+    }
+
+    public function deleted(Finding $finding): void
+    {
+        $clientId = $finding->client_id ? (int) $finding->client_id : null;
+        DB::afterCommit(function () use ($clientId): void {
+            app(FindingDashboardCacheService::class)->invalidateForClient($clientId);
+        });
+    }
+
     public function updated(Finding $finding): void
     {
         // Only fire when status changes to Resolved

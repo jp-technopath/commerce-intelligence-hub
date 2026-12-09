@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\Client;
 use App\Services\Intelligence\AIAnalyst;
 use App\Services\Intelligence\ChangeDetectionEngine;
+use App\Services\Intelligence\FindingDashboardCacheService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -64,6 +65,8 @@ class RunNightlyAnalysis implements ShouldQueue
                     'client_id' => $client->id,
                     'message'   => $e->getMessage(),
                 ]);
+            } finally {
+                app(FindingDashboardCacheService::class)->invalidateForClient((int) $client->id);
             }
         }
 

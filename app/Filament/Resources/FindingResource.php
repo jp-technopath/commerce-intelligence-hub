@@ -121,31 +121,62 @@ class FindingResource extends Resource
                     ->formatStateUsing(fn (Finding $record): string => app(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($record))
                     ->searchable(query: function (Builder $query, string $search): Builder {
                         $like = '%' . $search . '%';
-                        return $query->where(function (Builder $q) use ($like) {
-                            $q->where('findings.title', 'like', $like)
-                                ->orWhereExists(function ($sub) use ($like) {
-                                    $sub->selectRaw('1')
-                                        ->from('commerce_customer_purchase_facts as ccpf')
-                                        ->whereColumn('ccpf.client_id', 'findings.client_id')
-                                        ->where(function ($w) use ($like) {
-                                            $w->where('ccpf.company_name', 'like', $like)
-                                                ->orWhere('ccpf.customer_name', 'like', $like)
-                                                ->orWhere('ccpf.customer_email', 'like', $like)
-                                                ->orWhere('ccpf.customer_id', 'like', $like);
-                                        })
-                                        ->where(function ($link) {
-                                            $link->whereColumn('ccpf.customer_identity_hash', 'findings.account_identity_hash')
-                                                ->orWhereExists(function ($map) {
-                                                    $map->selectRaw('1')
-                                                        ->from('commerce_customer_identity_mappings as ccim')
-                                                        ->whereColumn('ccim.client_id', 'findings.client_id')
-                                                        ->where('ccim.identity_type', 'source_identity_hash')
-                                                        ->where('ccim.is_active', true)
-                                                        ->whereColumn('ccim.identity_value', 'findings.account_identity_hash')
-                                                        ->whereColumn('ccim.canonical_account_id', 'ccpf.canonical_account_id');
-                                                });
-                                        });
-                                });
+                        $user = auth()->user();
+
+                        $factsQuery = \App\Models\CommerceCustomerPurchaseFact::query()
+                            ->where(function ($w) use ($like) {
+                                $w->where('company_name', 'like', $like)
+                                    ->orWhere('customer_name', 'like', $like)
+                                    ->orWhere('customer_email', 'like', $like)
+                                    ->orWhere('customer_id', 'like', $like);
+                            });
+
+                        if ($user && ! $user->isSuperAdmin()) {
+                            $assigned = $user->getAssignedClientIds();
+                            if (! in_array('*', $assigned, true)) {
+                                $factsQuery->whereIn('client_id', $assigned);
+                            }
+                        }
+
+                        $matchedFacts = $factsQuery->get(['client_id', 'customer_identity_hash', 'canonical_account_id']);
+
+                        $hashesByClient = [];
+                        $canonicalsByClient = [];
+                        foreach ($matchedFacts as $fact) {
+                            $cid = (int) $fact->client_id;
+                            if (! empty($fact->customer_identity_hash)) {
+                                $hashesByClient[$cid][(string) $fact->customer_identity_hash] = true;
+                            }
+                            if (! empty($fact->canonical_account_id)) {
+                                $canonicalsByClient[$cid][(string) $fact->canonical_account_id] = true;
+                            }
+                        }
+
+                        foreach ($canonicalsByClient as $cid => $canonMap) {
+                            $aliasHashes = \App\Models\CommerceCustomerIdentityMapping::where('client_id', $cid)
+                                ->where('identity_type', 'source_identity_hash')
+                                ->where('is_active', true)
+                                ->whereIn('canonical_account_id', array_keys($canonMap))
+                                ->pluck('identity_value');
+
+                            foreach ($aliasHashes as $ah) {
+                                if (! empty($ah)) {
+                                    $hashesByClient[$cid][(string) $ah] = true;
+                                }
+                            }
+                        }
+
+                        return $query->where(function (Builder $q) use ($like, $hashesByClient) {
+                            $q->where('findings.title', 'like', $like);
+                            foreach ($hashesByClient as $cid => $hashSet) {
+                                $hashes = array_keys($hashSet);
+                                if (! empty($hashes)) {
+                                    $q->orWhere(function (Builder $cq) use ($cid, $hashes) {
+                                        $cq->where('findings.client_id', $cid)
+                                            ->whereIn('findings.account_identity_hash', $hashes);
+                                    });
+                                }
+                            }
                         });
                     })
                     ->limit(60)
@@ -380,7 +411,7 @@ class FindingResource extends Resource
                     ->label('AI Analysis')
                     ->icon('heroicon-o-sparkles')
                     ->color('primary')
-                    ->visible(fn (Finding $r) => ! auth()->user()?->isClientOnly() && ! $r->recommendations()->exists())
+                    ->visible(fn (Finding $r) => ! auth()->user()?->isClientOnly() && ($r->relationLoaded('recommendations') ? $r->recommendations->isEmpty() : ! $r->recommendations()->exists()))
                     ->action(function (Finding $r): void {
                         $result = (new AIAnalyst())->analyse($r);
                         if ($result) {
@@ -403,18 +434,20 @@ class FindingResource extends Resource
                         ->icon('heroicon-o-check-circle')
                         ->color('success')
                         ->visible(fn () => ! auth()->user()?->isClientOnly())
-                        ->action(fn ($records) => $records->each(
-                            fn ($r) => $r->update(['status' => FindingStatus::Resolved->value])
-                        )),
+                        ->action(function ($records): void {
+                            $records->each(fn ($r) => $r->update(['status' => FindingStatus::Resolved->value]));
+                            app(\App\Services\Intelligence\FindingDashboardCacheService::class)->invalidateForClients($records->pluck('client_id')->all());
+                        }),
                     Tables\Actions\BulkAction::make('bulk_ignore')
                         ->label('Ignore')
                         ->icon('heroicon-o-x-circle')
                         ->color('gray')
                         ->requiresConfirmation()
                         ->visible(fn () => ! auth()->user()?->isClientOnly())
-                        ->action(fn ($records) => $records->each(
-                            fn ($r) => $r->update(['status' => FindingStatus::Ignored->value])
-                        )),
+                        ->action(function ($records): void {
+                            $records->each(fn ($r) => $r->update(['status' => FindingStatus::Ignored->value]));
+                            app(\App\Services\Intelligence\FindingDashboardCacheService::class)->invalidateForClients($records->pluck('client_id')->all());
+                        }),
                 ]),
             ]);
     }
@@ -512,7 +545,7 @@ class FindingResource extends Resource
             Infolists\Components\Section::make('AI Investigation Report')
                 ->icon('heroicon-o-sparkles')
                 ->iconColor('warning')
-                ->visible(fn (Finding $record) => $record->recommendations()->exists())
+                ->visible(fn (Finding $record) => $record->relationLoaded('recommendations') ? $record->recommendations->isNotEmpty() : $record->recommendations()->exists())
                 ->schema([
                     Infolists\Components\RepeatableEntry::make('recommendations')
                         ->hiddenLabel()
@@ -567,7 +600,7 @@ class FindingResource extends Resource
 
     public static function getEloquentQuery(): Builder
     {
-        $query = parent::getEloquentQuery()->with(['client', 'recommendations.outcome']);
+        $query = parent::getEloquentQuery()->with(['client', 'responsibleUser', 'recommendations.outcome', 'outcomes']);
 
         // Findings resource tracks external client intelligence; exclude internal agency entities
         $query->whereHas('client', fn ($q) => $q->external());

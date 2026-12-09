@@ -10,6 +10,7 @@ use App\Models\Finding;
 use App\Models\FindingStatusTransition;
 use App\Models\Integration;
 use App\Models\SyncLog;
+use App\Services\Intelligence\CanonicalCustomerIdentityDisplayService;
 use App\Services\Intelligence\Contracts\OpportunityDetectorInterface;
 use App\Services\Intelligence\DataQualification\IntegrationFreshnessTracker;
 use App\Services\Intelligence\Detectors\AccountContractionDetector;
@@ -391,42 +392,90 @@ class BusinessOpportunityEngine
                 if (! $dryRun) {
                     if ($publishNewCandidates) {
                         $pillarVal = $data->pillar ?: FindingTypeRegistry::resolvePillarValue($detKey, $detKey);
-                        $createdFinding = Finding::create([
-                            'client_id'                 => $client->id,
-                            'finding_type'              => 'opportunity',
-                            'finding_pillar'            => $pillarVal,
-                            'finding_category'          => $data->category,
-                            'source_type'               => 'detector',
-                            'source_id'                 => $detKey,
-                            'fingerprint'               => $classification['persistence_fingerprint'],
-                            'account_identity_hash'     => $data->accountIdentityHash,
-                            'title'                     => $data->title,
-                            'description'               => $data->description,
-                            'severity'                  => $data->severity,
-                            'confidence_score'          => $data->confidenceScore,
-                            'priority_score'            => $data->priorityScore,
-                            'target_role'               => $data->targetRole,
-                            'estimated_revenue_impact'  => $data->estimatedRevenueImpact,
-                            'impact_nature'             => $data->impactNature,
-                            'impact_assumptions_json'   => $data->impactAssumptions,
-                            'evidence_json'             => array_merge($data->evidence, [
-                                'canonical_account_id' => $canonicalId,
-                            ]),
-                            'metadata_json'             => array_merge($data->metadata, [
-                                'recommended_action'   => $data->recommendedAction,
-                                'account_label'        => $data->accountLabel,
-                                'identity_confidence'  => $data->identityConfidence,
-                                'canonical_account_id' => $canonicalId,
-                            ]),
-                            'status'                    => FindingStatus::New,
-                            'detected_at'               => $now,
-                            'is_customer_visible'       => true,
-                            'visibility_classification' => VisibilityService::CLASSIFICATION_CUSTOMER_VISIBLE,
-                        ]);
+                        $createdFinding = DB::transaction(function () use ($client, $detKey, $pillarVal, $data, $classification, $canonicalId, $now) {
+                            $candidateFinding = Finding::create([
+                                'client_id'                 => $client->id,
+                                'finding_type'              => 'opportunity',
+                                'finding_pillar'            => $pillarVal,
+                                'finding_category'          => $data->category,
+                                'source_type'               => 'detector',
+                                'source_id'                 => $detKey,
+                                'fingerprint'               => $classification['persistence_fingerprint'],
+                                'account_identity_hash'     => $data->accountIdentityHash,
+                                'title'                     => $data->title,
+                                'description'               => $data->description,
+                                'severity'                  => $data->severity,
+                                'confidence_score'          => $data->confidenceScore,
+                                'priority_score'            => $data->priorityScore,
+                                'target_role'               => $data->targetRole,
+                                'estimated_revenue_impact'  => $data->estimatedRevenueImpact,
+                                'impact_nature'             => $data->impactNature,
+                                'impact_assumptions_json'   => $data->impactAssumptions,
+                                'evidence_json'             => array_merge($data->evidence, [
+                                    'canonical_account_id' => $canonicalId,
+                                ]),
+                                'metadata_json'             => array_merge($data->metadata, [
+                                    'recommended_action'   => $data->recommendedAction,
+                                    'account_label'        => $data->accountLabel,
+                                    'identity_confidence'  => $data->identityConfidence,
+                                    'canonical_account_id' => $canonicalId,
+                                ]),
+                                'status'                    => FindingStatus::New,
+                                'detected_at'               => $now,
+                                'is_customer_visible'       => true,
+                                'visibility_classification' => VisibilityService::CLASSIFICATION_CUSTOMER_VISIBLE,
+                            ]);
 
-                        $summary['created_count']++;
-                        if (isset($detectorTelemetry[$detKey])) {
-                            $detectorTelemetry[$detKey]['persisted_count']++;
+                            if (! empty($candidateFinding->account_identity_hash)) {
+                                $displayService = app(CanonicalCustomerIdentityDisplayService::class);
+                                $display = $displayService->resolveForFinding($candidateFinding, enforceAuth: false);
+                                $resolvedLabel = $display['primary_name'] ?: ($display['account_label'] ?? $data->accountLabel);
+                                $meta = is_array($candidateFinding->metadata_json) ? $candidateFinding->metadata_json : [];
+                                $ev = is_array($candidateFinding->evidence_json) ? $candidateFinding->evidence_json : [];
+
+                                if (! CanonicalCustomerIdentityDisplayService::isAnonymousPlaceholderLabel($resolvedLabel)) {
+                                    $meta['account_label'] = $resolvedLabel;
+                                }
+                                if (! empty($display['canonical_account_id'])) {
+                                    $ev['canonical_account_id'] = $display['canonical_account_id'];
+                                    $meta['canonical_account_id'] = $display['canonical_account_id'];
+                                }
+
+                                $candidateFinding->update([
+                                    'title'         => $displayService->formatFindingTitle($candidateFinding, $display, enforceAuth: false),
+                                    'description'   => $displayService->formatFindingDescription($candidateFinding, $display, enforceAuth: false),
+                                    'evidence_json' => $ev,
+                                    'metadata_json' => $meta,
+                                ]);
+
+                                $gate = app(AccountFindingIdentityAcceptanceValidator::class)->validateFindings(collect([$candidateFinding]));
+                                if (empty($gate['passed'])) {
+                                    Log::warning('BusinessOpportunityEngine: automated identity acceptance gate failed during creation; holding candidate.', [
+                                        'client_id'            => $client->id,
+                                        'detector_key'         => $detKey,
+                                        'canonical_account_id' => $canonicalId,
+                                        'violations'           => $gate['violations'] ?? [],
+                                    ]);
+                                    $candidateFinding->delete();
+                                    return null;
+                                }
+                            }
+
+                            return $candidateFinding;
+                        });
+
+                        if ($createdFinding !== null) {
+                            $summary['created_count']++;
+                            if (isset($detectorTelemetry[$detKey])) {
+                                $detectorTelemetry[$detKey]['persisted_count']++;
+                            }
+                        } else {
+                            $summary['held_new_count']++;
+                            $summary['newly_qualifying_count'] = max(0, $summary['newly_qualifying_count'] - 1);
+                            if (isset($detectorTelemetry[$detKey])) {
+                                $detectorTelemetry[$detKey]['newly_qualifying'] = max(0, $detectorTelemetry[$detKey]['newly_qualifying'] - 1);
+                                $detectorTelemetry[$detKey]['held_new_count']++;
+                            }
                         }
                     } else {
                         $summary['held_new_count']++;
@@ -635,22 +684,67 @@ class BusinessOpportunityEngine
                 $history = array_slice($history, -10);
             }
 
+            $newEvidence = array_merge($oldEvidence, $data->evidence, [
+                'canonical_account_id'  => $resolvedCanonical,
+                'observation_refreshed' => true,
+            ]);
+            $newMeta = array_merge($oldMeta, $data->metadata, [
+                'canonical_account_id' => $resolvedCanonical,
+                'last_revalidated_at'  => $now->toIso8601String(),
+                'observation_history'  => $history,
+            ]);
+            $newTitle = $data->title;
+            $newDescription = $data->description;
+
+            if (! empty($fresh->account_identity_hash)) {
+                $displayService = app(CanonicalCustomerIdentityDisplayService::class);
+                $tempFinding = clone $fresh;
+                $tempFinding->title = $newTitle;
+                $tempFinding->description = $newDescription;
+                $tempFinding->evidence_json = $newEvidence;
+                $tempFinding->metadata_json = $newMeta;
+
+                $display = $displayService->resolveForFinding($tempFinding, enforceAuth: false);
+                $resolvedLabel = $display['primary_name'] ?: ($display['account_label'] ?? ($newMeta['account_label'] ?? null));
+                if ($resolvedLabel && ! CanonicalCustomerIdentityDisplayService::isAnonymousPlaceholderLabel((string) $resolvedLabel)) {
+                    $newMeta['account_label'] = $resolvedLabel;
+                }
+                if (! empty($display['canonical_account_id'])) {
+                    $newEvidence['canonical_account_id'] = $display['canonical_account_id'];
+                    $newMeta['canonical_account_id'] = $display['canonical_account_id'];
+                }
+                $newTitle = $displayService->formatFindingTitle($tempFinding, $display, enforceAuth: false);
+                $newDescription = $displayService->formatFindingDescription($tempFinding, $display, enforceAuth: false);
+
+                $tempFinding->title = $newTitle;
+                $tempFinding->description = $newDescription;
+                $gate = app(AccountFindingIdentityAcceptanceValidator::class)->validateFindings(collect([$tempFinding]));
+                if (empty($gate['passed'])) {
+                    Log::warning('BusinessOpportunityEngine: identity acceptance gate blocked identity overwrite during refresh; preserving prior display attributes.', [
+                        'finding_id' => $fresh->id,
+                        'client_id'  => $fresh->client_id,
+                        'violations' => $gate['violations'] ?? [],
+                    ]);
+                    $newTitle = $fresh->title;
+                    $newDescription = $fresh->description;
+                    if (! empty($oldMeta['account_label'])) {
+                        $newMeta['account_label'] = $oldMeta['account_label'];
+                    }
+                    if (! empty($oldEvidence['canonical_account_id'])) {
+                        $newEvidence['canonical_account_id'] = $oldEvidence['canonical_account_id'];
+                    }
+                }
+            }
+
             $fresh->update([
-                'title'                    => $data->title,
-                'description'              => $data->description,
+                'title'                    => $newTitle,
+                'description'              => $newDescription,
                 'confidence_score'         => $data->confidenceScore,
                 'priority_score'           => $data->priorityScore,
                 'estimated_revenue_impact' => $data->estimatedRevenueImpact,
                 'impact_assumptions_json'  => $data->impactAssumptions,
-                'evidence_json'            => array_merge($oldEvidence, $data->evidence, [
-                    'canonical_account_id'  => $resolvedCanonical,
-                    'observation_refreshed' => true,
-                ]),
-                'metadata_json'            => array_merge($oldMeta, $data->metadata, [
-                    'canonical_account_id' => $resolvedCanonical,
-                    'last_revalidated_at'  => $now->toIso8601String(),
-                    'observation_history'  => $history,
-                ]),
+                'evidence_json'            => $newEvidence,
+                'metadata_json'            => $newMeta,
             ]);
         });
     }

@@ -7,14 +7,88 @@ use Illuminate\Support\Facades\DB;
 class CommerceCurrency
 {
     /** @var array<int, string> */
-    private static array $clientCurrencyCache = [];
+    protected array $clientCurrencyCache = [];
+
+    public function flushCache(): void
+    {
+        $this->clientCurrencyCache = [];
+    }
 
     public static function clearCache(): void
     {
-        self::$clientCurrencyCache = [];
+        if (app()->bound(self::class)) {
+            app(self::class)->flushCache();
+        }
+    }
+
+    /**
+     * Batch-preload latest non-empty currencies for multiple clients in a single query.
+     *
+     * @param  array<int, int|string>  $clientIds
+     */
+    public static function preloadForClients(array $clientIds): void
+    {
+        app(self::class)->preload($clientIds);
+    }
+
+    /**
+     * @param  array<int, int|string>  $clientIds
+     */
+    public function preload(array $clientIds): void
+    {
+        $missing = [];
+        foreach ($clientIds as $cid) {
+            $id = (int) $cid;
+            if ($id > 0 && ! isset($this->clientCurrencyCache[$id])) {
+                $missing[$id] = true;
+            }
+        }
+
+        if (empty($missing)) {
+            return;
+        }
+
+        $targetIds = array_keys($missing);
+
+        try {
+            $latestIds = DB::table('commerce_orders')
+                ->whereIn('client_id', $targetIds)
+                ->whereNotNull('currency')
+                ->where('currency', '!=', '')
+                ->groupBy('client_id')
+                ->selectRaw('MAX(id) as max_id')
+                ->pluck('max_id')
+                ->filter()
+                ->all();
+
+            $rows = empty($latestIds)
+                ? collect()
+                : DB::table('commerce_orders')
+                    ->whereIn('id', $latestIds)
+                    ->get(['client_id', 'currency']);
+
+            foreach ($rows as $row) {
+                $cid = (int) $row->client_id;
+                $curr = trim((string) ($row->currency ?? ''));
+                $this->clientCurrencyCache[$cid] = $curr !== '' ? strtoupper($curr) : 'USD';
+            }
+        } catch (\Throwable) {
+            // Fall through to default USD for unresolved clients
+        }
+
+        foreach ($targetIds as $id) {
+            if (! isset($this->clientCurrencyCache[$id])) {
+                $this->clientCurrencyCache[$id] = 'USD';
+            }
+        }
     }
 
     public static function resolveForClient(?int $clientId, ?array $evidence = null): string
+    {
+        return app(self::class)->resolve($clientId, $evidence);
+    }
+
+    public function resolve(?int $clientId, ?array $evidence = null): string
     {
         if (! empty($evidence['currency']) && is_string($evidence['currency'])) {
             return strtoupper(trim($evidence['currency']));
@@ -24,8 +98,8 @@ class CommerceCurrency
             return 'USD';
         }
 
-        if (isset(self::$clientCurrencyCache[$clientId])) {
-            return self::$clientCurrencyCache[$clientId];
+        if (isset($this->clientCurrencyCache[$clientId])) {
+            return $this->clientCurrencyCache[$clientId];
         }
 
         $currency = null;
@@ -44,9 +118,7 @@ class CommerceCurrency
             ? strtoupper(trim($currency))
             : 'USD';
 
-        self::$clientCurrencyCache[$clientId] = $resolved;
-
-        return $resolved;
+        return $this->clientCurrencyCache[$clientId] = $resolved;
     }
 
     public static function symbol(string $currency = 'USD'): string

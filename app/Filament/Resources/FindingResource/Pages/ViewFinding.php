@@ -19,8 +19,7 @@ class ViewFinding extends ViewRecord
 
     public function infolist(Infolist $infolist): Infolist
     {
-        $this->getRecord()->refresh();
-        $this->getRecord()->load(['recommendations']);
+        $this->getRecord()->loadMissing(['client', 'responsibleUser', 'recommendations.outcome', 'outcomes']);
 
         return FindingResource::infolist($infolist);
     }
@@ -140,7 +139,10 @@ class ViewFinding extends ViewRecord
                     if (auth()->user()?->isClientOnly()) {
                         return false;
                     }
-                    if ($this->record->recommendations()->exists()) {
+                    $hasRecs = $this->record->relationLoaded('recommendations')
+                        ? $this->record->recommendations->isNotEmpty()
+                        : $this->record->recommendations()->exists();
+                    if ($hasRecs) {
                         return false;
                     }
                     $status = $this->record->metadata_json['ai_analysis_status'] ?? null;

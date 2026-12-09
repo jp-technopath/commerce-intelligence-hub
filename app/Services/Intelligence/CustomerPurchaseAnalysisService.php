@@ -263,16 +263,26 @@ class CustomerPurchaseAnalysisService
 
         $providedCanonicals = array_values(array_filter(array_unique(array_values($canonicalByHash))));
 
-        $mappings = CommerceCustomerIdentityMapping::where('client_id', $clientId)
+        $mappingsById = [];
+        $hashMappings = CommerceCustomerIdentityMapping::where('client_id', $clientId)
             ->where('identity_type', 'source_identity_hash')
             ->where('is_active', true)
-            ->where(function ($q) use ($hashes, $providedCanonicals) {
-                $q->whereIn('identity_value', $hashes);
-                if (! empty($providedCanonicals)) {
-                    $q->orWhereIn('canonical_account_id', $providedCanonicals);
-                }
-            })
-            ->get(['identity_value', 'canonical_account_id']);
+            ->whereIn('identity_value', $hashes)
+            ->get(['id', 'identity_value', 'canonical_account_id']);
+        foreach ($hashMappings as $m) {
+            $mappingsById[$m->id] = $m;
+        }
+        if (! empty($providedCanonicals)) {
+            $canonMappings = CommerceCustomerIdentityMapping::where('client_id', $clientId)
+                ->where('identity_type', 'source_identity_hash')
+                ->where('is_active', true)
+                ->whereIn('canonical_account_id', $providedCanonicals)
+                ->get(['id', 'identity_value', 'canonical_account_id']);
+            foreach ($canonMappings as $m) {
+                $mappingsById[$m->id] = $m;
+            }
+        }
+        $mappings = collect(array_values($mappingsById));
 
         $mappingByHash = [];
         $mappedCanonicals = [];
@@ -285,14 +295,22 @@ class CustomerPurchaseAnalysisService
 
         $allCanonicals = array_values(array_filter(array_unique(array_merge($providedCanonicals, $mappedCanonicals))));
 
-        $facts = CommerceCustomerPurchaseFact::where('client_id', $clientId)
-            ->where(function ($q) use ($hashes, $allCanonicals) {
-                $q->whereIn('customer_identity_hash', $hashes);
-                if (! empty($allCanonicals)) {
-                    $q->orWhereIn('canonical_account_id', $allCanonicals);
-                }
-            })
-            ->get(['customer_identity_hash', 'canonical_account_id']);
+        $factsById = [];
+        $factsByHashRows = CommerceCustomerPurchaseFact::where('client_id', $clientId)
+            ->whereIn('customer_identity_hash', $hashes)
+            ->get(['id', 'customer_identity_hash', 'canonical_account_id']);
+        foreach ($factsByHashRows as $fr) {
+            $factsById[$fr->id] = $fr;
+        }
+        if (! empty($allCanonicals)) {
+            $factsByCanonRows = CommerceCustomerPurchaseFact::where('client_id', $clientId)
+                ->whereIn('canonical_account_id', $allCanonicals)
+                ->get(['id', 'customer_identity_hash', 'canonical_account_id']);
+            foreach ($factsByCanonRows as $fr) {
+                $factsById[$fr->id] = $fr;
+            }
+        }
+        $facts = collect(array_values($factsById));
 
         $factByHash = $facts->keyBy('customer_identity_hash');
         $canonicalIds = array_values(array_filter(array_unique(array_merge(
@@ -317,16 +335,31 @@ class CustomerPurchaseAnalysisService
             $allOrderHashes = array_values(array_filter(array_unique(array_merge($allOrderHashes, $extraMappedHashes))));
         }
 
-        $orders = CommerceOrder::where('client_id', $clientId)
-            ->where('is_valid', true)
-            ->where(function ($q) use ($allOrderHashes, $canonicalIds) {
-                $q->whereIn('customer_identity_hash', $allOrderHashes);
-                if (! empty($canonicalIds)) {
-                    $q->orWhereIn('canonical_account_id', $canonicalIds);
-                }
-            })
-            ->orderBy('order_date', 'asc')
-            ->get(['customer_identity_hash', 'canonical_account_id', 'source_increment_id', 'order_date', 'net_revenue']);
+        $ordersById = [];
+        $orderCols = ['id', 'customer_identity_hash', 'canonical_account_id', 'source_increment_id', 'order_date', 'net_revenue'];
+        if (! empty($allOrderHashes)) {
+            $hashOrderRows = CommerceOrder::where('client_id', $clientId)
+                ->where('is_valid', true)
+                ->whereIn('customer_identity_hash', $allOrderHashes)
+                ->orderBy('order_date', 'asc')
+                ->get($orderCols);
+            foreach ($hashOrderRows as $or) {
+                $ordersById[$or->id] = $or;
+            }
+        }
+        if (! empty($canonicalIds)) {
+            $canonOrderRows = CommerceOrder::where('client_id', $clientId)
+                ->where('is_valid', true)
+                ->whereIn('canonical_account_id', $canonicalIds)
+                ->orderBy('order_date', 'asc')
+                ->get($orderCols);
+            foreach ($canonOrderRows as $or) {
+                $ordersById[$or->id] = $or;
+            }
+        }
+        $orders = collect(array_values($ordersById))
+            ->sortBy(fn ($o) => ($o->order_date?->format('Y-m-d H:i:s') ?? '') . ':' . str_pad((string) $o->id, 10, '0', STR_PAD_LEFT))
+            ->values();
 
         $byCanonical = $orders->whereNotNull('canonical_account_id')->groupBy('canonical_account_id');
         $byHash = $orders->groupBy('customer_identity_hash');

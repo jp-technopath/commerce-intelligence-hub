@@ -623,8 +623,39 @@ class Finding extends Model
      */
     public function hasObservedPostActionOrders(): bool
     {
-        return $this->outcome_status === FindingOutcomeStatus::OutcomeMeasured
-            && $this->outcomes()->where('observed_revenue', '>', 0)->exists();
+        if ($this->outcome_status !== FindingOutcomeStatus::OutcomeMeasured) {
+            return false;
+        }
+
+        if ($this->relationLoaded('outcomes')) {
+            return $this->outcomes->contains(fn ($o) => (float) ($o->observed_revenue ?? 0) > 0);
+        }
+
+        return $this->outcomes()->where('observed_revenue', '>', 0)->exists();
+    }
+
+    /**
+     * Distinguish unmeasured / missing-evidence outcomes (null) from true measured zero or positive revenue.
+     */
+    public function getMeasuredObservedPostActionRevenue(): ?float
+    {
+        if (! in_array($this->outcome_status, [FindingOutcomeStatus::OutcomeMeasured, FindingOutcomeStatus::NoOrdersObserved], true)) {
+            return null;
+        }
+
+        if ($this->relationLoaded('outcomes')) {
+            if ($this->outcomes->isEmpty()) {
+                return null;
+            }
+
+            return (float) ($this->outcomes->max('observed_revenue') ?? 0.00);
+        }
+
+        if (! $this->exists || ! $this->outcomes()->exists()) {
+            return null;
+        }
+
+        return (float) ($this->outcomes()->max('observed_revenue') ?? 0.00);
     }
 
     /**
@@ -632,6 +663,10 @@ class Finding extends Model
      */
     public function getObservedPostActionRevenue(): float
     {
+        if ($this->relationLoaded('outcomes')) {
+            return (float) ($this->outcomes->max('observed_revenue') ?? 0.00);
+        }
+
         return (float) ($this->outcomes()->max('observed_revenue') ?? 0.00);
     }
 
@@ -641,8 +676,39 @@ class Finding extends Model
      */
     public function hasModeledIncrementalLift(): bool
     {
-        return $this->outcome_status === FindingOutcomeStatus::OutcomeMeasured
-            && $this->outcomes()->where('actual_incremental_impact', '>', 0)->exists();
+        if ($this->outcome_status !== FindingOutcomeStatus::OutcomeMeasured) {
+            return false;
+        }
+
+        if ($this->relationLoaded('outcomes')) {
+            return $this->outcomes->contains(fn ($o) => (float) ($o->actual_incremental_impact ?? 0) > 0);
+        }
+
+        return $this->outcomes()->where('actual_incremental_impact', '>', 0)->exists();
+    }
+
+    /**
+     * Distinguish unmeasured / missing-evidence incremental lift (null) from measured zero or positive lift.
+     */
+    public function getMeasuredModeledIncrementalLift(): ?float
+    {
+        if (! in_array($this->outcome_status, [FindingOutcomeStatus::OutcomeMeasured, FindingOutcomeStatus::NoOrdersObserved], true)) {
+            return null;
+        }
+
+        if ($this->relationLoaded('outcomes')) {
+            if ($this->outcomes->isEmpty()) {
+                return null;
+            }
+
+            return (float) ($this->outcomes->max('actual_incremental_impact') ?? 0.00);
+        }
+
+        if (! $this->exists || ! $this->outcomes()->exists()) {
+            return null;
+        }
+
+        return (float) ($this->outcomes()->max('actual_incremental_impact') ?? 0.00);
     }
 
     /**
@@ -650,6 +716,10 @@ class Finding extends Model
      */
     public function getModeledIncrementalLift(): float
     {
+        if ($this->relationLoaded('outcomes')) {
+            return (float) ($this->outcomes->max('actual_incremental_impact') ?? 0.00);
+        }
+
         return (float) ($this->outcomes()->max('actual_incremental_impact') ?? 0.00);
     }
 
@@ -660,14 +730,24 @@ class Finding extends Model
      */
     public function hasCausallyVerifiedRecovery(): bool
     {
-        return $this->outcome_status === FindingOutcomeStatus::OutcomeMeasured
-            && $this->outcomes()
-                ->where('actual_incremental_impact', '>', 0)
-                ->where(function ($q) {
-                    $q->where('attribution_method', 'causal_holdout')
-                      ->orWhereNotNull('verified_at');
-                })
-                ->exists();
+        if ($this->outcome_status !== FindingOutcomeStatus::OutcomeMeasured) {
+            return false;
+        }
+
+        if ($this->relationLoaded('outcomes')) {
+            return $this->outcomes->contains(function ($o) {
+                return (float) ($o->actual_incremental_impact ?? 0) > 0
+                    && (($o->attribution_method ?? null) === 'causal_holdout' || $o->verified_at !== null);
+            });
+        }
+
+        return $this->outcomes()
+            ->where('actual_incremental_impact', '>', 0)
+            ->where(function ($q) {
+                $q->where('attribution_method', 'causal_holdout')
+                  ->orWhereNotNull('verified_at');
+            })
+            ->exists();
     }
 
     /**

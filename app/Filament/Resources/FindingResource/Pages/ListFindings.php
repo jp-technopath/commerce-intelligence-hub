@@ -9,14 +9,20 @@ use App\Filament\Widgets\BusinessInitiativesOverviewWidget;
 use App\Jobs\Intelligence\GenerateAIAnalysis;
 use App\Models\Client;
 use App\Models\Finding;
+use App\Services\Intelligence\CanonicalCustomerIdentityDisplayService;
 use App\Services\Intelligence\ChangeDetectionEngine;
+use App\Services\Intelligence\FindingDashboardCacheService;
 use App\Services\Intelligence\FindingTypeRegistry;
 use Filament\Actions;
 use Filament\Forms;
 use Filament\Notifications\Notification;
 use Filament\Resources\Components\Tab;
 use Filament\Resources\Pages\ListRecords;
+use Illuminate\Contracts\Pagination\CursorPaginator;
+use Illuminate\Contracts\Pagination\Paginator;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
+use Illuminate\Support\Facades\DB;
 use Livewire\Attributes\On;
 use Livewire\Attributes\Url;
 
@@ -29,6 +35,14 @@ class ListFindings extends ListRecords
 
     #[Url]
     public ?string $selectedPillar = null;
+
+    /**
+     * Request-scoped memoization for null-pillar ID classification so getTabs() and getTableQuery()
+     * do not repeat Eloquent queries within the same Livewire request.
+     *
+     * @var array<string, array{by_pillar: array<string, array<int, int>>, unclassified: array<int, int>}>
+     */
+    protected array $memoizedNullPillarMaps = [];
 
     public function mount(): void
     {
@@ -88,7 +102,12 @@ class ListFindings extends ListRecords
     #[On('finding-client-filter-changed')]
     public function handleClientFilterChanged(?int $selectedClientId = null): void
     {
+        if ($this->selectedClientId === $selectedClientId) {
+            return;
+        }
+
         $this->selectedClientId = $selectedClientId;
+        $this->memoizedNullPillarMaps = [];
 
         if ($selectedClientId) {
             $this->tableFilters['client_id']['value'] = $selectedClientId;
@@ -102,6 +121,10 @@ class ListFindings extends ListRecords
     #[On('finding-pillar-filter-changed')]
     public function handlePillarFilterChanged(?string $selectedPillar = null): void
     {
+        if ($this->selectedPillar === $selectedPillar) {
+            return;
+        }
+
         $this->selectedPillar = $selectedPillar;
 
         if ($this->selectedPillar === FindingPillar::TechnicalHealth->value) {
@@ -115,7 +138,10 @@ class ListFindings extends ListRecords
         $this->resetPage();
     }
 
-    #[On('finding-filter-changed')]
+    /**
+     * Retained for programmatic callers; attribute listener removed so widget filter changes
+     * do not fire duplicate Livewire table re-renders.
+     */
     public function handleFindingFilterChanged(?int $selectedClientId = null, ?string $selectedPillar = null): void
     {
         $this->handleClientFilterChanged($selectedClientId);
@@ -167,53 +193,185 @@ class ListFindings extends ListRecords
     }
 
     /**
-     * Resolve IDs of findings whose stored `finding_pillar` is NULL but whose
-     * authoritative classification via FindingTypeRegistry maps to $targetPillar.
-     *
-     * @return array<int, int>
+     * Batch-preload identity displays once for the currently visible table page
+     * so Title, Tooltip, and Description formatters incur zero per-row SQL queries.
      */
-    protected function resolveNullPillarIdsForPillar(string $targetPillar): array
+    public function getTableRecords(): EloquentCollection | Paginator | CursorPaginator
     {
-        $nullFindings = static::getResource()::getEloquentQuery()
+        $records = parent::getTableRecords();
+        $items = $records instanceof Paginator || $records instanceof CursorPaginator
+            ? $records->getCollection()
+            : $records;
+
+        if ($items->isNotEmpty()) {
+            \App\Support\CommerceCurrency::preloadForClients(
+                $items->pluck('client_id')->filter()->unique()->all()
+            );
+            app(CanonicalCustomerIdentityDisplayService::class)
+                ->preloadForFindings($items, auth()->user(), enforceAuth: true);
+        }
+
+        return $records;
+    }
+
+    /**
+     * Classify findings whose stored `finding_pillar` is NULL once per client filter in a
+     * lightweight column-only query (no eager-loaded Eloquent relations).
+     *
+     * @return array{by_pillar: array<string, array<int, int>>, unclassified: array<int, int>}
+     */
+    protected function resolveNullPillarClassificationMap(): array
+    {
+        $cacheKey = (string) ($this->selectedClientId ?? 'all');
+        if (isset($this->memoizedNullPillarMaps[$cacheKey])) {
+            return $this->memoizedNullPillarMaps[$cacheKey];
+        }
+
+        // Reuse getEloquentQuery authorization/client scope without eager-loading relations
+        $nullRows = static::getResource()::getEloquentQuery()
+            ->setEagerLoads([])
             ->when($this->selectedClientId, fn ($q) => $q->where('client_id', $this->selectedClientId))
             ->whereNull('finding_pillar')
-            ->get();
+            ->get(['id', 'client_id', 'finding_type', 'finding_category', 'source_type', 'source_id', 'status']);
 
-        return $nullFindings
-            ->filter(fn (Finding $f) => FindingTypeRegistry::classify($f)['pillar_value'] === $targetPillar)
-            ->pluck('id')
-            ->all();
+        $byPillar = [];
+        $unclassified = [];
+
+        foreach ($nullRows as $row) {
+            $classification = FindingTypeRegistry::classify($row);
+            if (! empty($classification['requires_classification'])) {
+                $unclassified[] = (int) $row->id;
+            }
+            $pillarVal = $classification['pillar_value'] ?? null;
+            if ($pillarVal !== null) {
+                $byPillar[$pillarVal][] = (int) $row->id;
+            }
+        }
+
+        return $this->memoizedNullPillarMaps[$cacheKey] = [
+            'by_pillar'    => $byPillar,
+            'unclassified' => $unclassified,
+        ];
+    }
+
+    protected function resolveNullPillarIdsForPillar(string $targetPillar): array
+    {
+        return $this->resolveNullPillarClassificationMap()['by_pillar'][$targetPillar] ?? [];
     }
 
     protected function resolveUnclassifiedNullPillarIds(): array
     {
-        $nullFindings = static::getResource()::getEloquentQuery()
-            ->when($this->selectedClientId, fn ($q) => $q->where('client_id', $this->selectedClientId))
-            ->whereNull('finding_pillar')
-            ->get();
-
-        return $nullFindings
-            ->filter(fn (Finding $f) => ! empty(FindingTypeRegistry::classify($f)['requires_classification']))
-            ->pluck('id')
-            ->all();
+        return $this->resolveNullPillarClassificationMap()['unclassified'];
     }
 
     public function getTabs(): array
     {
-        $baseBadgeQuery = fn () => static::getResource()::getEloquentQuery()
-            ->when($this->selectedClientId, fn ($q) => $q->where('client_id', $this->selectedClientId));
+        $closedStatuses = [
+            FindingStatus::Resolved->value,
+            FindingStatus::Dismissed->value,
+            FindingStatus::Ignored->value,
+        ];
 
-        $techNullIds = $this->resolveNullPillarIdsForPillar(FindingPillar::TechnicalHealth->value);
-        $unclassifiedIds = $this->resolveUnclassifiedNullPillarIds();
+        $computeTabSummary = function () use ($closedStatuses): array {
+            $nullMap = $this->resolveNullPillarClassificationMap();
+            $techNullIds = $nullMap['by_pillar'][FindingPillar::TechnicalHealth->value] ?? [];
+            $unclassifiedIds = $nullMap['unclassified'];
 
-        $applyNonTechFilter = function (Builder $query) use ($techNullIds, $unclassifiedIds): Builder {
+            $excludedFromInitiatives = array_values(array_unique(array_merge($techNullIds, $unclassifiedIds)));
+            $excludedLookup = array_flip($excludedFromInitiatives);
+            $techNullLookup = array_flip($techNullIds);
+            $unclassifiedLookup = array_flip($unclassifiedIds);
+
+            $initiativesOpen = 0;
+            $allCommercialOpen = 0;
+            $techOpen = 0;
+            $unclassifiedOpen = 0;
+            $archivedCount = 0;
+
+            $groupedCounts = static::getResource()::getEloquentQuery()
+                ->setEagerLoads([])
+                ->when($this->selectedClientId, fn ($q) => $q->where('client_id', $this->selectedClientId))
+                ->whereNotNull('finding_pillar')
+                ->selectRaw('finding_pillar, status, COUNT(*) as cnt')
+                ->groupBy('finding_pillar', 'status')
+                ->get();
+
+            foreach ($groupedCounts as $row) {
+                $status = (string) ($row->status instanceof FindingStatus ? $row->status->value : $row->status);
+                $pillar = (string) ($row->finding_pillar instanceof FindingPillar ? $row->finding_pillar->value : $row->finding_pillar);
+                $cnt = (int) $row->cnt;
+
+                if (in_array($status, $closedStatuses, true)) {
+                    $archivedCount += $cnt;
+                    continue;
+                }
+
+                $allCommercialOpen += $cnt;
+                if ($pillar === FindingPillar::TechnicalHealth->value) {
+                    $techOpen += $cnt;
+                } else {
+                    $initiativesOpen += $cnt;
+                }
+            }
+
+            if (! empty($techNullIds) || ! empty($unclassifiedIds) || ! empty($nullMap['by_pillar'])) {
+                $nullStatuses = static::getResource()::getEloquentQuery()
+                    ->setEagerLoads([])
+                    ->when($this->selectedClientId, fn ($q) => $q->where('client_id', $this->selectedClientId))
+                    ->whereNull('finding_pillar')
+                    ->get(['id', 'status']);
+
+                foreach ($nullStatuses as $row) {
+                    $id = (int) $row->id;
+                    $status = (string) ($row->status instanceof FindingStatus ? $row->status->value : $row->status);
+                    if (in_array($status, $closedStatuses, true)) {
+                        $archivedCount++;
+                        continue;
+                    }
+                    $allCommercialOpen++;
+                    if (isset($techNullLookup[$id])) {
+                        $techOpen++;
+                    }
+                    if (isset($unclassifiedLookup[$id])) {
+                        $unclassifiedOpen++;
+                    }
+                    if (! isset($excludedLookup[$id])) {
+                        $initiativesOpen++;
+                    }
+                }
+            }
+
+            return [
+                'initiatives_open'          => $initiativesOpen,
+                'all_commercial_open'       => $allCommercialOpen,
+                'tech_open'                 => $techOpen,
+                'unclassified_open'         => $unclassifiedOpen,
+                'archived_count'            => $archivedCount,
+                'excluded_from_initiatives' => $excludedFromInitiatives,
+                'tech_null_ids'             => $techNullIds,
+            ];
+        };
+
+        $actor = auth()->user();
+        $tabSummary = $actor instanceof \App\Models\User
+            ? app(FindingDashboardCacheService::class)->getListTabsSummary($this->selectedClientId, $actor, $computeTabSummary)
+            : $computeTabSummary();
+
+        $initiativesOpen = $tabSummary['initiatives_open'];
+        $allCommercialOpen = $tabSummary['all_commercial_open'];
+        $techOpen = $tabSummary['tech_open'];
+        $unclassifiedOpen = $tabSummary['unclassified_open'];
+        $archivedCount = $tabSummary['archived_count'];
+        $excludedFromInitiatives = $tabSummary['excluded_from_initiatives'];
+        $techNullIds = $tabSummary['tech_null_ids'];
+
+        $applyNonTechFilter = function (Builder $query) use ($excludedFromInitiatives): Builder {
             $query->where(function (Builder $q) {
                 $q->whereNull('finding_pillar')
                     ->orWhere('finding_pillar', '!=', FindingPillar::TechnicalHealth->value);
             });
-            $excludedIds = array_values(array_unique(array_merge($techNullIds, $unclassifiedIds)));
-            if (! empty($excludedIds)) {
-                $query->whereNotIn('id', $excludedIds);
+            if (! empty($excludedFromInitiatives)) {
+                $query->whereNotIn('id', $excludedFromInitiatives);
             }
             return $query;
         };
@@ -230,55 +388,40 @@ class ListFindings extends ListRecords
         $tabs = [
             'initiatives' => Tab::make('Strategic Initiatives')
                 ->icon('heroicon-m-briefcase')
-                ->badge($applyNonTechFilter($baseBadgeQuery())
-                    ->whereNotIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value])
-                    ->count())
+                ->badge($initiativesOpen)
                 ->badgeColor('primary')
                 ->modifyQueryUsing(fn (Builder $query) => $applyNonTechFilter($query)
-                    ->whereNotIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value])),
+                    ->whereNotIn('status', $closedStatuses)),
 
             'all_commercial' => Tab::make('All Commercial & Operational')
                 ->icon('heroicon-m-chart-bar')
-                ->badge($baseBadgeQuery()
-                    ->whereNotIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value])
-                    ->count())
+                ->badge($allCommercialOpen)
                 ->badgeColor('gray')
-                ->modifyQueryUsing(fn (Builder $query) => $query->whereNotIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value])),
+                ->modifyQueryUsing(fn (Builder $query) => $query->whereNotIn('status', $closedStatuses)),
 
             'technical_health' => Tab::make('Technical & Data Health')
                 ->icon('heroicon-m-wrench-screwdriver')
-                ->badge($applyTechFilter($baseBadgeQuery())
-                    ->whereNotIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value])
-                    ->count())
+                ->badge($techOpen)
                 ->badgeColor('gray')
                 ->modifyQueryUsing(fn (Builder $query) => $applyTechFilter($query)
-                    ->whereNotIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value])),
+                    ->whereNotIn('status', $closedStatuses)),
         ];
 
-        $unclassifiedOpenCount = empty($unclassifiedIds)
-            ? 0
-            : $baseBadgeQuery()
-                ->whereIn('id', $unclassifiedIds)
-                ->whereNotIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value])
-                ->count();
-
-        if ($unclassifiedOpenCount > 0) {
+        if ($unclassifiedOpen > 0) {
             $tabs['classification_review'] = Tab::make('Classification Review')
                 ->icon('heroicon-m-exclamation-triangle')
-                ->badge($unclassifiedOpenCount)
+                ->badge($unclassifiedOpen)
                 ->badgeColor('warning')
                 ->modifyQueryUsing(fn (Builder $query) => $query
                     ->whereIn('id', $unclassifiedIds)
-                    ->whereNotIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value]));
+                    ->whereNotIn('status', $closedStatuses));
         }
 
         $tabs['archived'] = Tab::make('Resolved / Dismissed')
             ->icon('heroicon-m-archive-box')
-            ->badge($baseBadgeQuery()
-                ->whereIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value])
-                ->count())
+            ->badge($archivedCount)
             ->badgeColor('gray')
-            ->modifyQueryUsing(fn (Builder $query) => $query->whereIn('status', [FindingStatus::Resolved->value, FindingStatus::Dismissed->value, FindingStatus::Ignored->value]));
+            ->modifyQueryUsing(fn (Builder $query) => $query->whereIn('status', $closedStatuses));
 
         return $tabs;
     }

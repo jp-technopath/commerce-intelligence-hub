@@ -3,12 +3,20 @@
     $selectedInitiative = $this->selectedInitiative;
     $auditFinding = $this->auditFinding;
 
-    // Portfolio Totals (Strictly Deduplicated & Authoritative)
-    $allItems = $initiatives->flatMap(fn($i) => $i['accounts']);
-    $distinctFlaggedItems = $allItems
-        ->filter(fn($a) => !empty($a['is_provisional']) || !empty($a['is_outdated']) || !empty($a['requires_revalidation']) || ($a['contact_status'] ?? '') === 'requires_review')
-        ->unique(fn($a) => !empty($a['account_identity_hash']) ? ('acc_' . $a['account_identity_hash']) : ('finding_' . $a['finding_id']))
-        ->values();
+    // Portfolio Totals (Strictly Deduplicated & Authoritative, non-PII summary-compatible)
+    $flaggedCollections = $initiatives->flatMap(function ($i) {
+        if (isset($i['flagged_entities']) && is_array($i['flagged_entities'])) {
+            return $i['flagged_entities'];
+        }
+        return collect($i['accounts'] ?? [])
+            ->filter(fn($a) => !empty($a['is_provisional']) || !empty($a['is_outdated']) || !empty($a['requires_revalidation']) || ($a['contact_status'] ?? '') === 'requires_review')
+            ->map(fn($a) => [
+                'dedupe_key' => !empty($a['account_identity_hash']) ? ('acc_' . $a['account_identity_hash']) : ('finding_' . $a['finding_id']),
+                'is_account_opportunity' => (bool) ($a['is_account_opportunity'] ?? false),
+            ])
+            ->all();
+    });
+    $distinctFlaggedItems = $flaggedCollections->unique('dedupe_key')->values();
 
     $manualVerificationCount = $distinctFlaggedItems->count();
     $manualVerificationAccounts = $distinctFlaggedItems->where('is_account_opportunity', true)->count();
@@ -44,9 +52,11 @@
     $totalNoOrdersMeasured = $initiatives->sum(fn($i) => $i['measured_outcome_summary']['no_orders_count'] ?? 0);
     $showPortfolioOutcomes = $totalMeasuredCount > 0 || $totalInObservation > 0 || $totalNoOrdersMeasured > 0;
     $defaultWindowDays = (int) config('intelligence.outcome_measurement.window_days', 30);
-    $activeObsWindows = $allItems
-        ->filter(fn($a) => ($a['outcome_status'] ?? '') === 'awaiting_results')
-        ->map(fn($a) => $a['outcome_presentation']['window_days'] ?? null)
+    $activeObsWindows = $initiatives
+        ->flatMap(fn($i) => $i['active_observation_windows'] ?? collect($i['accounts'] ?? [])
+            ->filter(fn($a) => ($a['outcome_status'] ?? '') === 'awaiting_results')
+            ->map(fn($a) => $a['outcome_presentation']['window_days'] ?? null)
+            ->all())
         ->filter()
         ->unique()
         ->values();
@@ -382,11 +392,12 @@
                     </div>
                 </div>
 
-                {{-- Compact, Scannable Account Opportunity List with Expandable Detailed Views --}}
+                {{-- Compact, Scannable Paginated Account Opportunity List with On-Demand Detailed Views --}}
                 <div class="p-6 overflow-y-auto space-y-3">
-                    @foreach (collect($selectedInitiative['accounts'])->sortByDesc(fn($a) => $a['finding_id'] === 214 ? 2 : ($a['finding_id'] === 213 ? 1 : 0)) as $acc)
+                    @foreach ($selectedInitiative['accounts'] as $acc)
+                        @php $isExpanded = in_array($acc['finding_id'], $this->expandedFindingIds, true); @endphp
                         @if (!empty($acc['is_account_opportunity']))
-                            <div x-data="{ expanded: {{ $acc['finding_id'] === 214 ? 'true' : 'false' }} }" class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl shadow-sm hover:border-gray-300 dark:hover:border-gray-700 transition overflow-hidden">
+                            <div wire:key="drill-finding-{{ $acc['finding_id'] }}" class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl shadow-sm hover:border-gray-300 dark:hover:border-gray-700 transition overflow-hidden">
                             {{-- Default Scannable View --}}
                             <div class="p-4 space-y-3">
                                 {{-- Top Row: Identity, Opportunity Type, Status & Actions --}}
@@ -457,6 +468,12 @@
                                                 </a>
                                             @endif
                                         </div>
+
+                                        @if (count($acc['historical_contacts'] ?? []) > 1)
+                                            <div class="text-[11px] text-amber-700 dark:text-amber-300 pt-0.5">
+                                                Historical contacts: {{ collect($acc['historical_contacts'])->map(fn($hc) => ($hc['customer_name'] ?? 'Unnamed') . (!empty($hc['customer_email']) ? ' (' . $hc['customer_email'] . ')' : ''))->implode(' · ') }}
+                                            </div>
+                                        @endif
 
                                         @if (!empty($acc['missing_attributes_note']))
                                             <div class="text-[11px] text-amber-700 dark:text-amber-300/90 pt-0.5">
@@ -584,18 +601,19 @@
 
                                         <button
                                             type="button"
-                                            @click="expanded = !expanded"
+                                            wire:click="toggleExpandFinding({{ $acc['finding_id'] }})"
                                             class="inline-flex items-center gap-1 text-[11px] font-medium text-primary-600 dark:text-primary-400 hover:underline px-1.5 py-0.5 rounded hover:bg-primary-50 dark:hover:bg-primary-950/40"
                                         >
-                                            <span x-text="expanded ? 'Hide Details' : 'Methodology & Details'"></span>
-                                            <x-heroicon-m-chevron-down class="w-3.5 h-3.5 transition-transform duration-150" ::class="{ 'rotate-180': expanded }" />
+                                            <span>{{ $isExpanded ? 'Hide Details' : 'Methodology & Details' }}</span>
+                                            <x-heroicon-m-chevron-down class="w-3.5 h-3.5 transition-transform duration-150 {{ $isExpanded ? 'rotate-180' : '' }}" />
                                         </button>
                                     </div>
                                 </div>
                             </div>
 
-                            {{-- Expandable Drawer: Methodology, Financial Definitions, Contact Verification, Audit Facts --}}
-                            <div x-show="expanded" x-cloak class="border-t border-gray-200 dark:border-gray-800 bg-gray-50/80 dark:bg-gray-800/40 p-4 space-y-3 text-xs">
+                            {{-- Expandable Drawer: Methodology, Financial Definitions, Contact Verification, Audit Facts (Loaded On Demand) --}}
+                            @if ($isExpanded && !empty($acc['expandable_details']))
+                            <div class="border-t border-gray-200 dark:border-gray-800 bg-gray-50/80 dark:bg-gray-800/40 p-4 space-y-3 text-xs">
                                 @php
                                     $details = $acc['expandable_details'] ?? [];
                                 @endphp
@@ -744,10 +762,11 @@
                                     </div>
                                 </div>
                             </div>
+                            @endif
                         </div>
                         @else
                             {{-- Operational / Diagnostic Finding View --}}
-                            <div x-data="{ expanded: false }" class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl shadow-sm hover:border-gray-300 dark:hover:border-gray-700 transition overflow-hidden">
+                            <div wire:key="drill-op-finding-{{ $acc['finding_id'] }}" class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl shadow-sm hover:border-gray-300 dark:hover:border-gray-700 transition overflow-hidden">
                                 <div class="p-4 space-y-3">
                                     {{-- Top Row: Title, Scope, Team, Freshness & Status/Actions --}}
                                     <div class="flex items-start justify-between gap-3">
@@ -899,17 +918,18 @@
                                         </div>
                                         <button
                                             type="button"
-                                            @click="expanded = !expanded"
+                                            wire:click="toggleExpandFinding({{ $acc['finding_id'] }})"
                                             class="inline-flex items-center gap-1 text-[11px] font-medium text-primary-600 dark:text-primary-400 hover:underline px-1.5 py-0.5 rounded hover:bg-primary-50 dark:hover:bg-primary-950/40"
                                         >
-                                            <span x-text="expanded ? 'Hide Diagnostic Details' : 'View Diagnostic Evidence'"></span>
-                                            <x-heroicon-m-chevron-down class="w-3.5 h-3.5 transition-transform duration-150" ::class="{ 'rotate-180': expanded }" />
+                                            <span>{{ $isExpanded ? 'Hide Diagnostic Details' : 'View Diagnostic Evidence' }}</span>
+                                            <x-heroicon-m-chevron-down class="w-3.5 h-3.5 transition-transform duration-150 {{ $isExpanded ? 'rotate-180' : '' }}" />
                                         </button>
                                     </div>
                                 </div>
 
-                                {{-- Expandable Drawer: Diagnostic Evidence & Audit Trail --}}
-                                <div x-show="expanded" x-cloak class="border-t border-gray-200 dark:border-gray-800 bg-gray-50/80 dark:bg-gray-800/40 p-4 space-y-3 text-xs">
+                                {{-- Expandable Drawer: Diagnostic Evidence & Audit Trail (Loaded On Demand) --}}
+                                @if ($isExpanded && !empty($acc['expandable_details']))
+                                <div class="border-t border-gray-200 dark:border-gray-800 bg-gray-50/80 dark:bg-gray-800/40 p-4 space-y-3 text-xs">
                                     @php $details = $acc['expandable_details'] ?? []; @endphp
                                     <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                                         <div class="space-y-1.5 bg-white dark:bg-gray-900 p-3 rounded-lg border border-gray-200/80 dark:border-gray-700/80">
@@ -958,13 +978,43 @@
                                         </div>
                                     </div>
                                 </div>
+                                @endif
                             </div>
                         @endif
                     @endforeach
                 </div>
 
-                {{-- Modal Footer --}}
-                <div class="p-4 bg-gray-50 dark:bg-gray-800/40 border-t border-gray-200 dark:border-gray-800 flex justify-end">
+                {{-- Modal Footer with Paginated Drill-Down Controls --}}
+                @php $pagination = $selectedInitiative['pagination'] ?? null; @endphp
+                <div class="p-4 bg-gray-50 dark:bg-gray-800/40 border-t border-gray-200 dark:border-gray-800 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-400">
+                        @if ($pagination && ($pagination['total_pages'] ?? 1) > 1)
+                            <span>
+                                Showing <strong>{{ $pagination['from'] }}&ndash;{{ $pagination['to'] }}</strong> of <strong>{{ $pagination['total_items'] }}</strong>
+                                &middot; Page {{ $pagination['current_page'] }} of {{ $pagination['total_pages'] }}
+                            </span>
+                            <div class="inline-flex items-center gap-1 ml-2">
+                                <button
+                                    type="button"
+                                    wire:click="prevDrillDownPage"
+                                    @if(($pagination['current_page'] ?? 1) <= 1) disabled @endif
+                                    class="px-2.5 py-1 text-xs font-medium rounded-md border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                                >
+                                    Previous
+                                </button>
+                                <button
+                                    type="button"
+                                    wire:click="nextDrillDownPage"
+                                    @if(($pagination['current_page'] ?? 1) >= ($pagination['total_pages'] ?? 1)) disabled @endif
+                                    class="px-2.5 py-1 text-xs font-medium rounded-md border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                                >
+                                    Next
+                                </button>
+                            </div>
+                        @elseif ($pagination)
+                            <span>Showing {{ $pagination['total_items'] }} {{ \Illuminate\Support\Str::plural('item', $pagination['total_items']) }}</span>
+                        @endif
+                    </div>
                     <button
                         type="button"
                         wire:click="closeDrillDown"

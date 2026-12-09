@@ -26,15 +26,73 @@ use Illuminate\Support\Facades\Auth;
 class CanonicalCustomerIdentityDisplayService
 {
     /**
-     * Request/worker scoped cache keyed by "clientId:hashOrCanKey".
+     * Request/job-scoped cache keyed by "clientId:hash".
      *
      * @var array<string, array<string, mixed>>
      */
-    protected static array $hashCache = [];
+    protected array $hashCache = [];
+
+    /**
+     * Request/job-scoped cache keyed by finding ID & currency/hash context.
+     * Always re-checked after authorization.
+     *
+     * @var array<string, array<string, mixed>>
+     */
+    protected array $findingCache = [];
+
+    public function flushCache(): void
+    {
+        $this->hashCache = [];
+        $this->findingCache = [];
+    }
 
     public static function clearCache(): void
     {
-        self::$hashCache = [];
+        if (app()->bound(self::class)) {
+            app(self::class)->flushCache();
+        }
+    }
+
+    protected function buildFindingCacheKey(Finding $finding): ?string
+    {
+        if (! $finding->id) {
+            return null;
+        }
+
+        $ev = is_array($finding->evidence_json) ? $finding->evidence_json : [];
+        $meta = is_array($finding->metadata_json) ? $finding->metadata_json : [];
+        $canId = (string) ($ev['canonical_account_id'] ?? ($meta['canonical_account_id'] ?? ''));
+        $hash = (string) ($finding->account_identity_hash ?? '');
+        $ts = $finding->updated_at?->getTimestamp() ?? 0;
+
+        return "{$finding->client_id}:{$finding->id}:{$hash}:{$canId}:{$ts}";
+    }
+
+    /**
+     * Batch-preload identity display payloads across multiple clients for a mixed collection of findings.
+     *
+     * @param  Collection<int, Finding>  $findings
+     */
+    public function preloadForFindings(Collection $findings, ?User $actor = null, bool $enforceAuth = true): void
+    {
+        $accountFindings = $findings->filter(function ($finding) {
+            if (! $finding instanceof Finding || ! $finding->client_id) {
+                return false;
+            }
+            $ev = is_array($finding->evidence_json) ? $finding->evidence_json : [];
+            $meta = is_array($finding->metadata_json) ? $finding->metadata_json : [];
+            return ! empty($finding->account_identity_hash)
+                || ! empty($ev['canonical_account_id'])
+                || ! empty($meta['canonical_account_id']);
+        });
+
+        if ($accountFindings->isEmpty()) {
+            return;
+        }
+
+        foreach ($accountFindings->groupBy('client_id') as $clientId => $group) {
+            $this->resolveBatchForFindings((int) $clientId, $group, $actor, $enforceAuth);
+        }
     }
 
     /**
@@ -121,6 +179,11 @@ class CanonicalCustomerIdentityDisplayService
             $this->assertAuthorized($clientId, $finding, $actor);
         }
 
+        $cacheKey = $this->buildFindingCacheKey($finding);
+        if ($cacheKey !== null && isset($this->findingCache[$cacheKey])) {
+            return $this->findingCache[$cacheKey];
+        }
+
         $resolved = $this->resolveBatchForFindings($clientId, collect([$finding]), $actor, $enforceAuth);
 
         if ($finding->id && isset($resolved[$finding->id])) {
@@ -161,8 +224,8 @@ class CanonicalCustomerIdentityDisplayService
         }
 
         $cacheKey = "{$clientId}:{$customerIdentityHash}";
-        if (isset(self::$hashCache[$cacheKey])) {
-            return self::$hashCache[$cacheKey];
+        if (isset($this->hashCache[$cacheKey])) {
+            return $this->hashCache[$cacheKey];
         }
 
         $synthetic = new Finding();
@@ -177,7 +240,7 @@ class CanonicalCustomerIdentityDisplayService
         $batch = $this->resolveBatchForFindings($clientId, collect([$synthetic]), $actor, false);
         $result = ! empty($batch) ? reset($batch) : CustomerPurchaseAnalysisService::formatCustomerDisplay($customerIdentityHash);
 
-        return self::$hashCache[$cacheKey] = $result;
+        return $this->hashCache[$cacheKey] = $result;
     }
 
     /**
@@ -202,9 +265,8 @@ class CanonicalCustomerIdentityDisplayService
         }
 
         $user = $actor ?? Auth::user();
-        $prepared = [];
-        $initialHashes = [];
-        $initialCanonicals = [];
+        $results = [];
+        $uncached = [];
 
         foreach ($findings as $idx => $finding) {
             if ((int) $finding->client_id !== $clientId) {
@@ -213,6 +275,28 @@ class CanonicalCustomerIdentityDisplayService
             if ($enforceAuth && $user && ! VisibilityService::canViewRecord($user, $finding)) {
                 throw new AuthorizationException("User is not authorized to view finding #{$finding->id}.");
             }
+
+            $key = $finding->id ?? "idx_{$idx}";
+            $cacheKey = $this->buildFindingCacheKey($finding);
+            if ($cacheKey !== null && isset($this->findingCache[$cacheKey])) {
+                $results[$key] = $this->findingCache[$cacheKey];
+                continue;
+            }
+
+            $uncached[] = ['idx' => $idx, 'key' => $key, 'finding' => $finding, 'cacheKey' => $cacheKey];
+        }
+
+        if (empty($uncached)) {
+            return $results;
+        }
+
+        $prepared = [];
+        $initialHashes = [];
+        $initialCanonicals = [];
+
+        foreach ($uncached as $entry) {
+            $finding = $entry['finding'];
+            $key = $entry['key'];
 
             $ev = is_array($finding->evidence_json) ? $finding->evidence_json : (json_decode($finding->evidence_json ?? '[]', true) ?: []);
             $meta = is_array($finding->metadata_json) ? $finding->metadata_json : (json_decode($finding->metadata_json ?? '[]', true) ?: []);
@@ -242,9 +326,9 @@ class CanonicalCustomerIdentityDisplayService
                 $initialCanonicals[] = (string) $canId;
             }
 
-            $key = $finding->id ?? "idx_{$idx}";
             $prepared[$key] = [
                 'finding'     => $finding,
+                'cacheKey'    => $entry['cacheKey'],
                 'evidence'    => $ev,
                 'metadata'    => $meta,
                 'primaryHash' => $primaryHash ? (string) $primaryHash : null,
@@ -308,85 +392,90 @@ class CanonicalCustomerIdentityDisplayService
         }
         $allHashes = array_values(array_unique($initialHashes));
 
-        // 2. Batch-load Purchase Facts by canonical_account_id AND customer_identity_hash within client_id
+        // 2. Batch-load Purchase Facts via separate indexed queries (avoiding OR predicates) strictly within client_id
         $factsByCanonical = collect();
         $factsByHash = collect();
-        if (! empty($initialCanonicals) || ! empty($allHashes)) {
-            $facts = CommerceCustomerPurchaseFact::where('client_id', $clientId)
-                ->where(function ($q) use ($initialCanonicals, $allHashes) {
-                    $has = false;
-                    if (! empty($initialCanonicals)) {
-                        $q->whereIn('canonical_account_id', $initialCanonicals);
-                        $has = true;
-                    }
-                    if (! empty($allHashes)) {
-                        $method = $has ? 'orWhereIn' : 'whereIn';
-                        $q->{$method}('customer_identity_hash', $allHashes);
-                    }
-                })
+        $factsById = [];
+        if (! empty($initialCanonicals)) {
+            $factsCanon = CommerceCustomerPurchaseFact::where('client_id', $clientId)
+                ->whereIn('canonical_account_id', $initialCanonicals)
                 ->get();
-
-            foreach ($facts as $fact) {
-                if (! empty($fact->canonical_account_id)) {
-                    $factsByCanonical->put((string) $fact->canonical_account_id, $fact);
-                }
-                if (! empty($fact->customer_identity_hash)) {
-                    $factsByHash->put((string) $fact->customer_identity_hash, $fact);
-                    $allHashes[] = (string) $fact->customer_identity_hash;
-                }
+            foreach ($factsCanon as $fact) {
+                $factsById[$fact->id] = $fact;
+            }
+        }
+        if (! empty($allHashes)) {
+            $factsHash = CommerceCustomerPurchaseFact::where('client_id', $clientId)
+                ->whereIn('customer_identity_hash', $allHashes)
+                ->get();
+            foreach ($factsHash as $fact) {
+                $factsById[$fact->id] = $fact;
+            }
+        }
+        foreach ($factsById as $fact) {
+            if (! empty($fact->canonical_account_id)) {
+                $factsByCanonical->put((string) $fact->canonical_account_id, $fact);
+            }
+            if (! empty($fact->customer_identity_hash)) {
+                $factsByHash->put((string) $fact->customer_identity_hash, $fact);
+                $allHashes[] = (string) $fact->customer_identity_hash;
             }
         }
         $allHashes = array_values(array_unique($allHashes));
 
-        // 3. Batch-load valid CommerceOrders sorted newest-first strictly within client_id
+        // 3. Batch-load valid CommerceOrders via separate indexed IN queries (eliminating OR full-table scan)
         $ordersByCanonical = [];
         $ordersByHash = [];
-        if (! empty($initialCanonicals) || ! empty($allHashes)) {
-            $orders = CommerceOrder::where('client_id', $clientId)
+        $orderSelectColumns = [
+            'id',
+            'source_order_id',
+            'source_increment_id',
+            'registered_customer_id',
+            'customer_email',
+            'customer_name',
+            'company_name',
+            'order_status',
+            'order_date',
+            'net_revenue',
+            'currency',
+            'canonical_account_id',
+            'customer_identity_hash',
+        ];
+        $dedupedOrders = [];
+        if (! empty($initialCanonicals)) {
+            $ordersCanon = CommerceOrder::where('client_id', $clientId)
                 ->where('is_valid', true)
-                ->where(function ($q) use ($initialCanonicals, $allHashes) {
-                    $has = false;
-                    if (! empty($initialCanonicals)) {
-                        $q->whereIn('canonical_account_id', $initialCanonicals);
-                        $has = true;
-                    }
-                    if (! empty($allHashes)) {
-                        $method = $has ? 'orWhereIn' : 'whereIn';
-                        $q->{$method}('customer_identity_hash', $allHashes);
-                    }
-                })
+                ->whereIn('canonical_account_id', $initialCanonicals)
                 ->orderBy('order_date', 'desc')
                 ->orderBy('id', 'desc')
-                ->get([
-                    'id',
-                    'source_order_id',
-                    'source_increment_id',
-                    'registered_customer_id',
-                    'customer_email',
-                    'customer_name',
-                    'company_name',
-                    'order_status',
-                    'order_date',
-                    'net_revenue',
-                    'currency',
-                    'canonical_account_id',
-                    'customer_identity_hash',
-                ]);
-
-            foreach ($orders as $ord) {
-                if (! empty($ord->canonical_account_id)) {
-                    $ordersByCanonical[(string) $ord->canonical_account_id][$ord->id] = $ord;
-                }
-                if (! empty($ord->customer_identity_hash)) {
-                    $ordersByHash[(string) $ord->customer_identity_hash][$ord->id] = $ord;
-                }
+                ->get($orderSelectColumns);
+            foreach ($ordersCanon as $ord) {
+                $dedupedOrders[$ord->id] = $ord;
+            }
+        }
+        if (! empty($allHashes)) {
+            $ordersHash = CommerceOrder::where('client_id', $clientId)
+                ->where('is_valid', true)
+                ->whereIn('customer_identity_hash', $allHashes)
+                ->orderBy('order_date', 'desc')
+                ->orderBy('id', 'desc')
+                ->get($orderSelectColumns);
+            foreach ($ordersHash as $ord) {
+                $dedupedOrders[$ord->id] = $ord;
+            }
+        }
+        foreach ($dedupedOrders as $ord) {
+            if (! empty($ord->canonical_account_id)) {
+                $ordersByCanonical[(string) $ord->canonical_account_id][$ord->id] = $ord;
+            }
+            if (! empty($ord->customer_identity_hash)) {
+                $ordersByHash[(string) $ord->customer_identity_hash][$ord->id] = $ord;
             }
         }
 
         // 4. Assemble per-finding display & traceability arrays
         $currency = CommerceCurrency::resolveForClient($clientId);
         $currencySymbol = CommerceCurrency::symbol($currency);
-        $results = [];
 
         foreach ($prepared as $key => $item) {
             /** @var Finding $finding */
@@ -559,7 +648,42 @@ class CanonicalCustomerIdentityDisplayService
                 'recent_orders'             => $recentOrders,
             ];
 
-            $results[$key] = array_merge($display, [
+            $winbackOrderSummary = null;
+            if ($accountOrders->isNotEmpty()) {
+                // Sort ascending by order_date + id to preserve identical tie-breaking for peak_ordering_months
+                $ascOrders = $accountOrders->sortBy(
+                    fn (CommerceOrder $o) => ($o->order_date?->format('Y-m-d H:i:s') ?? '') . ':' . str_pad((string) $o->id, 10, '0', STR_PAD_LEFT)
+                )->values();
+                $latestOrdForSummary = $ascOrders->last();
+                $latestAt = \Carbon\Carbon::parse($latestOrdForSummary->order_date);
+                $windowStart = $latestAt->copy()->subDays(365);
+
+                $preDormancyOrders = $ascOrders->filter(
+                    fn (CommerceOrder $o) => \Carbon\Carbon::parse($o->order_date)->greaterThanOrEqualTo($windowStart)
+                );
+
+                $monthCounts = [];
+                if ($ascOrders->count() >= 4) {
+                    foreach ($ascOrders as $o) {
+                        $monthLabel = \Carbon\Carbon::parse($o->order_date)->format('M');
+                        $monthCounts[$monthLabel] = ($monthCounts[$monthLabel] ?? 0) + 1;
+                    }
+                    arsort($monthCounts);
+                    $monthCounts = array_slice($monthCounts, 0, 2, true);
+                }
+
+                $winbackOrderSummary = [
+                    'last_order_at'           => $latestAt->toIso8601String(),
+                    'last_order_net_revenue'  => round((float) $latestOrdForSummary->net_revenue, 2),
+                    'last_order_increment_id' => $latestOrdForSummary->source_increment_id,
+                    'pre_dormancy_12m_spend'  => round((float) $preDormancyOrders->sum('net_revenue'), 2),
+                    'pre_dormancy_12m_orders' => $preDormancyOrders->count(),
+                    'peak_ordering_months'    => array_keys($monthCounts),
+                    'has_line_item_sku_data'  => false,
+                ];
+            }
+
+            $resolvedPayload = array_merge($display, [
                 'fact'                      => $fact,
                 'canonical_account_id'      => $canId,
                 'is_registered_customer'    => $isRegisteredCustomer,
@@ -576,7 +700,13 @@ class CanonicalCustomerIdentityDisplayService
                 'latest_order_date'         => $latestOrderDate,
                 'finding_detail_url'        => $findingDetailUrl,
                 'source_reference'          => $sourceReference,
+                'winback_order_summary'     => $winbackOrderSummary,
             ]);
+
+            if (! empty($item['cacheKey'])) {
+                $this->findingCache[$item['cacheKey']] = $resolvedPayload;
+            }
+            $results[$key] = $resolvedPayload;
         }
 
         return $results;

@@ -390,14 +390,68 @@ class User extends Authenticatable implements FilamentUser
     }
 
     /**
-     * Get Forge team members authorized to work on a specific customer/client.
+     * Get Forge team members authorized to work on a specific customer/client
+     * in a fixed bounded number of queries (no per-user N+1 permission queries).
      *
      * @return \Illuminate\Support\Collection<int, User>
      */
     public static function getAuthorizedUsersForClient(int $clientId): \Illuminate\Support\Collection
     {
-        return static::all()->filter(function (User $user) use ($clientId) {
-            return $user->canAccessClient($clientId);
+        $users = static::with(['activeRoleAssignments.role', 'roles'])->get();
+        $hasAnyRoleAssignments = UserRoleAssignment::query()->exists();
+        $clientProjectIds = Project::where('client_id', $clientId)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->flip()
+            ->all();
+
+        return $users->filter(function (User $user) use ($clientId, $hasAnyRoleAssignments, $clientProjectIds) {
+            if ($user->is_admin) {
+                return true;
+            }
+
+            $activeAssignments = $user->activeRoleAssignments;
+            $legacyRoles = $user->roles;
+
+            $hasSuperAdminRole = $activeAssignments->contains(function ($assignment) {
+                $name = $assignment->role?->name;
+                return $name === Role::ROLE_SUPER_ADMIN || $name === 'Super Admin';
+            });
+
+            if ($hasSuperAdminRole) {
+                return true;
+            }
+
+            if ($user->email && str_ends_with(strtolower($user->email), '@technopath.co')) {
+                if ($activeAssignments->isEmpty() && $legacyRoles->isEmpty()) {
+                    return true;
+                }
+            }
+
+            $hasNonClientRole = $activeAssignments->contains(function ($assignment) {
+                $name = $assignment->role?->name;
+                return $name !== null && ! in_array($name, [Role::ROLE_CLIENT_USER, 'Client'], true);
+            });
+
+            $isClientOnly = ! $hasNonClientRole && (
+                $activeAssignments->contains(fn ($a) => in_array($a->role?->name, [Role::ROLE_CLIENT_USER, 'Client'], true))
+                || $legacyRoles->contains(fn ($r) => in_array($r->name, [Role::ROLE_CLIENT_USER, 'Client'], true))
+            );
+
+            if (! $hasAnyRoleAssignments && ! $isClientOnly && $legacyRoles->isEmpty()) {
+                return true;
+            }
+
+            foreach ($activeAssignments as $assignment) {
+                if ($assignment->client_id !== null && (int) $assignment->client_id === $clientId) {
+                    return true;
+                }
+                if ($assignment->project_id !== null && isset($clientProjectIds[(int) $assignment->project_id])) {
+                    return true;
+                }
+            }
+
+            return false;
         })->sortBy('name')->values();
     }
 }

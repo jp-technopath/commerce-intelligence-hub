@@ -79,6 +79,10 @@ class TriggerIntegrationSync implements ShouldQueue
                 'integration_id' => $this->integration->id,
                 'error'          => $e->getMessage(),
             ]);
+        } finally {
+            if ($this->integration->client_id) {
+                app(\App\Services\Intelligence\FindingDashboardCacheService::class)->invalidateForClient((int) $this->integration->client_id);
+            }
         }
     }
 

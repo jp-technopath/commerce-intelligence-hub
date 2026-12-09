@@ -13,6 +13,7 @@ use App\Models\PmWorkItem;
 use App\Models\User;
 use App\Services\Intelligence\CanonicalCustomerIdentityDisplayService;
 use App\Services\Intelligence\CustomerPurchaseAnalysisService;
+use App\Services\Intelligence\FindingDashboardCacheService;
 use App\Services\Intelligence\InitiativeAggregationService;
 use App\Services\PM\FindingPmSyncService;
 use App\Services\PM\ProjectManagementProvider;
@@ -42,6 +43,13 @@ class BusinessInitiativesOverviewWidget extends Widget
 
     #[Url]
     public ?string $selectedInitiativeId = null;
+
+    public int $drillDownPage = 1;
+
+    /**
+     * @var array<int, int>
+     */
+    public array $expandedFindingIds = [];
 
     // Modal state for assigning finding
     #[Url]
@@ -83,7 +91,28 @@ class BusinessInitiativesOverviewWidget extends Widget
     #[Url]
     public ?int $auditFindingId = null;
 
-    public ?array $activeFindingCustomerDisplay = null;
+    /**
+     * Request-lifecycle-only memoized data (never serialized in Livewire snapshots, never stores PII publicly).
+     */
+    protected ?array $activeFindingCustomerDisplay = null;
+    protected ?Collection $memoizedInitiatives = null;
+    protected ?string $memoizedInitiativesKey = null;
+    protected ?array $memoizedSelectedInitiative = null;
+    protected ?string $memoizedSelectedInitiativeKey = null;
+    protected ?Collection $memoizedClients = null;
+    protected ?Collection $memoizedAssignableUsers = null;
+    protected ?string $memoizedAssignableKey = null;
+
+    protected function flushMemoizedData(): void
+    {
+        $this->memoizedInitiatives = null;
+        $this->memoizedInitiativesKey = null;
+        $this->memoizedSelectedInitiative = null;
+        $this->memoizedSelectedInitiativeKey = null;
+        $this->memoizedAssignableUsers = null;
+        $this->memoizedAssignableKey = null;
+        $this->activeFindingCustomerDisplay = null;
+    }
 
     public function getActiveFindingCustomerDisplay(): ?array
     {
@@ -160,24 +189,34 @@ class BusinessInitiativesOverviewWidget extends Widget
     public function updatedSelectedClientId($value): void
     {
         $clientId = ! empty($value) ? (int) $value : null;
-        $this->dispatch('finding-client-filter-changed', selectedClientId: $clientId);
-        $this->dispatch('finding-filter-changed', selectedClientId: $clientId, selectedPillar: $this->selectedPillar);
+        $this->drillDownPage = 1;
+        $this->expandedFindingIds = [];
+        $this->flushMemoizedData();
+        $this->dispatch('finding-client-filter-changed', selectedClientId: $clientId)->to(\App\Filament\Resources\FindingResource\Pages\ListFindings::class);
+        $this->dispatch('finding-filter-changed', selectedClientId: $clientId, selectedPillar: $this->selectedPillar)->to(\App\Filament\Resources\FindingResource\Pages\ListFindings::class);
     }
 
     public function updatedSelectedPillar($value): void
     {
         $pillar = ! empty($value) ? $value : null;
-        $this->dispatch('finding-pillar-filter-changed', selectedPillar: $pillar);
-        $this->dispatch('finding-filter-changed', selectedClientId: $this->selectedClientId ? (int) $this->selectedClientId : null, selectedPillar: $pillar);
+        $this->drillDownPage = 1;
+        $this->expandedFindingIds = [];
+        $this->flushMemoizedData();
+        $this->dispatch('finding-pillar-filter-changed', selectedPillar: $pillar)->to(\App\Filament\Resources\FindingResource\Pages\ListFindings::class);
+        $this->dispatch('finding-filter-changed', selectedClientId: $this->selectedClientId ? (int) $this->selectedClientId : null, selectedPillar: $pillar)->to(\App\Filament\Resources\FindingResource\Pages\ListFindings::class);
     }
 
     #[On('finding-client-filter-changed')]
     public function handleExternalClientFilterChanged(?int $selectedClientId = null): void
     {
         if ($this->selectedClientId === $selectedClientId) {
+            $this->skipRender();
             return;
         }
 
+        $this->drillDownPage = 1;
+        $this->expandedFindingIds = [];
+        $this->flushMemoizedData();
         $this->selectedClientId = $selectedClientId;
     }
 
@@ -185,14 +224,22 @@ class BusinessInitiativesOverviewWidget extends Widget
     public function handleExternalPillarFilterChanged(?string $selectedPillar = null): void
     {
         if ($this->selectedPillar === $selectedPillar) {
+            $this->skipRender();
             return;
         }
 
+        $this->drillDownPage = 1;
+        $this->expandedFindingIds = [];
+        $this->flushMemoizedData();
         $this->selectedPillar = $selectedPillar;
     }
 
     public function getClientsProperty(): Collection
     {
+        if ($this->memoizedClients !== null) {
+            return $this->memoizedClients;
+        }
+
         $query = Client::where('status', 'active')->external()->orderBy('name');
 
         $user = Auth::user();
@@ -203,7 +250,7 @@ class BusinessInitiativesOverviewWidget extends Widget
             }
         }
 
-        return $query->pluck('name', 'id');
+        return $this->memoizedClients = $query->pluck('name', 'id');
     }
 
     /**
@@ -211,32 +258,40 @@ class BusinessInitiativesOverviewWidget extends Widget
      */
     public function getAssignableUsersProperty(): Collection
     {
-        $user = Auth::user();
-        if (! $user) {
-            return collect();
+        $key = ($this->assignFindingId ?? 'none') . ':' . ($this->selectedClientId ?? 'all') . ':' . (Auth::id() ?? '0');
+        if ($this->memoizedAssignableUsers !== null && $this->memoizedAssignableKey === $key) {
+            return $this->memoizedAssignableUsers;
         }
 
+        $user = Auth::user();
+        if (! $user) {
+            return $this->memoizedAssignableUsers = collect();
+        }
+
+        $result = null;
         if ($this->assignFindingId) {
             $finding = Finding::find($this->assignFindingId);
             if ($finding) {
                 if (! $user->isSuperAdmin() && ! $user->canAccessClient((int) $finding->client_id)) {
-                    return collect();
+                    $result = collect();
+                } else {
+                    $result = User::getAuthorizedUsersForClient($finding->client_id)->pluck('name', 'id');
                 }
-                return User::getAuthorizedUsersForClient($finding->client_id)->pluck('name', 'id');
             }
         }
 
-        if ($this->selectedClientId) {
+        if ($result === null && $this->selectedClientId) {
             if (! $user->isSuperAdmin() && ! $user->canAccessClient((int) $this->selectedClientId)) {
-                return collect();
+                $result = collect();
+            } else {
+                $result = User::getAuthorizedUsersForClient($this->selectedClientId)->pluck('name', 'id');
             }
-            return User::getAuthorizedUsersForClient($this->selectedClientId)->pluck('name', 'id');
         }
 
-        if (! $user->isSuperAdmin()) {
+        if ($result === null && ! $user->isSuperAdmin()) {
             $assigned = $user->getAssignedClientIds();
             if (! in_array('*', $assigned, true)) {
-                return collect($assigned)
+                $result = collect($assigned)
                     ->flatMap(fn ($cid) => User::getAuthorizedUsersForClient((int) $cid))
                     ->unique('id')
                     ->sortBy('name')
@@ -244,7 +299,8 @@ class BusinessInitiativesOverviewWidget extends Widget
             }
         }
 
-        return User::orderBy('name')->pluck('name', 'id');
+        $this->memoizedAssignableKey = $key;
+        return $this->memoizedAssignableUsers = ($result ?? User::orderBy('name')->pluck('name', 'id'));
     }
 
     public function getUsersProperty(): Collection
@@ -254,12 +310,18 @@ class BusinessInitiativesOverviewWidget extends Widget
 
     public function getInitiativesProperty(): Collection
     {
-        /** @var InitiativeAggregationService $service */
-        $service = app(InitiativeAggregationService::class);
+        $cacheKey = ($this->selectedClientId ?? 'all') . ':' . ($this->selectedPillar ?? 'all') . ':' . (Auth::id() ?? '0');
+        if ($this->memoizedInitiatives !== null && $this->memoizedInitiativesKey === $cacheKey) {
+            return $this->memoizedInitiatives;
+        }
+
+        /** @var FindingDashboardCacheService $cacheService */
+        $cacheService = app(FindingDashboardCacheService::class);
 
         $client = $this->selectedClientId ? Client::find($this->selectedClientId) : null;
 
-        return $service->getInitiatives($client, $this->selectedPillar);
+        $this->memoizedInitiativesKey = $cacheKey;
+        return $this->memoizedInitiatives = $cacheService->getInitiativeSummaries($client, $this->selectedPillar);
     }
 
     public function getSelectedInitiativeProperty(): ?array
@@ -268,7 +330,27 @@ class BusinessInitiativesOverviewWidget extends Widget
             return null;
         }
 
-        return $this->getInitiativesProperty()->firstWhere('id', $this->selectedInitiativeId);
+        $expandedKey = implode(',', $this->expandedFindingIds);
+        $key = ($this->selectedClientId ?? 'all') . ':' . ($this->selectedPillar ?? 'all') . ':' . $this->selectedInitiativeId . ':p' . $this->drillDownPage . ':e' . $expandedKey . ':' . (Auth::id() ?? '0');
+        if ($this->memoizedSelectedInitiative !== null && $this->memoizedSelectedInitiativeKey === $key) {
+            return $this->memoizedSelectedInitiative;
+        }
+
+        /** @var InitiativeAggregationService $service */
+        $service = app(InitiativeAggregationService::class);
+        $client = $this->selectedClientId ? Client::find($this->selectedClientId) : null;
+        $precomputedSummary = $this->getInitiativesProperty()->firstWhere('id', $this->selectedInitiativeId);
+
+        $this->memoizedSelectedInitiativeKey = $key;
+        return $this->memoizedSelectedInitiative = $service->getInitiativeDrillDown(
+            initiativeId: $this->selectedInitiativeId,
+            client: $client,
+            pillarFilter: $this->selectedPillar,
+            page: $this->drillDownPage,
+            perPage: 20,
+            expandedFindingIds: $this->expandedFindingIds,
+            precomputedSummary: is_array($precomputedSummary) ? $precomputedSummary : null
+        );
     }
 
     public function getAuditFindingProperty(): ?Finding
@@ -319,11 +401,59 @@ class BusinessInitiativesOverviewWidget extends Widget
         }
 
         $this->selectedInitiativeId = $initiativeId;
+        $this->drillDownPage = 1;
+        $this->expandedFindingIds = [];
+        $this->memoizedSelectedInitiative = null;
+        $this->memoizedSelectedInitiativeKey = null;
     }
 
     public function closeDrillDown(): void
     {
         $this->selectedInitiativeId = null;
+        $this->drillDownPage = 1;
+        $this->expandedFindingIds = [];
+        $this->memoizedSelectedInitiative = null;
+        $this->memoizedSelectedInitiativeKey = null;
+    }
+
+    public function nextDrillDownPage(): void
+    {
+        $totalPages = (int) ($this->getSelectedInitiativeProperty()['pagination']['total_pages'] ?? 1);
+        $this->drillDownPage = min(max(1, $totalPages), $this->drillDownPage + 1);
+        $this->expandedFindingIds = [];
+        $this->memoizedSelectedInitiative = null;
+        $this->memoizedSelectedInitiativeKey = null;
+    }
+
+    public function prevDrillDownPage(): void
+    {
+        $this->drillDownPage = max(1, $this->drillDownPage - 1);
+        $this->expandedFindingIds = [];
+        $this->memoizedSelectedInitiative = null;
+        $this->memoizedSelectedInitiativeKey = null;
+    }
+
+    public function gotoDrillDownPage(int $page): void
+    {
+        $this->drillDownPage = max(1, $page);
+        $this->expandedFindingIds = [];
+        $this->memoizedSelectedInitiative = null;
+        $this->memoizedSelectedInitiativeKey = null;
+    }
+
+    public function toggleExpandFinding(int $findingId): void
+    {
+        $finding = Finding::findOrFail($findingId);
+        $this->authorizeFindingAccess($finding, 'view');
+
+        if (in_array($findingId, $this->expandedFindingIds, true)) {
+            $this->expandedFindingIds = array_values(array_diff($this->expandedFindingIds, [$findingId]));
+        } else {
+            $this->expandedFindingIds[] = $findingId;
+        }
+
+        $this->memoizedSelectedInitiative = null;
+        $this->memoizedSelectedInitiativeKey = null;
     }
 
     public function reviewFinding(int $findingId): void
@@ -333,6 +463,7 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         $user = Auth::user();
         $finding->transitionTo(FindingStatus::UnderReview, $user, 'Reviewed in Initiative Management Console');
+        $this->flushMemoizedData();
 
         $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
 
@@ -350,6 +481,7 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         $user = Auth::user();
         $finding->transitionTo(FindingStatus::Approved, $user, 'Approved in Initiative Management Console');
+        $this->flushMemoizedData();
         $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
 
         Notification::make()
@@ -405,6 +537,7 @@ class BusinessInitiativesOverviewWidget extends Widget
             $finding->update(['target_role' => $this->assignTargetRole]);
         }
 
+        $this->flushMemoizedData();
         $this->closeAssignModal();
 
         $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
@@ -644,6 +777,7 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         $currentUser = Auth::user();
         $finding->transitionTo(FindingStatus::Resolved, $currentUser, $cleanNotes, null, $this->businessOutcome);
+        $this->flushMemoizedData();
 
         $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
         $this->closeResolveModal();
@@ -687,6 +821,7 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         $currentUser = Auth::user();
         $finding->transitionTo(FindingStatus::Dismissed, $currentUser, $cleanReason);
+        $this->flushMemoizedData();
 
         $displayTitle = app(CanonicalCustomerIdentityDisplayService::class)->formatFindingTitle($finding);
         $this->closeDismissModal();
@@ -739,7 +874,7 @@ class BusinessInitiativesOverviewWidget extends Widget
             }
         }
 
-        $findingIds = collect($initiative['accounts'])->pluck('finding_id')->toArray();
+        $findingIds = $initiative['finding_ids'] ?? collect($initiative['accounts'] ?? [])->pluck('finding_id')->toArray();
         $findings = Finding::whereIn('id', $findingIds)->get();
 
         /** @var InitiativeAggregationService $service */
@@ -806,8 +941,9 @@ class BusinessInitiativesOverviewWidget extends Widget
 
         $count = 0;
         $skipped = 0;
+        $touchedClientIds = [];
 
-        \Illuminate\Support\Facades\DB::transaction(function () use ($eligibleIds, $currentUser, &$count, &$skipped) {
+        \Illuminate\Support\Facades\DB::transaction(function () use ($eligibleIds, $currentUser, &$count, &$skipped, &$touchedClientIds) {
             /** @var InitiativeAggregationService $service */
             $service = app(InitiativeAggregationService::class);
 
@@ -828,11 +964,19 @@ class BusinessInitiativesOverviewWidget extends Widget
 
                 $this->authorizeFindingAccess($finding, 'approve');
                 $finding->transitionTo(FindingStatus::Approved, $currentUser, 'Batch approved via Initiative Console');
+                if ($finding->client_id) {
+                    $touchedClientIds[] = (int) $finding->client_id;
+                }
                 $count++;
             }
         });
 
+        if (! empty($touchedClientIds)) {
+            app(FindingDashboardCacheService::class)->invalidateForClients($touchedClientIds);
+        }
+
         $provisionalCount = $this->batchApproveSummary['provisional_count'] ?? 0;
+        $this->flushMemoizedData();
         $this->closeBatchApproveModal();
 
         Notification::make()

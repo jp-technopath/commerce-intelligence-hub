@@ -30,6 +30,7 @@ use App\Policies\UserPolicy;
 use App\Services\GoogleComputeEngineClient;
 use App\Services\GoogleWorkerIdentityVerifier;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\ServiceProvider;
 
@@ -43,11 +44,63 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(ComputeEngineClient::class, GoogleComputeEngineClient::class);
         $this->app->singleton(WorkerIdentityVerifier::class, GoogleWorkerIdentityVerifier::class);
         $this->app->singleton(\App\Services\PM\ProjectManagementProvider::class, \App\Services\PM\Providers\JiraProvider::class);
+
+        // Request/job-scoped dashboard and identity caches (never leaked across HTTP requests or queue jobs)
+        $this->app->scoped(\App\Support\CommerceCurrency::class);
+        $this->app->scoped(\App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::class);
+        $this->app->scoped(\App\Services\Intelligence\DataQualification\FindingFreshnessService::class);
+        $this->app->scoped(\App\Services\Intelligence\InitiativeAggregationService::class);
+        $this->app->scoped(\App\Services\Intelligence\FindingDashboardCacheService::class);
     }
 
     public function boot(): void
     {
+        $flushRequestCaches = function (): void {
+            \App\Support\CommerceCurrency::clearCache();
+            \App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::clearCache();
+            if ($this->app->bound(\App\Services\Intelligence\DataQualification\FindingFreshnessService::class)) {
+                $this->app->make(\App\Services\Intelligence\DataQualification\FindingFreshnessService::class)->flushCache();
+            }
+            if ($this->app->bound(\App\Services\Intelligence\InitiativeAggregationService::class)) {
+                $this->app->make(\App\Services\Intelligence\InitiativeAggregationService::class)->flushRequestCache();
+            }
+            if ($this->app->bound(\App\Services\Intelligence\FindingDashboardCacheService::class)) {
+                $this->app->make(\App\Services\Intelligence\FindingDashboardCacheService::class)->flushRequestMemo();
+            }
+        };
+
+        $this->app->terminating($flushRequestCaches);
+        Queue::before($flushRequestCaches);
+        Queue::after($flushRequestCaches);
+        Queue::failing($flushRequestCaches);
+
         Finding::observe(FindingObserver::class);
+
+        $invalidateForClientAfterCommit = static function (?int $clientId): void {
+            \Illuminate\Support\Facades\DB::afterCommit(function () use ($clientId): void {
+                app(\App\Services\Intelligence\FindingDashboardCacheService::class)->invalidateForClient($clientId);
+            });
+        };
+
+        $clientListener = static function (Client $client) use ($invalidateForClientAfterCommit): void {
+            $invalidateForClientAfterCommit($client->id ? (int) $client->id : null);
+        };
+        Client::saved($clientListener);
+        Client::deleted($clientListener);
+
+        $configListener = static function (\App\Models\ClientFindingConfiguration $config) use ($invalidateForClientAfterCommit): void {
+            $invalidateForClientAfterCommit($config->client_id ? (int) $config->client_id : null);
+        };
+        \App\Models\ClientFindingConfiguration::saved($configListener);
+        \App\Models\ClientFindingConfiguration::deleted($configListener);
+
+        $outcomeListener = static function (\App\Models\RecommendationOutcome $outcome) use ($invalidateForClientAfterCommit): void {
+            $clientId = $outcome->finding?->client_id
+                ?? ($outcome->finding_id ? Finding::whereKey($outcome->finding_id)->value('client_id') : null);
+            $invalidateForClientAfterCommit($clientId ? (int) $clientId : null);
+        };
+        \App\Models\RecommendationOutcome::saved($outcomeListener);
+        \App\Models\RecommendationOutcome::deleted($outcomeListener);
 
         // Explicit Policy Registrations
         Gate::policy(Client::class, ClientPolicy::class);

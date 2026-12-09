@@ -180,6 +180,7 @@ class ChangeDetectionEngine
                             'source_window_start'        => $sharedStart->toDateString(),
                             'source_window_end'          => $sharedEnd->toDateString(),
                             'evaluated_at'               => $now->toIso8601String(),
+                            'reconciliation_summary'     => $recon,
                             'sources'                    => ['ga4', 'adobe_commerce'],
                         ],
                     ];

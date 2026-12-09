@@ -38,6 +38,127 @@ class FindingFreshnessService
     ];
 
     /**
+     * Clear request/worker-scoped source telemetry cache.
+     */
+    public function flushCache(): void
+    {
+        $this->clientSourceCache = [];
+    }
+
+    /**
+     * Batch-preload integration sync and latest data dates for multiple clients once per request.
+     *
+     * @param  array<int, int|string>  $clientIds
+     */
+    public function preloadClients(array $clientIds): void
+    {
+        $missing = [];
+        foreach ($clientIds as $cid) {
+            $id = (int) $cid;
+            if ($id > 0 && ! isset($this->clientSourceCache[$id])) {
+                $missing[$id] = true;
+            }
+        }
+
+        if (empty($missing)) {
+            return;
+        }
+
+        $targetClientIds = array_keys($missing);
+        $integrationsByClient = Integration::whereIn('client_id', $targetClientIds)
+            ->get()
+            ->groupBy('client_id')
+            ->map(fn ($group) => $group->keyBy('integration_type'));
+
+        $allIntegrationIds = $integrationsByClient->flatten(1)->pluck('id')->filter()->values()->all();
+
+        $latestLogsByInt = [];
+        $latestSuccessLogsByInt = [];
+
+        if (! empty($allIntegrationIds)) {
+            $latestIds = SyncLog::whereIn('integration_id', $allIntegrationIds)
+                ->groupBy('integration_id')
+                ->selectRaw('MAX(id) as max_id')
+                ->pluck('max_id')
+                ->filter()
+                ->all();
+
+            $latestSuccessIds = SyncLog::whereIn('integration_id', $allIntegrationIds)
+                ->where('status', 'success')
+                ->groupBy('integration_id')
+                ->selectRaw('MAX(id) as max_id')
+                ->pluck('max_id')
+                ->filter()
+                ->all();
+
+            $targetLogIds = array_values(array_unique(array_merge($latestIds, $latestSuccessIds)));
+            if (! empty($targetLogIds)) {
+                $fetchedLogs = SyncLog::whereIn('id', $targetLogIds)->get()->keyBy('id');
+                foreach ($latestIds as $lid) {
+                    if (isset($fetchedLogs[$lid])) {
+                        $latestLogsByInt[$fetchedLogs[$lid]->integration_id] = $fetchedLogs[$lid];
+                    }
+                }
+                foreach ($latestSuccessIds as $sid) {
+                    if (isset($fetchedLogs[$sid])) {
+                        $latestSuccessLogsByInt[$fetchedLogs[$sid]->integration_id] = $fetchedLogs[$sid];
+                    }
+                }
+            }
+        }
+
+        $commerceMaxRows = CommerceMetric::whereIn('client_id', $targetClientIds)
+            ->selectRaw('client_id, source, MAX(date) as max_date')
+            ->groupBy('client_id', 'source')
+            ->get();
+        $commerceMaxByClient = [];
+        foreach ($commerceMaxRows as $r) {
+            $commerceMaxByClient[(int) $r->client_id][$r->source] = $r->max_date;
+        }
+
+        $maxOrderByClient = CommerceOrder::whereIn('client_id', $targetClientIds)
+            ->selectRaw('client_id, MAX(order_date) as max_date')
+            ->groupBy('client_id')
+            ->pluck('max_date', 'client_id')
+            ->toArray();
+
+        $maxBehByClient = BehavioralMetric::whereIn('client_id', $targetClientIds)
+            ->selectRaw('client_id, MAX(date) as max_date')
+            ->groupBy('client_id')
+            ->pluck('max_date', 'client_id')
+            ->toArray();
+
+        $maxEmailByClient = EmailMarketingMetric::whereIn('client_id', $targetClientIds)
+            ->selectRaw('client_id, MAX(date) as max_date')
+            ->groupBy('client_id')
+            ->pluck('max_date', 'client_id')
+            ->toArray();
+
+        $now = now();
+        foreach ($targetClientIds as $cid) {
+            $integrations = $integrationsByClient->get($cid, collect());
+            $cMax = $commerceMaxByClient[$cid] ?? [];
+            $maxOrderDate = $maxOrderByClient[$cid] ?? null;
+
+            $sources = [
+                'ga4'            => $cMax['ga4'] ?? null,
+                'adobe_commerce' => $cMax['adobe_commerce'] ?? $maxOrderDate,
+                'shopify'        => $cMax['shopify'] ?? $maxOrderDate,
+                'clarity'        => $maxBehByClient[$cid] ?? null,
+                'klaviyo'        => $maxEmailByClient[$cid] ?? null,
+            ];
+
+            $this->clientSourceCache[$cid] = $this->assembleClientSummary(
+                $integrations,
+                $latestLogsByInt,
+                $latestSuccessLogsByInt,
+                $sources,
+                $now
+            );
+        }
+    }
+
+    /**
      * Preload integration sync and latest data dates for a client once per request.
      *
      * @return array<string, mixed>
@@ -54,17 +175,33 @@ class FindingFreshnessService
         $latestLogsByInt = [];
         $latestSuccessLogsByInt = [];
         if (! empty($integrationIds)) {
-            $logs = SyncLog::whereIn('integration_id', $integrationIds)
-                ->orderByDesc('id')
-                ->get();
+            $latestIds = SyncLog::whereIn('integration_id', $integrationIds)
+                ->groupBy('integration_id')
+                ->selectRaw('MAX(id) as max_id')
+                ->pluck('max_id')
+                ->filter()
+                ->all();
 
-            foreach ($logs as $log) {
-                if (! isset($latestLogsByInt[$log->integration_id])) {
-                    $latestLogsByInt[$log->integration_id] = $log;
+            $latestSuccessIds = SyncLog::whereIn('integration_id', $integrationIds)
+                ->where('status', 'success')
+                ->groupBy('integration_id')
+                ->selectRaw('MAX(id) as max_id')
+                ->pluck('max_id')
+                ->filter()
+                ->all();
+
+            $targetLogIds = array_values(array_unique(array_merge($latestIds, $latestSuccessIds)));
+            if (! empty($targetLogIds)) {
+                $fetchedLogs = SyncLog::whereIn('id', $targetLogIds)->get()->keyBy('id');
+                foreach ($latestIds as $lid) {
+                    if (isset($fetchedLogs[$lid])) {
+                        $latestLogsByInt[$fetchedLogs[$lid]->integration_id] = $fetchedLogs[$lid];
+                    }
                 }
-                $statusVal = $log->status instanceof \App\Enums\SyncStatus ? $log->status->value : (string) $log->status;
-                if ($statusVal === 'success' && ! isset($latestSuccessLogsByInt[$log->integration_id])) {
-                    $latestSuccessLogsByInt[$log->integration_id] = $log;
+                foreach ($latestSuccessIds as $sid) {
+                    if (isset($fetchedLogs[$sid])) {
+                        $latestSuccessLogsByInt[$fetchedLogs[$sid]->integration_id] = $fetchedLogs[$sid];
+                    }
                 }
             }
         }
@@ -87,7 +224,29 @@ class FindingFreshnessService
             'klaviyo'        => $maxEmailDate,
         ];
 
-        $now = now();
+        return $this->clientSourceCache[$clientId] = $this->assembleClientSummary(
+            $integrations,
+            $latestLogsByInt,
+            $latestSuccessLogsByInt,
+            $sources,
+            now()
+        );
+    }
+
+    /**
+     * @param  \Illuminate\Support\Collection<string, Integration>  $integrations
+     * @param  array<int, SyncLog>  $latestLogsByInt
+     * @param  array<int, SyncLog>  $latestSuccessLogsByInt
+     * @param  array<string, ?string>  $sources
+     * @return array<string, mixed>
+     */
+    protected function assembleClientSummary(
+        $integrations,
+        array $latestLogsByInt,
+        array $latestSuccessLogsByInt,
+        array $sources,
+        Carbon $now
+    ): array {
         $summary = [];
 
         foreach ($sources as $sourceKey => $maxDataDate) {
@@ -121,7 +280,7 @@ class FindingFreshnessService
             ];
         }
 
-        return $this->clientSourceCache[$clientId] = $summary;
+        return $summary;
     }
 
     /**
