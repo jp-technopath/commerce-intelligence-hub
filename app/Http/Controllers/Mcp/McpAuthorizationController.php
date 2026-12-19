@@ -7,10 +7,10 @@ use App\Models\User as ForgeUser;
 use App\Services\Mcp\McpAuthorizationService;
 use App\Services\Mcp\McpScopeRegistrar;
 use App\Services\Mcp\McpUsageTracker;
+use App\Services\Mcp\OAuth\McpPendingAuthorizationStore;
 use Illuminate\Contracts\Auth\StatefulGuard;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Str;
 use Laravel\Passport\Bridge\Scope;
 use Laravel\Passport\Bridge\User as BridgeUser;
 use Laravel\Passport\ClientRepository;
@@ -18,7 +18,6 @@ use Laravel\Passport\Exceptions\AuthenticationException;
 use Laravel\Passport\Exceptions\OAuthServerException;
 use Laravel\Passport\Http\Controllers\ConvertsPsrResponses;
 use Laravel\Passport\Http\Controllers\HandlesOAuthErrors;
-use Laravel\Passport\Http\Controllers\RetrievesAuthRequestFromSession;
 use League\OAuth2\Server\AuthorizationServer;
 use League\OAuth2\Server\RequestTypes\AuthorizationRequestInterface;
 use Psr\Http\Message\ResponseInterface;
@@ -27,7 +26,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 class McpAuthorizationController
 {
-    use ConvertsPsrResponses, HandlesOAuthErrors, RetrievesAuthRequestFromSession;
+    use ConvertsPsrResponses, HandlesOAuthErrors;
 
     public function __construct(
         protected AuthorizationServer $server,
@@ -35,6 +34,7 @@ class McpAuthorizationController
         protected McpAuthorizationService $authorization,
         protected McpScopeRegistrar $scopeRegistrar,
         protected McpUsageTracker $tracker,
+        protected McpPendingAuthorizationStore $pendingAuthStore,
     ) {
     }
 
@@ -114,18 +114,17 @@ class McpAuthorizationController
         }
 
         // Always require explicit single-customer interactive consent (never skip via hasGrantedScopes).
-        $authToken = Str::random(40);
-        $request->session()->put('authToken', $authToken);
-        $request->session()->put('authRequest', serialize($authRequest));
-        $request->session()->put('mcp_oauth_locked_client_slug', $lockedClient?->slug);
+        $authToken = $this->pendingAuthStore->store($request, $user, $authRequest, $lockedClient?->slug);
 
-        return response()->view('mcp.oauth.authorize', [
-            'oauthClient' => $oauthClient,
-            'user' => $user,
-            'authToken' => $authToken,
-            'lockedClient' => $lockedClient,
-            'authorizedClients' => $authorizedClients,
-        ]);
+        return response()
+            ->view('mcp.oauth.authorize', [
+                'oauthClient' => $oauthClient,
+                'user' => $user,
+                'authToken' => $authToken,
+                'lockedClient' => $lockedClient,
+                'authorizedClients' => $authorizedClients,
+            ])
+            ->header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     }
 
     public function approve(Request $request, ResponseInterface $psrResponse): Response
@@ -136,11 +135,10 @@ class McpAuthorizationController
 
         $this->scopeRegistrar->sync();
 
-        $authRequest = $this->getAuthRequestFromSession($request);
-        $lockedSlug = $request->session()->pull('mcp_oauth_locked_client_slug');
-
         /** @var ForgeUser $user */
         $user = $this->guard()->user();
+        [$authRequest, $lockedSlug] = $this->pendingAuthStore->consume($request, $user);
+
         $chosenSlug = trim((string) $request->input('forge_client_slug', ''));
 
         if ($chosenSlug === '') {
@@ -197,8 +195,9 @@ class McpAuthorizationController
 
     public function deny(Request $request, ResponseInterface $psrResponse): Response
     {
-        $authRequest = $this->getAuthRequestFromSession($request);
-        $request->session()->forget('mcp_oauth_locked_client_slug');
+        /** @var ForgeUser $user */
+        $user = $this->guard()->user();
+        [$authRequest] = $this->pendingAuthStore->consume($request, $user);
         $authRequest->setAuthorizationApproved(false);
 
         return $this->withErrorHandling(fn () => $this->convertResponse(

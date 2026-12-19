@@ -3,6 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Cache-Control" content="no-store">
     <title>Authorize Forge MCP Connection</title>
     <style>
         body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 2rem; }
@@ -24,7 +25,7 @@
     <div class="card">
         <h1>Authorize Forge MCP Connection</h1>
         <p class="sub">
-            <strong>{{ $oauthClient->name }}</strong> is requesting staging diagnostic access on behalf of
+            <strong>{{ $oauthClient->name }}</strong> is requesting diagnostic MCP access on behalf of
             <strong>{{ $user->email }}</strong>.
         </p>
 
