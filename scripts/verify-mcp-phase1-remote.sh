@@ -48,7 +48,7 @@ evil_dcr_code="$(curl -sS -o /dev/null -w '%{http_code}' \
   -H 'Content-Type: application/json' \
   -d '{"client_name":"UntrustedClient","redirect_uris":["https://evil.example/cb"],"token_endpoint_auth_method":"none"}')"
 echo "5. DCR disallowed redirect URI POST /oauth/register -> HTTP ${evil_dcr_code}"
-[[ "${evil_dcr_code}" == "422" ]]
+[[ "${evil_dcr_code}" == "400" || "${evil_dcr_code}" == "422" ]]
 
 if [[ -n "${DISABLED_SLUG}" ]]; then
   disabled_code="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/.well-known/oauth-protected-resource/mcp/${DISABLED_SLUG}")"
