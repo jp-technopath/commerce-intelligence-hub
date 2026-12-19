@@ -4,7 +4,7 @@ namespace App\Services;
 
 class PayloadRedactor
 {
-    private const SENSITIVE_KEY_PATTERN = '/(?:authorization|cookie|password|secret|token|credential|private[_-]?key|refresh[_-]?token)/i';
+    private const SENSITIVE_KEY_PATTERN = '/(?:authorization|cookie|password|secret|token|credential|private[_-]?key|refresh[_-]?token|code[_-]?verifier|code[_-]?challenge)/i';
 
     public function redact(mixed $value): mixed
     {

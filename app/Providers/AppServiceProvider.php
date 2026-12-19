@@ -51,10 +51,61 @@ class AppServiceProvider extends ServiceProvider
         $this->app->scoped(\App\Services\Intelligence\DataQualification\FindingFreshnessService::class);
         $this->app->scoped(\App\Services\Intelligence\InitiativeAggregationService::class);
         $this->app->scoped(\App\Services\Intelligence\FindingDashboardCacheService::class);
+
+        // Configure Passport static flags before PassportServiceProvider::boot() registers routes.
+        \Laravel\Passport\Passport::$deviceCodeGrantEnabled = false;
+        \Laravel\Passport\Passport::$registersJsonApiRoutes = false;
+        \Laravel\Passport\Passport::$validateKeyPermissions = false;
+
+        // Enforce single-customer binding and active authorization on every Passport access & refresh issuance.
+        $this->app->singleton(
+            \Laravel\Passport\Bridge\AccessTokenRepository::class,
+            \App\Services\Mcp\OAuth\McpBridgeAccessTokenRepository::class,
+        );
     }
 
     public function boot(): void
     {
+        \Laravel\Passport\Passport::tokensExpireIn(now()->addMinutes((int) config('mcp.access_token_ttl_minutes', 60)));
+        \Laravel\Passport\Passport::refreshTokensExpireIn(now()->addDays((int) config('mcp.refresh_token_ttl_days', 14)));
+
+        \Illuminate\Support\Facades\RateLimiter::for('mcp-requests', function (\Illuminate\Http\Request $request) {
+            $user = $request->user('api') ?? $request->user();
+            $client = $request->route('client');
+            $key = ($user?->id ?? $request->ip()) . '|' . ($client?->id ?? 'global');
+
+            return \Illuminate\Cache\RateLimiting\Limit::perMinute((int) config('mcp.rate_limits.requests_per_minute', 60))
+                ->by($key);
+        });
+
+        \Illuminate\Support\Facades\RateLimiter::for('mcp-dcr', function (\Illuminate\Http\Request $request) {
+            return \Illuminate\Cache\RateLimiting\Limit::perMinute((int) config('mcp.rate_limits.dcr_per_minute', 10))
+                ->by((string) $request->ip());
+        });
+
+        \Illuminate\Support\Facades\Auth::resolved(function ($auth): void {
+            $auth->extend('passport_bearer', function ($app, $name, array $config) use ($auth) {
+                $guard = new \App\Services\Mcp\OAuth\StatelessPassportGuard(
+                    $app->make(\League\OAuth2\Server\ResourceServer::class),
+                    new \Laravel\Passport\PassportUserProvider(
+                        $auth->createUserProvider($config['provider']),
+                        $config['provider'],
+                    ),
+                    $app->make(\Laravel\Passport\ClientRepository::class),
+                    $app->make('encrypter'),
+                    $app->make('request'),
+                );
+
+                $app->refresh('request', $guard, 'setRequest');
+
+                return $guard;
+            });
+        });
+
+        \Laravel\Passport\Passport::tokensCan([
+            \App\Services\Mcp\McpAuthorizationService::SCOPE_USE => 'Use Forge MCP server',
+        ]);
+
         $flushRequestCaches = function (): void {
             \App\Support\CommerceCurrency::clearCache();
             \App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::clearCache();

@@ -169,17 +169,54 @@ class GoogleOAuthController extends Controller
         $nonce = Str::random(40);
         $request->session()->put('google_login_nonce', $nonce);
 
+        $intended = $this->sanitizeInternalRedirect($request->session()->get('url.intended'));
+
         $client = $this->buildLoginClient();
 
         $state = base64_encode(json_encode([
             'purpose'     => 'login',
             'nonce'       => $nonce,
-            'redirect_to' => '/admin',
+            'redirect_to' => $intended,
         ]));
 
         $client->setState($state);
 
         return redirect()->away($client->createAuthUrl());
+    }
+
+    /**
+     * Restrict post-login redirect targets to internal paths only (prevent open redirects).
+     */
+    private function sanitizeInternalRedirect(?string $candidate): string
+    {
+        if (! is_string($candidate) || trim($candidate) === '') {
+            return '/admin';
+        }
+
+        $candidate = trim($candidate);
+
+        if (str_starts_with($candidate, '/') && ! str_starts_with($candidate, '//') && ! str_starts_with($candidate, '/\\')) {
+            return $candidate;
+        }
+
+        $appParts = parse_url(url('/'));
+        $targetParts = parse_url($candidate);
+
+        if (
+            is_array($appParts)
+            && is_array($targetParts)
+            && isset($targetParts['scheme'], $targetParts['host'], $appParts['scheme'], $appParts['host'])
+            && strtolower($targetParts['scheme']) === strtolower($appParts['scheme'])
+            && strtolower($targetParts['host']) === strtolower($appParts['host'])
+            && ($targetParts['port'] ?? null) === ($appParts['port'] ?? null)
+        ) {
+            $path = $targetParts['path'] ?? '/admin';
+            $query = isset($targetParts['query']) && $targetParts['query'] !== '' ? '?' . $targetParts['query'] : '';
+
+            return (str_starts_with($path, '/') ? $path : '/' . $path) . $query;
+        }
+
+        return '/admin';
     }
 
     /**
@@ -273,7 +310,9 @@ class GoogleOAuthController extends Controller
 
         Auth::guard('web')->login($user, remember: true);
 
-        $redirectTo = $state['redirect_to'] ?? '/admin';
+        $redirectTo = $this->sanitizeInternalRedirect(
+            $request->session()->pull('url.intended') ?? ($state['redirect_to'] ?? '/admin')
+        );
 
         return redirect($redirectTo);
     }

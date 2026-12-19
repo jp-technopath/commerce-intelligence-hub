@@ -14,4 +14,7 @@ production_*.sql
 docker-compose.yml
 phpunit.xml
 npm-debug.log*
+storage/*.key
+storage/credentials
+mcp-server
 

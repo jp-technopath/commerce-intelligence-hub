@@ -16,6 +16,8 @@ class ContainerRuntimeContractTest extends TestCase
         $this->assertStringContainsString('production_*.sql', $dockerIgnore);
         $this->assertStringContainsString('vendor', $dockerIgnore);
         $this->assertStringContainsString('node_modules', $dockerIgnore);
+        $this->assertStringContainsString('storage/*.key', $dockerIgnore);
+        $this->assertStringContainsString('mcp-server', $dockerIgnore);
     }
 
     #[DataProvider('runtimeRoles')]

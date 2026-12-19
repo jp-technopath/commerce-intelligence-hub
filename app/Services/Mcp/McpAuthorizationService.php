@@ -1,0 +1,265 @@
+<?php
+
+namespace App\Services\Mcp;
+
+use App\Enums\ClientStatus;
+use App\Models\Client;
+use App\Models\McpAuditLog;
+use App\Models\Project;
+use App\Models\Role;
+use App\Models\User;
+use App\Models\UserRoleAssignment;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Laravel\Passport\RefreshToken;
+use Laravel\Passport\Token;
+use League\OAuth2\Server\Entities\ScopeEntityInterface;
+
+class McpAuthorizationService
+{
+    public const SCOPE_USE = 'mcp:use';
+
+    public const CLIENT_SCOPE_PREFIX = 'mcp:client:';
+
+    public static function clientScope(Client|string $client): string
+    {
+        $slug = $client instanceof Client ? (string) $client->slug : $client;
+
+        return self::CLIENT_SCOPE_PREFIX . $slug;
+    }
+
+    /**
+     * @param  iterable<int, ScopeEntityInterface|string>  $scopes
+     * @return list<string>
+     */
+    public static function extractClientSlugsFromScopes(iterable $scopes): array
+    {
+        $slugs = [];
+
+        foreach ($scopes as $scope) {
+            $id = $scope instanceof ScopeEntityInterface ? $scope->getIdentifier() : (string) $scope;
+            if (str_starts_with($id, self::CLIENT_SCOPE_PREFIX)) {
+                $slug = substr($id, strlen(self::CLIENT_SCOPE_PREFIX));
+                if ($slug !== '') {
+                    $slugs[] = $slug;
+                }
+            }
+        }
+
+        return array_values(array_unique($slugs));
+    }
+
+    /**
+     * Fail-closed tenant authorization for MCP.
+     *
+     * Intentionally bypasses legacy fallbacks in User::isSuperAdmin() (domain
+     * email wildcarding, empty-assignment bootstrap fallback, and global is_admin
+     * without an explicit active UserRoleAssignment row).
+     */
+    public function isUserAuthorizedForClient(User $user, Client $client): bool
+    {
+        $assignments = UserRoleAssignment::query()
+            ->where('user_id', $user->id)
+            ->currentlyActive()
+            ->with('role')
+            ->get();
+
+        if ($assignments->isEmpty()) {
+            return false;
+        }
+
+        $clientProjectIds = null;
+
+        foreach ($assignments as $assignment) {
+            $roleName = $assignment->role?->name;
+            if ($roleName === null) {
+                continue;
+            }
+
+            // Global or client-specific super_admin assignment must still be an active row.
+            if (in_array($roleName, [Role::ROLE_SUPER_ADMIN, 'Super Admin'], true)) {
+                if ($assignment->client_id === null || (int) $assignment->client_id === (int) $client->id) {
+                    return true;
+                }
+            }
+
+            if ($assignment->client_id !== null && (int) $assignment->client_id === (int) $client->id) {
+                return true;
+            }
+
+            if ($assignment->project_id !== null) {
+                $clientProjectIds ??= Project::query()
+                    ->where('client_id', $client->id)
+                    ->pluck('id')
+                    ->map(static fn ($id): int => (int) $id)
+                    ->all();
+
+                if (in_array((int) $assignment->project_id, $clientProjectIds, true)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @return Collection<int, Client>
+     */
+    public function getAuthorizedMcpClientsForUser(User $user): Collection
+    {
+        if (! (bool) config('mcp.enabled', true)) {
+            return collect();
+        }
+
+        return Client::query()
+            ->where('mcp_enabled', true)
+            ->where('status', ClientStatus::Active->value)
+            ->orderBy('name')
+            ->get()
+            ->filter(fn (Client $client): bool => $this->isUserAuthorizedForClient($user, $client))
+            ->values();
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function activeRoleNamesForClient(User $user, Client $client): array
+    {
+        $clientProjectIds = Project::query()
+            ->where('client_id', $client->id)
+            ->pluck('id')
+            ->map(static fn ($id): int => (int) $id)
+            ->all();
+
+        return UserRoleAssignment::query()
+            ->where('user_id', $user->id)
+            ->currentlyActive()
+            ->with('role')
+            ->get()
+            ->filter(function (UserRoleAssignment $assignment) use ($client, $clientProjectIds): bool {
+                $roleName = $assignment->role?->name;
+                if ($roleName === null) {
+                    return false;
+                }
+
+                if (in_array($roleName, [Role::ROLE_SUPER_ADMIN, 'Super Admin'], true)) {
+                    return $assignment->client_id === null || (int) $assignment->client_id === (int) $client->id;
+                }
+
+                if ($assignment->client_id !== null && (int) $assignment->client_id === (int) $client->id) {
+                    return true;
+                }
+
+                return $assignment->project_id !== null
+                    && in_array((int) $assignment->project_id, $clientProjectIds, true);
+            })
+            ->map(static fn (UserRoleAssignment $assignment): string => (string) $assignment->role->name)
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Toggle client MCP operational control immediately, syncing Passport scopes
+     * and optionally revoking all active tokens bound to this customer.
+     */
+    public function setClientMcpAccess(
+        Client $client,
+        bool $enabled,
+        ?User $actor = null,
+        ?string $reason = null,
+        bool $revokeTokens = false,
+    ): int {
+        $revokedCount = 0;
+
+        DB::transaction(function () use ($client, $enabled, $reason, $revokeTokens, &$revokedCount): void {
+            $client->mcp_enabled = $enabled;
+            $client->mcp_disabled_reason = $enabled ? null : ($reason ?: 'Disabled by operator');
+            $client->mcp_disabled_at = $enabled ? null : now();
+            $client->save();
+
+            if (! $enabled && $revokeTokens) {
+                $revokedCount = $this->revokeTokensForClient($client);
+            }
+        });
+
+        app(McpScopeRegistrar::class)->sync();
+
+        if (Schema::hasTable('mcp_audit_logs')) {
+            McpAuditLog::create([
+                'correlation_id' => (string) Str::uuid(),
+                'client_id' => $client->id,
+                'user_id' => $actor?->id,
+                'event_type' => $enabled ? 'mcp_client_enabled' : 'mcp_client_disabled',
+                'status' => 'success',
+                'http_status' => 200,
+                'redacted_params_json' => [
+                    'mcp_enabled' => $enabled,
+                    'reason' => $reason,
+                    'tokens_revoked' => $revokedCount,
+                ],
+                'ip_address' => request()?->ip(),
+            ]);
+        }
+
+        return $revokedCount;
+    }
+
+    /**
+     * Revoke all active access & refresh tokens scoped to the given customer.
+     */
+    public function revokeTokensForClient(Client $client, ?User $user = null): int
+    {
+        if (! Schema::hasTable('oauth_access_tokens')) {
+            return 0;
+        }
+
+        $targetScope = self::clientScope($client);
+
+        $matchingTokenIds = Token::query()
+            ->where('revoked', false)
+            ->when($user !== null, fn ($q) => $q->where('user_id', $user->id))
+            ->get()
+            ->filter(function (Token $token) use ($targetScope): bool {
+                $scopes = is_array($token->scopes) ? $token->scopes : [];
+
+                return in_array($targetScope, $scopes, true);
+            })
+            ->pluck('id')
+            ->values()
+            ->all();
+
+        if ($matchingTokenIds === []) {
+            return 0;
+        }
+
+        Token::query()->whereIn('id', $matchingTokenIds)->update(['revoked' => true]);
+
+        if (Schema::hasTable('oauth_refresh_tokens')) {
+            RefreshToken::query()
+                ->whereIn('access_token_id', $matchingTokenIds)
+                ->update(['revoked' => true]);
+        }
+
+        if (Schema::hasTable('mcp_audit_logs')) {
+            McpAuditLog::create([
+                'correlation_id' => (string) Str::uuid(),
+                'client_id' => $client->id,
+                'user_id' => $user?->id ?? auth()->id(),
+                'event_type' => 'oauth_tokens_revoked_for_client',
+                'status' => 'revoked',
+                'http_status' => 200,
+                'redacted_params_json' => [
+                    'scope' => $targetScope,
+                    'revoked_token_count' => count($matchingTokenIds),
+                ],
+                'ip_address' => request()?->ip(),
+            ]);
+        }
+
+        return count($matchingTokenIds);
+    }
+}

@@ -10,6 +10,8 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 
 class Client extends Model
 {
@@ -17,6 +19,7 @@ class Client extends Model
 
     protected $fillable = [
         'name',
+        'slug',
         'industry',
         'platform_type',
         'jira_project_key',
@@ -24,6 +27,9 @@ class Client extends Model
         'currency',
         'monthly_allocated_hours',
         'status',
+        'mcp_enabled',
+        'mcp_disabled_at',
+        'mcp_disabled_reason',
         'project_lead_id',
         'notes',
         'business_context',
@@ -36,10 +42,74 @@ class Client extends Model
     protected $casts = [
         'status' => ClientStatus::class,
         'monthly_allocated_hours' => 'integer',
+        'mcp_enabled' => 'boolean',
+        'mcp_disabled_at' => 'datetime',
         'monitoring_config' => 'array',
         'business_profile_json' => 'array',
         'is_internal' => 'boolean',
     ];
+
+    public static function generateUniqueSlug(string $name, ?int $ignoreId = null): string
+    {
+        $base = Str::limit(Str::slug($name) ?: 'client', 88, '');
+        $candidate = $base;
+        $counter = 2;
+
+        if (! Schema::hasTable('clients') || ! Schema::hasColumn('clients', 'slug')) {
+            return $candidate;
+        }
+
+        while (static::query()
+            ->where('slug', $candidate)
+            ->when($ignoreId !== null, fn (Builder $q) => $q->where('id', '!=', $ignoreId))
+            ->exists()
+        ) {
+            $candidate = "{$base}-{$counter}";
+            $counter++;
+        }
+
+        return $candidate;
+    }
+
+    /**
+     * Explicit fail-closed operational control check for MCP access.
+     */
+    public function isMcpEnabled(): bool
+    {
+        if (! (bool) config('mcp.enabled', true)) {
+            return false;
+        }
+
+        if (! (bool) $this->mcp_enabled) {
+            return false;
+        }
+
+        $statusValue = $this->status instanceof ClientStatus
+            ? $this->status->value
+            : (string) $this->status;
+
+        if ($statusValue !== ClientStatus::Active->value) {
+            return false;
+        }
+
+        if (! (bool) config('mcp.allow_external_customers', false)) {
+            if (! $this->isInternal() || $this->integrations()->exists()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public function mcpAuditLogs(): HasMany
+    {
+        return $this->hasMany(McpAuditLog::class);
+    }
+
+    public function mcpUsageDailyRollups(): HasMany
+    {
+        return $this->hasMany(McpUsageDailyRollup::class);
+    }
 
     // ── Monitoring config helpers ────────────────────────────────────────
 
@@ -243,6 +313,23 @@ class Client extends Model
     protected static function booted(): void
     {
         static::saving(function (Client $client) {
+            if (Schema::hasColumn('clients', 'slug')) {
+                if (blank($client->slug) && filled($client->name)) {
+                    $client->slug = static::generateUniqueSlug($client->name, $client->id);
+                } elseif (filled($client->slug)) {
+                    $client->slug = Str::slug((string) $client->slug) ?: static::generateUniqueSlug((string) $client->name, $client->id);
+                }
+            }
+
+            if (Schema::hasColumn('clients', 'mcp_enabled') && $client->isDirty('mcp_enabled')) {
+                if ((bool) $client->mcp_enabled) {
+                    $client->mcp_disabled_at = null;
+                    $client->mcp_disabled_reason = null;
+                } else {
+                    $client->mcp_disabled_at ??= now();
+                }
+            }
+
             if ($client->exists && $client->isDirty('monitoring_config')) {
                 $original = $client->getOriginal('monitoring_config');
                 if (is_string($original)) {
@@ -265,6 +352,31 @@ class Client extends Model
         static::saved(function (Client $client) {
             if ($client->project_lead_id) {
                 $client->reattributeMeetingsToLead();
+            }
+
+            if ($client->wasChanged('mcp_enabled') || $client->wasChanged('mcp_disabled_reason')) {
+                app(\App\Services\Mcp\McpScopeRegistrar::class)->sync();
+
+                if (Schema::hasTable('client_configuration_audits')) {
+                    app(\App\Services\Configuration\ClientConfigurationManager::class)->recordAudit(
+                        clientId: (int) $client->id,
+                        integrationId: null,
+                        actorUserId: auth()->id(),
+                        configScope: 'client.mcp_access',
+                        version: 1,
+                        changedKeys: array_values(array_intersect(array_keys($client->getChanges()), ['mcp_enabled', 'mcp_disabled_at', 'mcp_disabled_reason'])),
+                        before: [
+                            'mcp_enabled' => (bool) $client->getOriginal('mcp_enabled'),
+                            'mcp_disabled_reason' => $client->getOriginal('mcp_disabled_reason'),
+                        ],
+                        after: [
+                            'mcp_enabled' => (bool) $client->mcp_enabled,
+                            'mcp_disabled_reason' => $client->mcp_disabled_reason,
+                        ],
+                        source: app()->runningInConsole() ? 'cli_or_test' : 'filament_or_web',
+                        ipAddress: request()?->ip(),
+                    );
+                }
             }
         });
     }

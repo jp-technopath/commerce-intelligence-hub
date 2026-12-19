@@ -266,6 +266,74 @@ class ClientResource extends Resource
                                 ->columnSpanFull(),
                         ]),
 
+                    // ── Tab 4: MCP Access & Usage ─────────────────────
+                    Forms\Components\Tabs\Tab::make('MCP Access')
+                        ->icon('heroicon-o-shield-check')
+                        ->visible(fn () => auth()->user()?->isSuperAdmin() || auth()->user()?->hasPermission('platform_settings.manage') || auth()->user()?->hasPermission('clients.manage'))
+                        ->schema([
+                            Forms\Components\Section::make('Customer MCP Access Control')
+                                ->description('Operational kill switch for external AI connectors (ChatGPT / Claude). Disabling immediately blocks all MCP endpoints and OAuth authorizations for this customer.')
+                                ->schema([
+                                    Forms\Components\Toggle::make('mcp_enabled')
+                                        ->label('Enable MCP Endpoint Access')
+                                        ->helperText('Defaults to disabled (fail-closed).')
+                                        ->default(false)
+                                        ->columnSpanFull(),
+
+                                    Forms\Components\TextInput::make('slug')
+                                        ->label('MCP Endpoint Slug')
+                                        ->helperText('Customer-specific URL segment: /mcp/{slug}')
+                                        ->alphaDash()
+                                        ->maxLength(100)
+                                        ->unique(ignoreRecord: true),
+
+                                    Forms\Components\TextInput::make('mcp_disabled_reason')
+                                        ->label('Disabled Reason (optional audit note)')
+                                        ->maxLength(255)
+                                        ->placeholder('e.g. Incident response or subscription paused'),
+
+                                    Forms\Components\Placeholder::make('mcp_endpoint_preview')
+                                        ->label('MCP Endpoint URL')
+                                        ->content(fn (?Client $record): string => $record?->slug
+                                            ? url("/mcp/{$record->slug}")
+                                            : 'Save client to generate MCP endpoint URL.'),
+                                ])
+                                ->columns(2),
+
+                            Forms\Components\Section::make('30-Day MCP Usage Summary')
+                                ->schema([
+                                    Forms\Components\Placeholder::make('mcp_usage_summary')
+                                        ->label('')
+                                        ->content(function (?Client $record): HtmlString {
+                                            if (! $record) {
+                                                return new HtmlString('<div class="text-sm text-gray-500">Save client first to view MCP usage.</div>');
+                                            }
+
+                                            $summary = app(\App\Services\Mcp\McpUsageTracker::class)->summarizeForClient($record, 30);
+
+                                            $html = '<div class="text-sm space-y-2">';
+                                            $html .= '<div><strong>Invocations (30d):</strong> ' . (int) $summary['total_invocations']
+                                                . ' &middot; <strong>Successes:</strong> ' . (int) $summary['total_successes']
+                                                . ' &middot; <strong>Errors:</strong> ' . (int) $summary['total_errors']
+                                                . '</div>';
+
+                                            if ($summary['by_tool'] !== []) {
+                                                $html .= '<div class="mt-2"><strong>By Tool:</strong> ';
+                                                $parts = array_map(
+                                                    static fn (array $row): string => e((string) $row['tool_name']) . ' (' . (int) $row['invocations'] . ')',
+                                                    $summary['by_tool']
+                                                );
+                                                $html .= implode(', ', $parts) . '</div>';
+                                            }
+
+                                            $html .= '</div>';
+
+                                            return new HtmlString($html);
+                                        })
+                                        ->columnSpanFull(),
+                                ]),
+                        ]),
+
                 ])
                 ->columnSpanFull(),
         ]);
@@ -296,6 +364,11 @@ class ClientResource extends Resource
                         'warning' => ClientStatus::Onboarding->value,
                         'info' => ClientStatus::Paused->value,
                     ]),
+
+                Tables\Columns\IconColumn::make('mcp_enabled')
+                    ->label('MCP')
+                    ->boolean()
+                    ->toggleable(),
 
                 Tables\Columns\TextColumn::make('projectLead.name')
                     ->label('Project Lead')
