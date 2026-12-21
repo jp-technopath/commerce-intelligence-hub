@@ -329,6 +329,31 @@ class IntegrationResource extends Resource
                     ->revealable()
                     ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
 
+                Forms\Components\TextInput::make('adobe_mcp_write_access_token')
+                    ->label('Dedicated MCP Content Write Token (Optional, Phase 3)')
+                    ->helperText('Separate Magento Integration token strictly scoped to Product Content PUT writes (no Orders, Customers PII, Pricing, or Delete ACLs). Must differ from sync and read-only tokens.')
+                    ->password()
+                    ->revealable()
+                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
+
+                Forms\Components\TextInput::make('adobe_mcp_write_consumer_key')
+                    ->label('MCP Write OAuth 1.0a Consumer Key (Optional)')
+                    ->password()
+                    ->revealable()
+                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
+
+                Forms\Components\TextInput::make('adobe_mcp_write_consumer_secret')
+                    ->label('MCP Write OAuth 1.0a Consumer Secret (Optional)')
+                    ->password()
+                    ->revealable()
+                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
+
+                Forms\Components\TextInput::make('adobe_mcp_write_access_token_secret')
+                    ->label('MCP Write OAuth 1.0a Access Token Secret (Optional)')
+                    ->password()
+                    ->revealable()
+                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
+
                 Forms\Components\TextInput::make('adobe_admin_username')
                     ->label('Admin Username')
                     ->helperText('Magento admin user with REST API access (if not using Integration Access Token above)')
@@ -570,14 +595,18 @@ class IntegrationResource extends Resource
 
         if ($integrationType === 'adobe_commerce') {
             $data['credentials_json'] = array_merge($existing, array_filter([
-                'base_url'                => $data['adobe_base_url'] ?? null,
-                'access_token'            => $data['adobe_access_token'] ?? null,
-                'mcp_access_token'        => $data['adobe_mcp_access_token'] ?? null,
-                'mcp_consumer_key'        => $data['adobe_mcp_consumer_key'] ?? null,
-                'mcp_consumer_secret'     => $data['adobe_mcp_consumer_secret'] ?? null,
-                'mcp_access_token_secret' => $data['adobe_mcp_access_token_secret'] ?? null,
-                'admin_username'          => $data['adobe_admin_username'] ?? null,
-                'admin_password'          => $data['adobe_admin_password'] ?? null,
+                'base_url'                      => $data['adobe_base_url'] ?? null,
+                'access_token'                  => $data['adobe_access_token'] ?? null,
+                'mcp_access_token'              => $data['adobe_mcp_access_token'] ?? null,
+                'mcp_consumer_key'              => $data['adobe_mcp_consumer_key'] ?? null,
+                'mcp_consumer_secret'           => $data['adobe_mcp_consumer_secret'] ?? null,
+                'mcp_access_token_secret'       => $data['adobe_mcp_access_token_secret'] ?? null,
+                'mcp_write_access_token'        => $data['adobe_mcp_write_access_token'] ?? null,
+                'mcp_write_consumer_key'        => $data['adobe_mcp_write_consumer_key'] ?? null,
+                'mcp_write_consumer_secret'     => $data['adobe_mcp_write_consumer_secret'] ?? null,
+                'mcp_write_access_token_secret' => $data['adobe_mcp_write_access_token_secret'] ?? null,
+                'admin_username'                => $data['adobe_admin_username'] ?? null,
+                'admin_password'                => $data['adobe_admin_password'] ?? null,
             ]));
         }
 
@@ -605,6 +634,10 @@ class IntegrationResource extends Resource
             $data['adobe_mcp_consumer_key'],
             $data['adobe_mcp_consumer_secret'],
             $data['adobe_mcp_access_token_secret'],
+            $data['adobe_mcp_write_access_token'],
+            $data['adobe_mcp_write_consumer_key'],
+            $data['adobe_mcp_write_consumer_secret'],
+            $data['adobe_mcp_write_access_token_secret'],
             $data['adobe_bearer_token'],
             $data['adobe_base_url'],
             $data['adobe_admin_username'],
@@ -645,14 +678,18 @@ class IntegrationResource extends Resource
         }
 
         if ($type === 'adobe_commerce') {
-            $data['adobe_base_url']                  = $credentials['base_url'] ?? null;
-            $data['adobe_access_token']              = $credentials['access_token'] ?? $credentials['bearer_token'] ?? null;
-            $data['adobe_mcp_access_token']          = $credentials['mcp_access_token'] ?? null;
-            $data['adobe_mcp_consumer_key']          = $credentials['mcp_consumer_key'] ?? null;
-            $data['adobe_mcp_consumer_secret']       = $credentials['mcp_consumer_secret'] ?? null;
-            $data['adobe_mcp_access_token_secret']   = $credentials['mcp_access_token_secret'] ?? null;
-            $data['adobe_admin_username']            = $credentials['admin_username'] ?? null;
-            $data['adobe_admin_password']            = $credentials['admin_password'] ?? null;
+            $data['adobe_base_url']                       = $credentials['base_url'] ?? null;
+            $data['adobe_access_token']                   = $credentials['access_token'] ?? $credentials['bearer_token'] ?? null;
+            $data['adobe_mcp_access_token']               = $credentials['mcp_access_token'] ?? null;
+            $data['adobe_mcp_consumer_key']               = $credentials['mcp_consumer_key'] ?? null;
+            $data['adobe_mcp_consumer_secret']            = $credentials['mcp_consumer_secret'] ?? null;
+            $data['adobe_mcp_access_token_secret']        = $credentials['mcp_access_token_secret'] ?? null;
+            $data['adobe_mcp_write_access_token']         = $credentials['mcp_write_access_token'] ?? null;
+            $data['adobe_mcp_write_consumer_key']         = $credentials['mcp_write_consumer_key'] ?? null;
+            $data['adobe_mcp_write_consumer_secret']      = $credentials['mcp_write_consumer_secret'] ?? null;
+            $data['adobe_mcp_write_access_token_secret']  = $credentials['mcp_write_access_token_secret'] ?? null;
+            $data['adobe_admin_username']                 = $credentials['admin_username'] ?? null;
+            $data['adobe_admin_password']                 = $credentials['admin_password'] ?? null;
         }
 
         if ($type === 'new_relic') {

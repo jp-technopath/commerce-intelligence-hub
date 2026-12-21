@@ -16,6 +16,10 @@ class Role extends Model
     public const ROLE_ANALYST = 'analyst';
     public const ROLE_CLIENT_USER = 'client_user';
     public const ROLE_ENGINEER = 'engineer';
+    public const ROLE_MCP_CONTENT_PROPOSER = 'mcp_content_proposer';
+    public const ROLE_MCP_CONTENT_REVIEWER = 'mcp_content_reviewer';
+    public const ROLE_MCP_CONTENT_APPROVER = 'mcp_content_approver';
+    public const ROLE_MCP_CONTENT_PUBLISHER = 'mcp_content_publisher';
 
     protected $fillable = [
         'name',

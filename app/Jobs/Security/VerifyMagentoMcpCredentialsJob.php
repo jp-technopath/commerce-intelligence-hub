@@ -27,6 +27,7 @@ class VerifyMagentoMcpCredentialsJob implements ShouldQueue
         public readonly int $clientId,
         public readonly string $auditId,
         public readonly bool $allowSharedToken = false,
+        public readonly string $mode = 'read',
     ) {
         $this->onQueue('default');
     }
@@ -40,25 +41,30 @@ class VerifyMagentoMcpCredentialsJob implements ShouldQueue
             return;
         }
 
-        $report = $verifier->verify($client, $this->allowSharedToken);
+        $report = $verifier->verify($client, $this->allowSharedToken, $this->mode);
         $passed = (bool) ($report['least_privilege_compliant'] ?? false);
 
         // Normalize key names so PayloadRedactor does not mask non-secret boolean metadata flags.
         $auditPayload = $report;
         $auditPayload['dedicated_mcp_bearer_configured'] = (bool) ($report['has_dedicated_mcp_token'] ?? false);
         $auditPayload['dedicated_mcp_oauth1_configured'] = (bool) ($report['has_dedicated_mcp_oauth1'] ?? false);
+        $auditPayload['dedicated_mcp_write_bearer_configured'] = (bool) ($report['has_dedicated_mcp_write_token'] ?? false);
+        $auditPayload['dedicated_mcp_write_oauth1_configured'] = (bool) ($report['has_dedicated_mcp_write_oauth1'] ?? false);
         $auditPayload['shared_sync_auth_configured'] = (bool) ($report['has_shared_access_token'] ?? false);
         $auditPayload['admin_login_configured'] = (bool) ($report['has_admin_username_password'] ?? false);
         $auditPayload['direct_db_configured'] = (bool) ($report['has_direct_db_credentials'] ?? false);
         $auditPayload['isolated_from_sync_auth'] = (bool) ($report['distinct_from_sync_credentials'] ?? false);
+        $auditPayload['isolated_from_read_mcp_auth'] = (bool) ($report['distinct_from_read_mcp_credentials'] ?? true);
         $auditPayload['auth_source_used'] = $report['token_source_used'] ?? null;
 
         unset(
             $auditPayload['has_dedicated_mcp_token'],
+            $auditPayload['has_dedicated_mcp_write_token'],
             $auditPayload['has_shared_access_token'],
             $auditPayload['has_admin_username_password'],
             $auditPayload['has_direct_db_credentials'],
             $auditPayload['distinct_from_sync_credentials'],
+            $auditPayload['distinct_from_read_mcp_credentials'],
             $auditPayload['token_source_used'],
         );
 

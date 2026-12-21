@@ -22,6 +22,8 @@ class MagentoApiTransport
 
     public const MODE_MCP_READ = 'mcp_read';
 
+    public const MODE_MCP_WRITE = 'mcp_write';
+
     public function __construct(
         private readonly Integration $integration,
         private readonly string $credentialMode = self::MODE_SYNC,
@@ -133,6 +135,80 @@ class MagentoApiTransport
             'auth_scheme' => 'bearer',
             'refreshable' => $tokenMeta['refreshable'],
             'distinct_from_sync' => $distinctFromSync,
+        ];
+    }
+
+    /**
+     * Build Authorization headers strictly from dedicated Phase 3 MCP write credentials.
+     * Enforces non-overlap against both batch sync credentials and read-only MCP credentials.
+     *
+     * @return array{
+     *     headers: array<string, string>,
+     *     source: string,
+     *     auth_scheme: string,
+     *     distinct_from_sync: bool,
+     *     distinct_from_read_mcp: bool
+     * }
+     */
+    public function buildMcpWriteAuthHeaders(string $httpMethod, string $fullUrl): array
+    {
+        if ($this->credentialMode !== self::MODE_MCP_WRITE) {
+            throw new MagentoCredentialPolicyException('Write authentication requires MagentoApiTransport::MODE_MCP_WRITE.');
+        }
+
+        $creds = $this->credentials();
+        $writeToken = trim((string) ($creds['mcp_write_access_token'] ?? ''));
+
+        if ($writeToken === '') {
+            throw new MagentoCredentialPolicyException(
+                'Dedicated MCP write credentials (mcp_write_access_token) are not configured on this Adobe Commerce integration.'
+            );
+        }
+
+        $syncToken = trim((string) ($creds['access_token'] ?? ($creds['bearer_token'] ?? '')));
+        $readToken = trim((string) ($creds['mcp_access_token'] ?? ''));
+
+        if ($syncToken !== '' && hash_equals($syncToken, $writeToken)) {
+            throw new MagentoCredentialPolicyException(
+                'MCP write token must be separate from Adobe Commerce synchronization credentials.'
+            );
+        }
+
+        if ($readToken !== '' && hash_equals($readToken, $writeToken)) {
+            throw new MagentoCredentialPolicyException(
+                'MCP write token must be separate from read-only MCP credentials.'
+            );
+        }
+
+        $consumerKey = trim((string) ($creds['mcp_write_consumer_key'] ?? ''));
+        $consumerSecret = trim((string) ($creds['mcp_write_consumer_secret'] ?? ''));
+        $tokenSecret = trim((string) ($creds['mcp_write_access_token_secret'] ?? ''));
+
+        if ($consumerKey !== '' && $consumerSecret !== '' && $tokenSecret !== '') {
+            $header = (new MagentoOAuth1Signer())->buildAuthorizationHeader(
+                httpMethod: $httpMethod,
+                fullUrl: $fullUrl,
+                consumerKey: $consumerKey,
+                consumerSecret: $consumerSecret,
+                accessToken: $writeToken,
+                accessTokenSecret: $tokenSecret,
+            );
+
+            return [
+                'headers' => ['Authorization' => $header],
+                'source' => 'dedicated_mcp_write_oauth1',
+                'auth_scheme' => 'oauth1_hmac_sha256',
+                'distinct_from_sync' => true,
+                'distinct_from_read_mcp' => true,
+            ];
+        }
+
+        return [
+            'headers' => ['Authorization' => 'Bearer ' . $writeToken],
+            'source' => 'dedicated_mcp_write_token',
+            'auth_scheme' => 'bearer',
+            'distinct_from_sync' => true,
+            'distinct_from_read_mcp' => true,
         ];
     }
 
@@ -302,6 +378,10 @@ class MagentoApiTransport
         $creds ??= $this->credentials();
 
         foreach ([
+            'mcp_write_consumer_key',
+            'mcp_write_consumer_secret',
+            'mcp_write_access_token',
+            'mcp_write_access_token_secret',
             'mcp_consumer_key',
             'mcp_consumer_secret',
             'mcp_access_token',

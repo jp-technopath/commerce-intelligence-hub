@@ -35,6 +35,9 @@ class GetCustomerContextAndRulesTool extends AbstractCommerceReadTool
     {
         return $this->runReadTool(function (Client $client) use ($contextService): array {
             $ctx = $contextService->resolveForClient($client);
+            $proposalWorkflowActive = (bool) config('mcp.writes_enabled', false)
+                && $client->isMcpWritesEnabled()
+                && (bool) ($ctx['policy']['writes_enabled'] ?? false);
 
             return [
                 'client' => [
@@ -48,13 +51,17 @@ class GetCustomerContextAndRulesTool extends AbstractCommerceReadTool
                 'configuration_version' => $ctx['configuration_version'],
                 'config_hash' => $ctx['config_hash'],
                 'activated_at' => $ctx['activated_at'],
+                'customer_intelligence_fingerprint' => $ctx['customer_intelligence_fingerprint'],
                 'knowledge' => $ctx['knowledge'],
                 'rules' => $ctx['rules'],
                 'policy' => $ctx['policy'],
                 'integration_posture' => $ctx['integration_posture'],
+                'shared_intelligence_layers' => $ctx['shared_intelligence_layers'],
                 'safety_posture' => [
-                    'read_only_mode' => true,
-                    'write_operations_enabled' => false,
+                    'read_only_mode' => ! $proposalWorkflowActive,
+                    'write_operations_enabled' => $proposalWorkflowActive,
+                    'direct_ai_writes_permitted' => false,
+                    'proposal_workflow_enabled' => $proposalWorkflowActive,
                     'order_and_pii_endpoints_blocked' => true,
                 ],
             ];

@@ -633,6 +633,45 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         ];
     }
 
+    /**
+     * Uncached raw Magento product GET for proposal baselines, preflight stale checks,
+     * and post-write verification (preserving strict GET-only transport).
+     *
+     * @return array<string, mixed>
+     */
+    public function fetchRawProductUncached(Client $client, string $storeCode, string $sku): array
+    {
+        $ctx = $this->contextService->resolveForClient($client);
+        $allowShared = (bool) ($ctx['policy']['allow_shared_magento_token'] ?? false);
+        $validStore = $this->readGuardStoreCheck($storeCode);
+        $encodedSku = rawurlencode(trim($sku));
+
+        return $this->httpClient($client)->getJson(
+            "/rest/{$validStore}/V1/products/{$encodedSku}",
+            [],
+            $client,
+            $allowShared,
+            'product_raw_uncached',
+        );
+    }
+
+    public function invalidateCatalogCacheForClient(Client $client): void
+    {
+        $verKey = "mcp_cat_ver:c{$client->id}";
+        $current = (int) Cache::get($verKey, 1);
+        Cache::forever($verKey, $current + 1);
+    }
+
+    private function readGuardStoreCheck(string $storeCode): string
+    {
+        $clean = trim($storeCode);
+        if (preg_match('/^[a-zA-Z0-9_]{1,64}$/', $clean) !== 1) {
+            throw new \App\Services\Connectors\Magento\Exceptions\MagentoPolicyViolationException('Invalid Magento store_code.');
+        }
+
+        return $clean;
+    }
+
     private function httpClient(Client $client): MagentoMcpHttpClient
     {
         if (! $this->integration instanceof Integration) {
@@ -658,8 +697,9 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         callable $fetcher,
     ): array {
         $integrationId = $this->integration?->id ?? 0;
+        $ver = (int) Cache::get("mcp_cat_ver:c{$client->id}", 1);
         $hash = substr(hash('sha256', json_encode($params) ?: ''), 0, 20);
-        $key = "mcp_cat:v1:c{$client->id}:i{$integrationId}:s{$storeCode}:{$operation}:{$hash}";
+        $key = "mcp_cat:v1:c{$client->id}:e{$ver}:i{$integrationId}:s{$storeCode}:{$operation}:{$hash}";
 
         $cached = Cache::get($key);
         if (is_array($cached)) {

@@ -11,6 +11,45 @@ use InvalidArgumentException;
  */
 class McpCatalogRuleValidator
 {
+    /**
+     * @var list<string>
+     */
+    public const WRITABLE_CONTENT_FIELDS = [
+        'name',
+        'short_description',
+        'description',
+        'meta_title',
+        'meta_description',
+    ];
+
+    /**
+     * @var list<string>
+     */
+    public const READ_TOOLS = [
+        'ping',
+        'who_am_i',
+        'connection_diagnostics',
+        'get_customer_context_and_rules',
+        'get_store_hierarchy',
+        'search_products',
+        'get_product_details',
+        'get_configurable_product_children',
+        'get_attributes_and_sets',
+        'get_categories',
+        'get_product_inventory',
+    ];
+
+    /**
+     * @var list<string>
+     */
+    public const WRITE_PROPOSAL_TOOLS = [
+        'propose_product_content_update',
+        'get_content_proposals',
+    ];
+
+    /**
+     * @var list<string>
+     */
     public const ALL_KNOWN_TOOLS = [
         'ping',
         'who_am_i',
@@ -23,6 +62,8 @@ class McpCatalogRuleValidator
         'get_attributes_and_sets',
         'get_categories',
         'get_product_inventory',
+        'propose_product_content_update',
+        'get_content_proposals',
     ];
 
     /**
@@ -72,7 +113,7 @@ class McpCatalogRuleValidator
     public function neutralTemplate(): array
     {
         return [
-            'schema_version' => '1.0',
+            'schema_version' => '1.1',
             'knowledge' => [
                 'catalog_summary' => '',
                 'terminology' => [],
@@ -93,6 +134,7 @@ class McpCatalogRuleValidator
                     'name_min_length' => null,
                     'name_max_length' => null,
                     'disallowed_terms' => [],
+                    'must_preserve_sku_in_name' => false,
                 ],
                 'description_formatting' => [
                     'allow_html' => true,
@@ -100,7 +142,31 @@ class McpCatalogRuleValidator
                     'forbidden_html_patterns' => ['<script', '<iframe', 'onerror=', 'onload='],
                     'required_sections' => [],
                     'html_template_guidance' => '',
+                    'max_short_description_length' => null,
                     'max_description_length' => null,
+                ],
+                'seo_rules' => [
+                    'meta_title_max_length' => 255,
+                    'meta_title_recommended_min' => 30,
+                    'meta_title_recommended_max' => 60,
+                    'meta_description_max_length' => 500,
+                    'meta_description_recommended_min' => 70,
+                    'meta_description_recommended_max' => 160,
+                    'disallowed_seo_terms' => [],
+                ],
+                'terminology_rules' => [
+                    'forbidden_terms' => [],
+                    'preferred_terms' => [],
+                ],
+                'technical_fact_rules' => [
+                    'block_on_unverified_tokens' => true,
+                    'must_preserve_existing_technical_tokens' => false,
+                    'allowed_baseline_terms' => [],
+                ],
+                'write_protection_rules' => [
+                    'locked_content_fields' => [],
+                    'protected_skus' => [],
+                    'protected_product_types' => [],
                 ],
                 'required_attributes' => [
                     'global' => [],
@@ -117,10 +183,16 @@ class McpCatalogRuleValidator
             ],
             'policy' => [
                 'read_only_mode' => true,
+                'writes_enabled' => false,
                 'internal_staff_only' => false,
                 'allowed_user_ids' => [],
-                'allowed_tools' => self::ALL_KNOWN_TOOLS,
+                'allowed_tools' => self::READ_TOOLS,
                 'allowed_store_views' => [],
+                'writable_store_views' => [],
+                'allowed_write_fields' => self::WRITABLE_CONTENT_FIELDS,
+                'proposal_ttl_hours' => 72,
+                'require_distinct_approver' => true,
+                'self_approval_exception_user_ids' => [],
                 'max_page_size' => (int) config('mcp.catalog_limits.max_page_size', 25),
                 'max_configurable_children' => (int) config('mcp.catalog_limits.max_configurable_children', 100),
                 'max_inventory_skus' => (int) config('mcp.catalog_limits.max_inventory_skus', 10),
@@ -460,6 +532,7 @@ class McpCatalogRuleValidator
                 'name_min_length' => $minLen,
                 'name_max_length' => $maxLen,
                 'disallowed_terms' => $this->stringList($nc['disallowed_terms'] ?? []),
+                'must_preserve_sku_in_name' => (bool) ($nc['must_preserve_sku_in_name'] ?? false),
             ];
         }
 
@@ -479,6 +552,11 @@ class McpCatalogRuleValidator
                 }
             }
 
+            $maxShortLen = isset($df['max_short_description_length']) && $df['max_short_description_length'] !== '' ? (int) $df['max_short_description_length'] : null;
+            if ($maxShortLen !== null && ($maxShortLen < 1 || $maxShortLen > 20000)) {
+                throw new InvalidArgumentException('rules.description_formatting.max_short_description_length must be between 1 and 20000.');
+            }
+
             $maxDescLen = isset($df['max_description_length']) && $df['max_description_length'] !== '' ? (int) $df['max_description_length'] : null;
             if ($maxDescLen !== null && ($maxDescLen < 1 || $maxDescLen > 100000)) {
                 throw new InvalidArgumentException('rules.description_formatting.max_description_length must be between 1 and 100000.');
@@ -492,6 +570,7 @@ class McpCatalogRuleValidator
                 'html_template_guidance' => isset($df['html_template_guidance']) && is_string($df['html_template_guidance'])
                     ? mb_substr($this->stripControlChars(trim($df['html_template_guidance'])), 0, 2000)
                     : '',
+                'max_short_description_length' => $maxShortLen,
                 'max_description_length' => $maxDescLen,
             ];
         }
@@ -565,6 +644,70 @@ class McpCatalogRuleValidator
             ];
         }
 
+        if (isset($rules['seo_rules'])) {
+            if (! is_array($rules['seo_rules'])) {
+                throw new InvalidArgumentException('rules.seo_rules must be an array.');
+            }
+            $seo = $rules['seo_rules'];
+            $metaTitleMax = isset($seo['meta_title_max_length']) ? (int) $seo['meta_title_max_length'] : 255;
+            $metaDescMax = isset($seo['meta_description_max_length']) ? (int) $seo['meta_description_max_length'] : 500;
+            $normalized['seo_rules'] = [
+                'meta_title_max_length' => max(10, min($metaTitleMax, 255)),
+                'meta_title_recommended_min' => max(0, min((int) ($seo['meta_title_recommended_min'] ?? 30), 255)),
+                'meta_title_recommended_max' => max(10, min((int) ($seo['meta_title_recommended_max'] ?? 60), 255)),
+                'meta_description_max_length' => max(20, min($metaDescMax, 2000)),
+                'meta_description_recommended_min' => max(0, min((int) ($seo['meta_description_recommended_min'] ?? 70), 2000)),
+                'meta_description_recommended_max' => max(20, min((int) ($seo['meta_description_recommended_max'] ?? 160), 2000)),
+                'disallowed_seo_terms' => $this->stringList($seo['disallowed_seo_terms'] ?? []),
+            ];
+        }
+
+        if (isset($rules['terminology_rules'])) {
+            if (! is_array($rules['terminology_rules'])) {
+                throw new InvalidArgumentException('rules.terminology_rules must be an array.');
+            }
+            $tr = $rules['terminology_rules'];
+            $preferred = [];
+            foreach ((array) ($tr['preferred_terms'] ?? []) as $avoid => $prefer) {
+                if (is_string($avoid) && is_string($prefer) && trim($avoid) !== '' && trim($prefer) !== '') {
+                    $preferred[mb_substr($this->stripControlChars(trim($avoid)), 0, 120)] = mb_substr($this->stripControlChars(trim($prefer)), 0, 120);
+                }
+            }
+            $normalized['terminology_rules'] = [
+                'forbidden_terms' => $this->stringList($tr['forbidden_terms'] ?? []),
+                'preferred_terms' => $preferred,
+            ];
+        }
+
+        if (isset($rules['technical_fact_rules'])) {
+            if (! is_array($rules['technical_fact_rules'])) {
+                throw new InvalidArgumentException('rules.technical_fact_rules must be an array.');
+            }
+            $tfr = $rules['technical_fact_rules'];
+            $normalized['technical_fact_rules'] = [
+                'block_on_unverified_tokens' => (bool) ($tfr['block_on_unverified_tokens'] ?? true),
+                'must_preserve_existing_technical_tokens' => (bool) ($tfr['must_preserve_existing_technical_tokens'] ?? false),
+                'allowed_baseline_terms' => $this->stringList($tfr['allowed_baseline_terms'] ?? []),
+            ];
+        }
+
+        if (isset($rules['write_protection_rules'])) {
+            if (! is_array($rules['write_protection_rules'])) {
+                throw new InvalidArgumentException('rules.write_protection_rules must be an array.');
+            }
+            $wpr = $rules['write_protection_rules'];
+            $lockedFields = $this->codeList($wpr['locked_content_fields'] ?? []);
+            $invalidLocked = array_values(array_diff($lockedFields, self::WRITABLE_CONTENT_FIELDS));
+            if ($invalidLocked !== []) {
+                throw new InvalidArgumentException('Unknown field(s) in locked_content_fields: ' . implode(', ', $invalidLocked));
+            }
+            $normalized['write_protection_rules'] = [
+                'locked_content_fields' => $lockedFields,
+                'protected_skus' => $this->stringList($wpr['protected_skus'] ?? []),
+                'protected_product_types' => $this->codeList($wpr['protected_product_types'] ?? []),
+            ];
+        }
+
         return $normalized;
     }
 
@@ -573,15 +716,18 @@ class McpCatalogRuleValidator
      */
     private function normalizePolicy(array $policy): array
     {
-        if (array_key_exists('read_only_mode', $policy) && $policy['read_only_mode'] === false) {
-            throw new InvalidArgumentException('Phase 2 strictly requires read_only_mode=true; writes cannot be enabled.');
+        $writesEnabled = (bool) ($policy['writes_enabled'] ?? false);
+        if (array_key_exists('read_only_mode', $policy) && $policy['read_only_mode'] === false && ! $writesEnabled) {
+            throw new InvalidArgumentException('Phase 2 strictly requires read_only_mode=true when writes_enabled is false.');
         }
 
         $globalMaxPage = (int) config('mcp.catalog_limits.max_page_size', 25);
         $globalMaxChildren = (int) config('mcp.catalog_limits.max_configurable_children', 100);
         $globalMaxInventory = (int) config('mcp.catalog_limits.max_inventory_skus', 10);
+        $defaultTtl = max(1, (int) config('mcp.proposals.default_ttl_hours', 72));
+        $maxTtl = max($defaultTtl, (int) config('mcp.proposals.max_ttl_hours', 168));
 
-        $allowedTools = self::ALL_KNOWN_TOOLS;
+        $allowedTools = $writesEnabled ? self::ALL_KNOWN_TOOLS : self::READ_TOOLS;
         if (isset($policy['allowed_tools'])) {
             $requestedTools = $this->stringList($policy['allowed_tools']);
             $unknown = array_values(array_diff($requestedTools, self::ALL_KNOWN_TOOLS));
@@ -591,27 +737,58 @@ class McpCatalogRuleValidator
             $allowedTools = $requestedTools;
         }
 
+        $writableStores = $this->codeList($policy['writable_store_views'] ?? []);
+        foreach ($writableStores as $sw) {
+            if (in_array(strtolower($sw), ['all', 'admin', '0'], true)) {
+                throw new InvalidArgumentException("Store code [{$sw}] is prohibited in policy.writable_store_views.");
+            }
+        }
+
+        $allowedWriteFields = self::WRITABLE_CONTENT_FIELDS;
+        if (isset($policy['allowed_write_fields'])) {
+            $requestedWriteFields = $this->codeList($policy['allowed_write_fields']);
+            $unknownFields = array_values(array_diff($requestedWriteFields, self::WRITABLE_CONTENT_FIELDS));
+            if ($unknownFields !== []) {
+                throw new InvalidArgumentException('Unsupported field(s) in policy.allowed_write_fields: ' . implode(', ', $unknownFields));
+            }
+            $allowedWriteFields = $requestedWriteFields;
+        }
+
         $maxPage = isset($policy['max_page_size']) ? (int) $policy['max_page_size'] : $globalMaxPage;
         $maxChildren = isset($policy['max_configurable_children']) ? (int) $policy['max_configurable_children'] : $globalMaxChildren;
         $maxInventory = isset($policy['max_inventory_skus']) ? (int) $policy['max_inventory_skus'] : $globalMaxInventory;
 
-        $allowedUserIds = [];
-        if (isset($policy['allowed_user_ids'])) {
-            if (! is_array($policy['allowed_user_ids'])) {
-                throw new InvalidArgumentException('policy.allowed_user_ids must be an array of positive integer user IDs.');
+        $parseIdList = static function (mixed $raw, string $field): array {
+            if (! is_array($raw)) {
+                throw new InvalidArgumentException("{$field} must be an array of positive integer user IDs.");
             }
-            $allowedUserIds = array_values(array_unique(array_filter(array_map(
-                'intval',
-                $policy['allowed_user_ids'],
-            ), static fn (int $id): bool => $id > 0)));
-        }
+
+            return array_values(array_unique(array_filter(array_map('intval', $raw), static fn (int $id): bool => $id > 0)));
+        };
+
+        $allowedUserIds = isset($policy['allowed_user_ids'])
+            ? $parseIdList($policy['allowed_user_ids'], 'policy.allowed_user_ids')
+            : [];
+        $selfApprovalExceptionIds = isset($policy['self_approval_exception_user_ids'])
+            ? $parseIdList($policy['self_approval_exception_user_ids'], 'policy.self_approval_exception_user_ids')
+            : [];
+
+        $ttlHours = isset($policy['proposal_ttl_hours']) ? (int) $policy['proposal_ttl_hours'] : $defaultTtl;
 
         return [
-            'read_only_mode' => true,
+            'read_only_mode' => ! $writesEnabled,
+            'writes_enabled' => $writesEnabled,
             'internal_staff_only' => (bool) ($policy['internal_staff_only'] ?? false),
             'allowed_user_ids' => $allowedUserIds,
             'allowed_tools' => $allowedTools,
             'allowed_store_views' => $this->codeList($policy['allowed_store_views'] ?? []),
+            'writable_store_views' => $writableStores,
+            'allowed_write_fields' => $allowedWriteFields,
+            'proposal_ttl_hours' => max(1, min($ttlHours, $maxTtl)),
+            'require_distinct_approver' => array_key_exists('require_distinct_approver', $policy)
+                ? (bool) $policy['require_distinct_approver']
+                : true,
+            'self_approval_exception_user_ids' => $selfApprovalExceptionIds,
             'max_page_size' => max(1, min($maxPage, $globalMaxPage)),
             'max_configurable_children' => max(1, min($maxChildren, $globalMaxChildren)),
             'max_inventory_skus' => max(1, min($maxInventory, $globalMaxInventory)),

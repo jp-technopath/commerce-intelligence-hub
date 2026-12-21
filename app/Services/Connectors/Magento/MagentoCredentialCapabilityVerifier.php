@@ -20,8 +20,10 @@ class MagentoCredentialCapabilityVerifier
     /**
      * @return array<string, mixed>
      */
-    public function verify(Client $client, bool $allowSharedToken = false): array
+    public function verify(Client $client, bool $allowSharedToken = false, string $mode = 'read'): array
     {
+        $normalizedMode = strtolower(trim($mode)) === 'write' ? 'write' : 'read';
+
         $integration = Integration::query()
             ->where('client_id', $client->id)
             ->where('integration_type', IntegrationType::AdobeCommerce->value)
@@ -30,16 +32,20 @@ class MagentoCredentialCapabilityVerifier
             ->first();
 
         $baseReport = [
+            'mode' => $normalizedMode,
             'client_slug' => (string) $client->slug,
             'integration_id' => $integration?->id,
             'endpoint_host' => null,
             'has_base_url' => false,
             'has_dedicated_mcp_token' => false,
             'has_dedicated_mcp_oauth1' => false,
+            'has_dedicated_mcp_write_token' => false,
+            'has_dedicated_mcp_write_oauth1' => false,
             'has_shared_access_token' => false,
             'has_admin_username_password' => false,
             'has_direct_db_credentials' => false,
             'distinct_from_sync_credentials' => false,
+            'distinct_from_read_mcp_credentials' => $normalizedMode === 'read',
             'auth_scheme_used' => null,
             'token_source_used' => null,
             'store_views_read_granted' => false,
@@ -80,12 +86,19 @@ class MagentoCredentialCapabilityVerifier
             && ! empty($creds['mcp_consumer_key']) && is_string($creds['mcp_consumer_key'])
             && ! empty($creds['mcp_consumer_secret']) && is_string($creds['mcp_consumer_secret'])
             && ! empty($creds['mcp_access_token_secret']) && is_string($creds['mcp_access_token_secret']);
+        $hasDedicatedWriteToken = ! empty($creds['mcp_write_access_token']) && is_string($creds['mcp_write_access_token']);
+        $hasDedicatedWriteOAuth1 = $hasDedicatedWriteToken
+            && ! empty($creds['mcp_write_consumer_key']) && is_string($creds['mcp_write_consumer_key'])
+            && ! empty($creds['mcp_write_consumer_secret']) && is_string($creds['mcp_write_consumer_secret'])
+            && ! empty($creds['mcp_write_access_token_secret']) && is_string($creds['mcp_write_access_token_secret']);
         $hasSharedToken = (! empty($creds['access_token']) && is_string($creds['access_token']))
             || (! empty($creds['bearer_token']) && is_string($creds['bearer_token']));
 
         $baseReport['has_base_url'] = ! empty($creds['base_url']);
         $baseReport['has_dedicated_mcp_token'] = $hasDedicatedToken;
         $baseReport['has_dedicated_mcp_oauth1'] = $hasDedicatedOAuth1;
+        $baseReport['has_dedicated_mcp_write_token'] = $hasDedicatedWriteToken;
+        $baseReport['has_dedicated_mcp_write_oauth1'] = $hasDedicatedWriteOAuth1;
         $baseReport['has_shared_access_token'] = $hasSharedToken;
         $baseReport['has_admin_username_password'] = ! empty($creds['admin_username']) && ! empty($creds['admin_password']);
         $baseReport['has_direct_db_credentials'] = ! empty($creds['db_host']) && ! empty($creds['db_name']);
@@ -105,17 +118,22 @@ class MagentoCredentialCapabilityVerifier
             return $baseReport;
         }
 
-        $transport = new MagentoApiTransport($integration, MagentoApiTransport::MODE_MCP_READ);
+        $transport = new MagentoApiTransport(
+            $integration,
+            $normalizedMode === 'write' ? MagentoApiTransport::MODE_MCP_WRITE : MagentoApiTransport::MODE_MCP_READ,
+        );
         $baseUrl = $transport->resolveBaseUrl();
         $baseReport['endpoint_host'] = parse_url($baseUrl, PHP_URL_HOST) ?: null;
 
         try {
-            $authMeta = $transport->buildMcpAuthHeaders(
-                httpMethod: 'GET',
-                fullUrl: $baseUrl . '/rest/all/V1/store/storeViews',
-                forceRefresh: false,
-                allowSharedTokenOverride: $allowSharedToken,
-            );
+            $authMeta = $normalizedMode === 'write'
+                ? $transport->buildMcpWriteAuthHeaders('GET', $baseUrl . '/rest/all/V1/store/storeViews')
+                : $transport->buildMcpAuthHeaders(
+                    httpMethod: 'GET',
+                    fullUrl: $baseUrl . '/rest/all/V1/store/storeViews',
+                    forceRefresh: false,
+                    allowSharedTokenOverride: $allowSharedToken,
+                );
         } catch (\Throwable $e) {
             $baseReport['error'] = $transport->sanitiseError($e->getMessage(), $creds);
 
@@ -125,14 +143,19 @@ class MagentoCredentialCapabilityVerifier
         $baseReport['token_source_used'] = $authMeta['source'];
         $baseReport['auth_scheme_used'] = $authMeta['auth_scheme'];
         $baseReport['distinct_from_sync_credentials'] = $authMeta['distinct_from_sync'];
+        $baseReport['distinct_from_read_mcp_credentials'] = $normalizedMode === 'write'
+            ? (bool) ($authMeta['distinct_from_read_mcp'] ?? false)
+            : true;
         $timeout = max(5, (int) config('mcp.magento.timeout_seconds', 25));
 
         $sampleSku = null;
         $probes = [];
 
-        $runProbe = function (string $key, string $relativePath) use ($transport, $baseUrl, $allowSharedToken, $timeout, &$probes) {
+        $runProbe = function (string $key, string $relativePath) use ($transport, $baseUrl, $allowSharedToken, $normalizedMode, $timeout, &$probes) {
             $fullUrl = $baseUrl . $relativePath;
-            $headers = $transport->buildMcpAuthHeaders('GET', $fullUrl, false, $allowSharedToken)['headers'];
+            $headers = $normalizedMode === 'write'
+                ? $transport->buildMcpWriteAuthHeaders('GET', $fullUrl)['headers']
+                : $transport->buildMcpAuthHeaders('GET', $fullUrl, false, $allowSharedToken)['headers'];
 
             try {
                 // Non-destructive GET probe ONLY; payloads are discarded except optional in-memory SKU for legacy stock probe.
@@ -216,15 +239,26 @@ class MagentoCredentialCapabilityVerifier
             && (($probes['store_views']['http_status'] ?? null) === 401)
             && (($probes['catalog_products']['http_status'] ?? null) === 401);
 
-        $baseReport['least_privilege_compliant'] = ($hasDedicatedToken || $hasDedicatedOAuth1)
-            && $authMeta['distinct_from_sync']
-            && $storeOk
-            && $catalogOk
-            && $attributesOk
-            && $categoriesOk
-            && $inventoryOk
-            && ! $ordersAccessible
-            && ! $customersAccessible;
+        if ($normalizedMode === 'write') {
+            $baseReport['least_privilege_compliant'] = ($hasDedicatedWriteToken || $hasDedicatedWriteOAuth1)
+                && $authMeta['distinct_from_sync']
+                && ! empty($authMeta['distinct_from_read_mcp'])
+                && $storeOk
+                && $catalogOk
+                && $attributesOk
+                && ! $ordersAccessible
+                && ! $customersAccessible;
+        } else {
+            $baseReport['least_privilege_compliant'] = ($hasDedicatedToken || $hasDedicatedOAuth1)
+                && $authMeta['distinct_from_sync']
+                && $storeOk
+                && $catalogOk
+                && $attributesOk
+                && $categoriesOk
+                && $inventoryOk
+                && ! $ordersAccessible
+                && ! $customersAccessible;
+        }
 
         return $baseReport;
     }

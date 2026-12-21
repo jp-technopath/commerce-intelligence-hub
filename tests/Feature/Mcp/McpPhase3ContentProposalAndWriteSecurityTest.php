@@ -1,0 +1,682 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Feature\Mcp;
+
+use App\Enums\ClientStatus;
+use App\Enums\IntegrationStatus;
+use App\Enums\IntegrationType;
+use App\Filament\Resources\McpContentProposalResource;
+use App\Models\Client;
+use App\Models\ClientMcpConfiguration;
+use App\Models\Integration;
+use App\Models\McpContentProposal;
+use App\Models\Role;
+use App\Models\User;
+use App\Models\UserRoleAssignment;
+use App\Services\ApprovalService;
+use App\Services\Connectors\Magento\Exceptions\MagentoCredentialPolicyException;
+use App\Services\Connectors\Magento\Exceptions\MagentoPolicyViolationException;
+use App\Services\Connectors\Magento\MagentoApiTransport;
+use App\Services\Connectors\Magento\MagentoContentWriteGuard;
+use App\Services\Mcp\Commerce\McpContentProposalService;
+use App\Services\Mcp\McpAuthorizationService;
+use App\Services\Mcp\Rules\HtmlContentSanitizer;
+use App\Services\Mcp\Rules\McpCatalogRuleValidator;
+use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Request as HttpClientRequest;
+use Illuminate\Support\Facades\Http;
+use Laravel\Passport\Client as PassportClient;
+use Laravel\Passport\Passport;
+use Laravel\Passport\Token;
+use Tests\TestCase;
+
+class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected Client $transpart;
+
+    protected Client $cambro;
+
+    protected Integration $transpartIntegration;
+
+    protected User $proposer;
+
+    protected User $approver;
+
+    protected User $publisher;
+
+    protected User $readOnlyUser;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->seed(RolesAndPermissionsSeeder::class);
+
+        config([
+            'mcp.enabled' => true,
+            'mcp.allow_external_customers' => false,
+            'mcp.writes_enabled' => true,
+        ]);
+
+        $this->transpart = Client::create([
+            'name' => 'Transpart',
+            'slug' => 'transpart',
+            'platform_type' => 'Adobe Commerce',
+            'status' => ClientStatus::Active->value,
+            'is_internal' => false,
+            'mcp_enabled' => true,
+            'mcp_pilot_approved' => true,
+            'mcp_writes_enabled' => true,
+            'business_context' => 'Heavy-duty transmission and drivetrain parts supplier.',
+        ]);
+
+        $this->cambro = Client::create([
+            'name' => 'Cambro',
+            'slug' => 'cambro',
+            'platform_type' => 'Adobe Commerce',
+            'status' => ClientStatus::Active->value,
+            'is_internal' => false,
+            'mcp_enabled' => true,
+            'mcp_pilot_approved' => true,
+            'mcp_writes_enabled' => false,
+        ]);
+
+        $this->transpartIntegration = Integration::create([
+            'client_id' => $this->transpart->id,
+            'integration_type' => IntegrationType::AdobeCommerce,
+            'status' => IntegrationStatus::Active,
+            'credentials_json' => [
+                'base_url' => 'https://transparts-magento.example.test',
+                'access_token' => 'TRANSPARTS-SYNC-SECRET',
+                'mcp_access_token' => 'TRANSPARTS-MCP-READ-SECRET',
+                'mcp_write_access_token' => 'TRANSPARTS-MCP-WRITE-SECRET',
+            ],
+            'last_sync_at' => now(),
+        ]);
+
+        $this->proposer = User::factory()->create(['email' => 'jp@technopath.co', 'name' => 'JP Proposer']);
+        $this->approver = User::factory()->create(['email' => 'kelly@transparts.example.test', 'name' => 'Kelly Approver']);
+        $this->publisher = User::factory()->create(['email' => 'publisher@technopath.co', 'name' => 'Tech Publisher']);
+        $this->readOnlyUser = User::factory()->create(['email' => 'noor@technopath.co', 'name' => 'Noor ReadOnly', 'is_admin' => true]);
+
+        $proposerRole = Role::where('name', Role::ROLE_MCP_CONTENT_PROPOSER)->firstOrFail();
+        $approverRole = Role::where('name', Role::ROLE_MCP_CONTENT_APPROVER)->firstOrFail();
+        $publisherRole = Role::where('name', Role::ROLE_MCP_CONTENT_PUBLISHER)->firstOrFail();
+        $poRole = Role::where('name', Role::ROLE_PRODUCT_OWNER)->firstOrFail();
+        $superAdminRole = Role::where('name', Role::ROLE_SUPER_ADMIN)->firstOrFail();
+
+        UserRoleAssignment::create(['user_id' => $this->proposer->id, 'role_id' => $proposerRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $this->approver->id, 'role_id' => $approverRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $this->publisher->id, 'role_id' => $publisherRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $this->readOnlyUser->id, 'role_id' => $superAdminRole->id, 'client_id' => null, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $this->readOnlyUser->id, 'role_id' => $poRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+
+        $this->publishTranspartsConfig();
+    }
+
+    public function test_write_permissions_are_never_auto_granted_and_tools_list_hides_write_tools_when_disabled(): void
+    {
+        $auth = app(McpAuthorizationService::class);
+
+        // Even Super Admin / Product Owner does NOT auto-receive propose/approve/publish permissions.
+        $this->assertTrue($auth->userHasMcpPermission($this->readOnlyUser, $this->transpart, 'mcp.catalog_read'));
+        $this->assertFalse($auth->userHasMcpPermission($this->readOnlyUser, $this->transpart, 'mcp.content_propose'));
+        $this->assertFalse($auth->userHasMcpPermission($this->readOnlyUser, $this->transpart, 'mcp.content_approve'));
+        $this->assertFalse($auth->userHasMcpPermission($this->readOnlyUser, $this->transpart, 'mcp.content_publish'));
+
+        // Read-only user still sees ONLY the 11 read/diagnostic tools.
+        $readToken = $this->issueToken($this->readOnlyUser, $this->transpart);
+        $listResp = $this->withToken($readToken)
+            ->postJson('/mcp/transpart', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'])
+            ->assertStatus(200);
+        $readToolNames = collect($listResp->json('result.tools'))->pluck('name')->all();
+        $this->assertCount(11, $readToolNames);
+        $this->assertNotContains('propose_product_content_update', $readToolNames);
+
+        // Proposer with writes enabled sees 13 tools.
+        $propToken = $this->issueToken($this->proposer, $this->transpart);
+        $propList = $this->withToken($propToken)
+            ->postJson('/mcp/transpart', ['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list'])
+            ->assertStatus(200);
+        $propToolNames = collect($propList->json('result.tools'))->pluck('name')->all();
+        $this->assertCount(13, $propToolNames);
+        $this->assertContains('propose_product_content_update', $propToolNames);
+        $this->assertContains('get_content_proposals', $propToolNames);
+
+        // Global write kill switch immediately drops write tools back to 11.
+        config(['mcp.writes_enabled' => false]);
+        $killList = $this->withToken($propToken)
+            ->postJson('/mcp/transpart', ['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/list'])
+            ->assertStatus(200);
+        $this->assertCount(11, collect($killList->json('result.tools'))->pluck('name')->all());
+    }
+
+    public function test_write_credentials_must_be_isolated_from_sync_and_read_tokens_and_pass_cloud_verifier(): void
+    {
+        Http::fake([
+            'https://transparts-magento.example.test/rest/all/V1/store/storeViews' => Http::response([['id' => 1, 'code' => 'default']], 200),
+            'https://transparts-magento.example.test/rest/all/V1/products?*' => Http::response(['items' => [['sku' => 'TP-4001']]], 200),
+            'https://transparts-magento.example.test/rest/all/V1/products/attribute-sets/sets/list?*' => Http::response(['items' => []], 200),
+            'https://transparts-magento.example.test/rest/all/V1/categories?*' => Http::response(['id' => 2], 200),
+            'https://transparts-magento.example.test/rest/all/V1/inventory/source-items?*' => Http::response([], 404),
+            'https://transparts-magento.example.test/rest/all/V1/stockItems/*' => Http::response(['qty' => 5], 200),
+            'https://transparts-magento.example.test/rest/all/V1/orders?*' => Http::response(['message' => 'Denied'], 401),
+            'https://transparts-magento.example.test/rest/all/V1/customers/search?*' => Http::response(['message' => 'Denied'], 401),
+        ]);
+
+        $this->artisan('mcp:verify-magento-credentials transpart --mode=write --json')
+            ->assertSuccessful()
+            ->expectsOutputToContain('"least_privilege_compliant": true');
+
+        // Reusing read-only MCP token as write token is hard-blocked.
+        $badIntegration = Integration::create([
+            'client_id' => $this->cambro->id,
+            'integration_type' => IntegrationType::AdobeCommerce,
+            'status' => IntegrationStatus::Active,
+            'credentials_json' => [
+                'base_url' => 'https://cambro.example.test',
+                'mcp_access_token' => 'SAME-TOKEN',
+                'mcp_write_access_token' => 'SAME-TOKEN',
+            ],
+        ]);
+
+        $this->expectException(MagentoCredentialPolicyException::class);
+        (new MagentoApiTransport($badIntegration, MagentoApiTransport::MODE_MCP_WRITE))
+            ->buildMcpWriteAuthHeaders('PUT', 'https://cambro.example.test/rest/default/V1/products/CAM-1');
+    }
+
+    public function test_content_proposal_blocks_xss_pagebuilder_unverified_facts_disallowed_fields_and_global_store(): void
+    {
+        Http::fake([
+            'https://transparts-magento.example.test/rest/default/V1/products/TP-4001' => Http::response([
+                'id' => 401,
+                'sku' => 'TP-4001',
+                'name' => '4L60E Master Rebuild Kit TP-4001',
+                'type_id' => 'simple',
+                'attribute_set_id' => 4,
+                'price' => 199.99,
+                'status' => 1,
+                'visibility' => 4,
+                'updated_at' => '2026-12-21 12:00:00',
+                'custom_attributes' => [
+                    ['attribute_code' => 'short_description', 'value' => 'OEM grade rebuild kit for 4L60E'],
+                    ['attribute_code' => 'description', 'value' => '<div data-content-type="row"><p>PageBuilder layout</p></div>'],
+                    ['attribute_code' => 'url_key', 'value' => 'tp-4001-rebuild-kit'],
+                ],
+            ], 200),
+            'https://transparts-magento.example.test/rest/all/V1/products/TP-4001' => Http::response([
+                'id' => 401,
+                'sku' => 'TP-4001',
+                'name' => '4L60E Master Rebuild Kit TP-4001',
+                'type_id' => 'simple',
+                'attribute_set_id' => 4,
+                'price' => 199.99,
+                'status' => 1,
+                'visibility' => 4,
+                'updated_at' => '2026-12-21 12:00:00',
+                'custom_attributes' => [
+                    ['attribute_code' => 'short_description', 'value' => 'OEM grade rebuild kit for 4L60E'],
+                    ['attribute_code' => 'description', 'value' => '<div data-content-type="row"><p>PageBuilder layout</p></div>'],
+                    ['attribute_code' => 'url_key', 'value' => 'tp-4001-rebuild-kit'],
+                ],
+            ], 200),
+        ]);
+
+        $token = $this->issueToken($this->proposer, $this->transpart);
+
+        // 1. Disallowed store_code ('all') is rejected cleanly.
+        $allStoreResp = $this->callMcp($token, 'transpart', 'propose_product_content_update', [
+            'sku' => 'TP-4001',
+            'store_code' => 'all',
+            'proposed_fields' => ['meta_title' => '4L60E Kit'],
+        ]);
+        $this->assertTrue((bool) ($allStoreResp->json('result.isError') ?? false));
+
+        // 2. PageBuilder + XSS + unverified 2024/TH400 technical tokens are blocked deterministically.
+        $invalidResp = $this->callMcp($token, 'transpart', 'propose_product_content_update', [
+            'sku' => 'TP-4001',
+            'store_code' => 'default',
+            'proposed_fields' => [
+                'description' => '<p>Updated text</p><script>alert(1)</script>',
+                'short_description' => '<p>Fits 2024 TH400 heavy trucks</p>',
+            ],
+        ]);
+        $invalidResp->assertJsonPath('result.structuredContent.status', 'validation_failed')
+            ->assertJsonPath('result.structuredContent.validation.valid', false);
+        $rulesHit = collect($invalidResp->json('result.structuredContent.validation.blocking_errors'))->pluck('rule')->all();
+        $this->assertContains('pagebuilder_protection.incompatible_replacement_blocked', $rulesHit);
+        $this->assertContains('content_sanitizer.dangerous_html_tag', $rulesHit);
+        $this->assertContains('technical_fact_rules.unverified_technical_or_fitment_token', $rulesHit);
+        $this->assertDatabaseCount('mcp_content_proposals', 0);
+
+        // 3. Verify HtmlContentSanitizer strips XSS vectors safely for Filament rendering.
+        $safeHtml = (new HtmlContentSanitizer())->renderSafePreviewHtml('<p onclick="alert(1)">Safe</p><script>evil()</script><a href="javascript:alert(2)">Bad</a>');
+        $this->assertStringNotContainsString('<script', $safeHtml);
+        $this->assertStringNotContainsString('onclick', $safeHtml);
+        $this->assertStringNotContainsString('javascript:', $safeHtml);
+
+        // 4. Verify write guard directly blocks protected fields (price, url_key, inventory) and 'all' path.
+        $guard = new MagentoContentWriteGuard();
+        $thrownGuard = false;
+        try {
+            $guard->assertAllowedWrite(
+                'PUT',
+                'https://transparts-magento.example.test',
+                'default',
+                'TP-4001',
+                ['default'],
+                ['product' => ['sku' => 'TP-4001', 'price' => 1.00]],
+            );
+        } catch (MagentoPolicyViolationException) {
+            $thrownGuard = true;
+        }
+        $this->assertTrue($thrownGuard);
+
+        // 5. Verify MagentoAttributeScopeVerifier blocks global-scoped attributes on multi-storefront Magento.
+        Http::fake([
+            'https://transparts-magento.example.test/rest/all/V1/store/storeViews' => Http::response([
+                ['id' => 1, 'code' => 'default', 'website_id' => 1, 'is_active' => true],
+                ['id' => 2, 'code' => 'trans_es', 'website_id' => 2, 'is_active' => true],
+            ], 200),
+            'https://transparts-magento.example.test/rest/all/V1/products/attributes/meta_title' => Http::response([
+                'attribute_code' => 'meta_title',
+                'scope' => 'global',
+            ], 200),
+        ]);
+
+        $this->switchWebUser($this->proposer);
+        $this->expectException(MagentoPolicyViolationException::class);
+        (new \App\Services\Connectors\Magento\MagentoAttributeScopeVerifier())->verifyForWrite(
+            $this->transpart,
+            $this->transpartIntegration,
+            'default',
+            ['meta_title'],
+            ['default'],
+        );
+    }
+
+    public function test_full_end_to_end_propose_approve_publish_verify_and_inherited_rollback_flow(): void
+    {
+        $storeState = [
+            'id' => 401,
+            'sku' => 'TP-4001',
+            'name' => '4L60E Master Rebuild Kit TP-4001',
+            'type_id' => 'simple',
+            'attribute_set_id' => 4,
+            'price' => 199.99,
+            'status' => 1,
+            'visibility' => 4,
+            'updated_at' => '2026-12-21 12:00:00',
+            'custom_attributes' => [
+                ['attribute_code' => 'short_description', 'value' => 'OEM rebuild kit for 4L60E'],
+                ['attribute_code' => 'url_key', 'value' => 'tp-4001-rebuild-kit'],
+            ],
+        ];
+        $globalState = $storeState;
+        $siblingState = $storeState;
+        $siblingState['custom_attributes'] = [
+            ['attribute_code' => 'short_description', 'value' => 'Spanish Storefront Untouched'],
+            ['attribute_code' => 'url_key', 'value' => 'tp-4001-rebuild-kit'],
+        ];
+        $putCount = 0;
+
+        Http::fake(function (HttpClientRequest $req) use (&$storeState, &$globalState, &$siblingState, &$putCount) {
+            $url = $req->url();
+            if ($req->method() === 'GET' && str_contains($url, '/V1/store/storeViews')) {
+                return Http::response([
+                    ['id' => 1, 'code' => 'default', 'website_id' => 1, 'is_active' => true],
+                    ['id' => 2, 'code' => 'trans_es', 'website_id' => 2, 'is_active' => true],
+                ], 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/V1/products/attributes/')) {
+                return Http::response(['attribute_code' => 'short_description', 'scope' => 'store'], 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/default/V1/products/TP-4001')) {
+                return Http::response($storeState, 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/all/V1/products/TP-4001')) {
+                return Http::response($globalState, 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/trans_es/V1/products/TP-4001')) {
+                return Http::response($siblingState, 200);
+            }
+            if ($req->method() === 'PUT' && str_contains($url, '/rest/default/V1/products/TP-4001')) {
+                $this->assertTrue($req->hasHeader('Authorization', 'Bearer TRANSPARTS-MCP-WRITE-SECRET'));
+                $putCount++;
+                $body = $req->data();
+                // Verify minimal delta payload has ONLY product.sku and custom_attributes.
+                $this->assertSame(['sku', 'custom_attributes'], array_keys($body['product']));
+                foreach ($body['product']['custom_attributes'] as $ca) {
+                    if ($ca['attribute_code'] === 'meta_title') {
+                        // Simulate applying or clearing custom attribute value.
+                        $storeState['custom_attributes'] = array_values(array_filter(
+                            $storeState['custom_attributes'],
+                            static fn ($e): bool => $e['attribute_code'] !== 'meta_title',
+                        ));
+                        if ($ca['value'] !== null) {
+                            $storeState['custom_attributes'][] = ['attribute_code' => 'meta_title', 'value' => $ca['value']];
+                        }
+                    }
+                    if ($ca['attribute_code'] === 'short_description') {
+                        $storeState['custom_attributes'] = array_values(array_filter(
+                            $storeState['custom_attributes'],
+                            static fn ($e): bool => $e['attribute_code'] !== 'short_description',
+                        ));
+                        $storeState['custom_attributes'][] = ['attribute_code' => 'short_description', 'value' => $ca['value']];
+                    }
+                }
+                $storeState['updated_at'] = '2026-12-21 12:05:00';
+
+                return Http::response($storeState, 200);
+            }
+
+            return Http::response(['message' => 'Unexpected'], 404);
+        });
+
+        $token = $this->issueToken($this->proposer, $this->transpart);
+        $resp = $this->callMcp($token, 'transpart', 'propose_product_content_update', [
+            'sku' => 'TP-4001',
+            'store_code' => 'default',
+            'proposed_fields' => [
+                'short_description' => '<p>Complete <strong>4L60E</strong> OEM rebuild kit</p>',
+                'meta_title' => '4L60E Master Rebuild Kit | TP-4001',
+            ],
+            'rationale' => 'Improve clarity and SEO title while keeping verified OEM facts.',
+            'idempotency_key' => 'idem-tp-4001-01',
+        ]);
+
+        $resp->assertJsonPath('result.structuredContent.status', 'pending_approval')
+            ->assertJsonPath('result.structuredContent.requires_human_approval_in_forge', true);
+
+        $uuid = (string) $resp->json('result.structuredContent.proposal_uuid');
+        $proposal = McpContentProposal::where('uuid', $uuid)->firstOrFail();
+
+        // Idempotent replay with same key returns same proposal without creating duplicate.
+        $replay = $this->callMcp($token, 'transpart', 'propose_product_content_update', [
+            'sku' => 'TP-4001',
+            'store_code' => 'default',
+            'proposed_fields' => ['meta_title' => '4L60E Master Rebuild Kit | TP-4001'],
+            'idempotency_key' => 'idem-tp-4001-01',
+        ]);
+        $replay->assertJsonPath('result.structuredContent.idempotent_replay', true)
+            ->assertJsonPath('result.structuredContent.proposal_uuid', $uuid);
+
+        $svc = app(McpContentProposalService::class);
+
+        // Cannot publish directly from pending_approval.
+        try {
+            $svc->publish($proposal, $this->publisher);
+            $this->fail('Expected direct publish from pending_approval to fail.');
+        } catch (\Illuminate\Auth\Access\AuthorizationException) {
+        }
+
+        // Self-approval blocked by default even though proposer proposed it.
+        $this->assertFalse(ApprovalService::canApprove($this->proposer, $proposal, 'mcp_content_proposal'));
+        $this->assertTrue(ApprovalService::canApprove($this->approver, $proposal, 'mcp_content_proposal'));
+
+        // Explicit human approval + publish + immediate read-back verification.
+        $approved = $svc->approve($proposal, $this->approver, 'Looks accurate.');
+        $this->assertSame(McpContentProposal::STATUS_APPROVED, $approved->status);
+
+        $published = $svc->publish($approved, $this->publisher);
+        $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $published->status);
+        $this->assertNotNull($published->verified_at);
+        $this->assertSame(1, $putCount);
+
+        // Duplicate execution click is blocked idempotently.
+        try {
+            $svc->publish($published->fresh(), $this->publisher);
+            $this->fail('Expected duplicate publish to be blocked.');
+        } catch (\Illuminate\Auth\Access\AuthorizationException) {
+        }
+
+        // Request rollback -> restores inheritance (null) for meta_title and original value for short_description.
+        $rollback = $svc->createRollbackProposal($published, $this->proposer, 'Test rollback verification');
+        $this->assertSame(McpContentProposal::TYPE_ROLLBACK, $rollback->proposal_type);
+        $this->assertNull($rollback->proposed_values_json['meta_title']);
+        $this->assertSame('OEM rebuild kit for 4L60E', $rollback->proposed_values_json['short_description']);
+
+        $approvedRollback = $svc->approve($rollback, $this->approver, 'Approve rollback');
+        $publishedRollback = $svc->publish($approvedRollback, $this->publisher);
+        $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $publishedRollback->status);
+        $this->assertSame(McpContentProposal::STATUS_ROLLED_BACK, $published->fresh()->status);
+
+        // Filament authorization & route access check: authorized reviewer allowed; cross-client user denied.
+        $this->switchWebUser($this->approver);
+        $this->assertTrue(McpContentProposalResource::canView($published->fresh()));
+        $this->get('/admin/mcp-content-proposals/' . $published->uuid)
+            ->assertStatus(200)
+            ->assertSee('TP-4001');
+
+        $cambroOnlyUser = User::factory()->create();
+        $approverRole = Role::where('name', Role::ROLE_MCP_CONTENT_APPROVER)->firstOrFail();
+        UserRoleAssignment::create(['user_id' => $cambroOnlyUser->id, 'role_id' => $approverRole->id, 'client_id' => $this->cambro->id, 'is_active' => true]);
+        $this->switchWebUser($cambroOnlyUser);
+        $this->assertFalse(McpContentProposalResource::canView($published->fresh()));
+        $this->get('/admin/mcp-content-proposals/' . $published->uuid)->assertStatus(404);
+    }
+
+    public function test_stale_detection_uncertain_reconciliation_and_jp_single_user_pilot_exception(): void
+    {
+        $storeState = [
+            'id' => 402,
+            'sku' => 'TP-4002',
+            'name' => 'Transmission Filter TP-4002',
+            'type_id' => 'simple',
+            'attribute_set_id' => 4,
+            'price' => 29.50,
+            'status' => 1,
+            'visibility' => 4,
+            'updated_at' => '2026-12-21 10:00:00',
+            'custom_attributes' => [
+                ['attribute_code' => 'short_description', 'value' => 'Original Filter Desc'],
+            ],
+        ];
+
+        $putCall = 0;
+        Http::fake(function (HttpClientRequest $req) use (&$storeState, &$putCall) {
+            $url = $req->url();
+            if ($req->method() === 'GET' && str_contains($url, '/V1/store/storeViews')) {
+                return Http::response([['id' => 1, 'code' => 'default', 'website_id' => 1, 'is_active' => true]], 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/V1/products/attributes/')) {
+                return Http::response(['attribute_code' => 'short_description', 'scope' => 'store'], 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/V1/products/TP-4002')) {
+                return Http::response($storeState, 200);
+            }
+            if ($req->method() === 'PUT' && str_contains($url, '/rest/default/V1/products/TP-4002')) {
+                $putCall++;
+                // Simulate timeout even though Magento persisted the write remotely.
+                $storeState['custom_attributes'][0]['value'] = '<p>Updated Filter Copy</p>';
+                $storeState['updated_at'] = '2026-12-21 10:05:00';
+                throw new ConnectionException('cURL error 28: Operation timed out');
+            }
+
+            return Http::response([], 404);
+        });
+
+        // Grant proposer BOTH propose + approve + publish + configure explicit single-user pilot exception for JP.
+        $approverRole = Role::where('name', Role::ROLE_MCP_CONTENT_APPROVER)->firstOrFail();
+        $publisherRole = Role::where('name', Role::ROLE_MCP_CONTENT_PUBLISHER)->firstOrFail();
+        UserRoleAssignment::create(['user_id' => $this->proposer->id, 'role_id' => $approverRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $this->proposer->id, 'role_id' => $publisherRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+
+        $this->publishTranspartsConfig(requireDistinctApprover: false, selfApprovalIds: [$this->proposer->id]);
+
+        $svc = app(McpContentProposalService::class);
+        $res = $svc->propose(
+            $this->transpart,
+            $this->proposer,
+            'TP-4002',
+            'default',
+            ['short_description' => '<p>Updated Filter Copy</p>'],
+            'Single-user pilot self-approval check',
+        );
+        $proposal = McpContentProposal::where('uuid', $res['proposal_uuid'])->firstOrFail();
+
+        $approved = $svc->approve($proposal, $this->proposer, 'JP pilot self-approval');
+        $uncertain = $svc->publish($approved, $this->proposer);
+
+        // Timeout enters uncertain_reconciliation_required with ZERO automatic retries.
+        $this->assertSame(1, $putCall);
+        $this->assertSame(McpContentProposal::STATUS_UNCERTAIN_RECONCILIATION, $uncertain->status);
+
+        // Reconciliation detects the remote write persisted cleanly.
+        $reconciled = $svc->reconcileUncertain($uncertain, $this->proposer);
+        $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $reconciled->status);
+
+        // Now simulate external Magento edit before publishing a second proposal -> stale_blocked.
+        $res2 = $svc->propose(
+            $this->transpart,
+            $this->proposer,
+            'TP-4002',
+            'default',
+            ['meta_title' => 'TP-4002 Transmission Filter'],
+        );
+        $proposal2 = McpContentProposal::where('uuid', $res2['proposal_uuid'])->firstOrFail();
+        $approved2 = $svc->approve($proposal2, $this->proposer);
+
+        // External admin modifies product name in Magento.
+        $storeState['updated_at'] = '2026-12-21 10:15:00';
+        $stale = $svc->publish($approved2, $this->proposer);
+        $this->assertSame(McpContentProposal::STATUS_STALE_BLOCKED, $stale->status);
+    }
+
+    /**
+     * @param  list<int>  $selfApprovalIds
+     */
+    private function publishTranspartsConfig(bool $requireDistinctApprover = true, array $selfApprovalIds = []): void
+    {
+        $validator = new McpCatalogRuleValidator();
+        $validated = $validator->validateConfiguration([
+            'knowledge' => ['brand_voice' => 'Technical and exact'],
+            'rules' => [
+                'description_formatting' => [
+                    'allow_html' => true,
+                    'allowed_html_tags' => ['p', 'strong', 'em', 'ul', 'li', 'br'],
+                ],
+                'seo_rules' => [
+                    'meta_title_max_length' => 120,
+                    'meta_description_max_length' => 300,
+                ],
+                'technical_fact_rules' => [
+                    'block_on_unverified_tokens' => true,
+                ],
+            ],
+            'policy' => [
+                'read_only_mode' => false,
+                'writes_enabled' => true,
+                'allowed_store_views' => ['default', 'trans_es'],
+                'writable_store_views' => ['default'],
+                'require_distinct_approver' => $requireDistinctApprover,
+                'self_approval_exception_user_ids' => $selfApprovalIds,
+            ],
+        ], allowPolicyOverrides: true);
+
+        ClientMcpConfiguration::query()->forClient($this->transpart->id)->active()->update(['status' => ClientMcpConfiguration::STATUS_ARCHIVED]);
+
+        $version = ClientMcpConfiguration::nextVersionForClient($this->transpart->id);
+        ClientMcpConfiguration::create([
+            'client_id' => $this->transpart->id,
+            'version' => $version,
+            'schema_version' => '1.1',
+            'status' => ClientMcpConfiguration::STATUS_ACTIVE,
+            'knowledge_json' => $validated['knowledge'],
+            'rules_json' => $validated['rules'],
+            'policy_json' => $validated['policy'],
+            'created_by' => $this->proposer->id,
+            'activated_by' => $this->proposer->id,
+            'activated_at' => now(),
+        ]);
+
+        \Illuminate\Support\Facades\Cache::forget("mcp_ctx:v1:c{$this->transpart->id}");
+    }
+
+    private function switchWebUser(User $user): self
+    {
+        $this->flushHeaders();
+        \Illuminate\Support\Facades\Auth::forgetGuards();
+        $this->app['session.store']->flush();
+
+        return $this->actingAs($user, 'web')
+            ->withSession(['password_hash_web' => $user->getAuthPassword()]);
+    }
+
+    private function issueToken(User $user, Client $client): string
+    {
+        Passport::loadKeysFrom(storage_path());
+
+        $this->flushHeaders();
+        \Illuminate\Support\Facades\Auth::forgetGuards();
+        $this->app['session.store']->flush();
+
+        $redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
+        $reg = $this->postJson('/oauth/register', [
+            'client_name' => 'Phase3 Test Client ' . $user->id,
+            'redirect_uris' => [$redirect],
+            'token_endpoint_auth_method' => 'none',
+        ])->assertStatus(201);
+
+        $oauthClientId = (string) $reg->json('client_id');
+        $verifier = bin2hex(random_bytes(32));
+        $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
+
+        $authGet = $this->switchWebUser($user)->get('/oauth/authorize?' . http_build_query([
+            'client_id' => $oauthClientId,
+            'redirect_uri' => $redirect,
+            'response_type' => 'code',
+            'scope' => "mcp:use mcp:client:{$client->slug}",
+            'code_challenge' => $challenge,
+            'code_challenge_method' => 'S256',
+            'state' => 'p3-state-' . $user->id,
+        ]))->assertStatus(200);
+
+        preg_match('/name="auth_token"\s+value="([^"]+)"/', (string) $authGet->getContent(), $matches);
+
+        $approve = $this->actingAs($user, 'web')
+            ->withSession(['password_hash_web' => $user->getAuthPassword()])
+            ->post('/oauth/authorize', [
+                'auth_token' => $matches[1],
+                'forge_client_slug' => $client->slug,
+            ])->assertStatus(302);
+
+        parse_str((string) parse_url((string) $approve->headers->get('Location'), PHP_URL_QUERY), $cbQuery);
+
+        \Illuminate\Support\Facades\Auth::forgetGuards();
+        $this->app['session.store']->flush();
+        $this->flushHeaders();
+
+        $tok = $this->postJson('/oauth/token', [
+            'grant_type' => 'authorization_code',
+            'client_id' => $oauthClientId,
+            'redirect_uri' => $redirect,
+            'code_verifier' => $verifier,
+            'code' => $cbQuery['code'],
+        ])->assertStatus(200);
+
+        return (string) $tok->json('access_token');
+    }
+
+    /**
+     * @param  array<string, mixed>  $arguments
+     */
+    private function callMcp(string $bearer, string $slug, string $tool, array $arguments)
+    {
+        return $this->withToken($bearer)->postJson("/mcp/{$slug}", [
+            'jsonrpc' => '2.0',
+            'id' => random_int(10, 99999),
+            'method' => 'tools/call',
+            'params' => [
+                'name' => $tool,
+                'arguments' => $arguments,
+            ],
+        ])->assertStatus(200);
+    }
+}

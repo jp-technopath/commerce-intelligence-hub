@@ -13,6 +13,7 @@ class VerifyMagentoMcpCredentialsCommand extends Command
 {
     protected $signature = 'mcp:verify-magento-credentials
                             {client : Client ID or slug}
+                            {--mode=read : Credential profile to verify (read or write)}
                             {--dispatch : Queue verification inside Laravel Cloud worker (uses Cloud APP_KEY)}
                             {--status : Read latest or --audit-id Cloud verification result from mcp_audit_logs}
                             {--audit-id= : Correlation ID of a dispatched verification job}
@@ -35,16 +36,25 @@ class VerifyMagentoMcpCredentialsCommand extends Command
             return self::FAILURE;
         }
 
+        $mode = strtolower(trim((string) ($this->option('mode') ?? 'read')));
+        if (! in_array($mode, ['read', 'write'], true)) {
+            $this->error("Invalid --mode [{$mode}]. Expected 'read' or 'write'.");
+
+            return self::FAILURE;
+        }
+
         if ((bool) $this->option('dispatch')) {
             $auditId = (string) Str::uuid();
             VerifyMagentoMcpCredentialsJob::dispatch(
                 clientId: (int) $client->id,
                 auditId: $auditId,
                 allowSharedToken: (bool) $this->option('allow-shared-token'),
+                mode: $mode,
             );
 
             $payload = [
                 'status' => 'dispatched',
+                'mode' => $mode,
                 'client_slug' => $client->slug,
                 'audit_id' => $auditId,
             ];
@@ -92,7 +102,7 @@ class VerifyMagentoMcpCredentialsCommand extends Command
             return ! empty($report['least_privilege_compliant']) ? self::SUCCESS : self::FAILURE;
         }
 
-        $report = $verifier->verify($client, (bool) $this->option('allow-shared-token'));
+        $report = $verifier->verify($client, (bool) $this->option('allow-shared-token'), $mode);
 
         if ((bool) $this->option('json')) {
             $this->line(json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) ?: '{}');

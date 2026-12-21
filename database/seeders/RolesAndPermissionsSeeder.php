@@ -41,7 +41,17 @@ class RolesAndPermissionsSeeder extends Seeder
             'roles' => ['view', 'view_any', 'create', 'update', 'delete'],
             'platform_settings' => ['view', 'manage'],
             'system_prompts' => ['view', 'view_any', 'update', 'publish', 'rollback'],
-            'mcp' => ['catalog_read', 'config_view', 'config_propose', 'config_publish', 'access_manage'],
+            'mcp' => [
+                'catalog_read',
+                'config_view',
+                'config_propose',
+                'config_publish',
+                'access_manage',
+                'content_propose',
+                'content_review',
+                'content_approve',
+                'content_publish',
+            ],
         ];
 
         $createdPermissions = [];
@@ -61,8 +71,12 @@ class RolesAndPermissionsSeeder extends Seeder
         $rolesDefinition = [
             Role::ROLE_SUPER_ADMIN => [
                 'label' => 'Super Admin',
-                'description' => 'Global system administrator with unrestricted platform access.',
-                'permissions' => array_keys($createdPermissions), // All permissions
+                'description' => 'Global system administrator with unrestricted platform access (explicit opt-in required for MCP content writes).',
+                'permissions' => array_values(array_diff(array_keys($createdPermissions), [
+                    'mcp.content_propose',
+                    'mcp.content_approve',
+                    'mcp.content_publish',
+                ])),
             ],
             Role::ROLE_CUSTOMER_ADMIN => [
                 'label' => 'Customer Admin',
@@ -137,6 +151,26 @@ class RolesAndPermissionsSeeder extends Seeder
                     'meetings.view', 'meetings.view_any',
                     'mcp.catalog_read', 'mcp.config_view',
                 ],
+            ],
+            Role::ROLE_MCP_CONTENT_PROPOSER => [
+                'label' => 'MCP Content Proposer',
+                'description' => 'Opt-in customer or operator role allowed to propose AI-assisted Magento product content updates.',
+                'permissions' => ['mcp.catalog_read', 'mcp.config_view', 'mcp.content_propose', 'mcp.content_review'],
+            ],
+            Role::ROLE_MCP_CONTENT_REVIEWER => [
+                'label' => 'MCP Content Reviewer',
+                'description' => 'Opt-in role allowed to view pending and historical product content proposals in Forge.',
+                'permissions' => ['mcp.content_review'],
+            ],
+            Role::ROLE_MCP_CONTENT_APPROVER => [
+                'label' => 'MCP Content Approver',
+                'description' => 'Opt-in role allowed to approve or reject proposed product content updates.',
+                'permissions' => ['mcp.content_review', 'mcp.content_approve'],
+            ],
+            Role::ROLE_MCP_CONTENT_PUBLISHER => [
+                'label' => 'MCP Content Publisher',
+                'description' => 'Opt-in role allowed to execute approved Magento product content updates and rollbacks.',
+                'permissions' => ['mcp.content_review', 'mcp.content_publish'],
             ],
         ];
 

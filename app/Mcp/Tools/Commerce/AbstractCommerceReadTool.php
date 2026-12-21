@@ -29,7 +29,7 @@ abstract class AbstractCommerceReadTool extends Tool
             return false;
         }
 
-        if (! (bool) config('mcp.read_only_mode', true)) {
+        if (! (bool) config('mcp.enabled', true)) {
             return false;
         }
 
@@ -64,8 +64,8 @@ abstract class AbstractCommerceReadTool extends Tool
 
         ClientScopeContext::assertAuthorizedForClient($client, $user);
 
-        if (! (bool) config('mcp.read_only_mode', true)) {
-            throw new AuthorizationException('Read-only MCP mode is enforced; invalid runtime posture.');
+        if (! (bool) config('mcp.enabled', true)) {
+            throw new AuthorizationException('MCP gateway is globally disabled.');
         }
 
         if (! app(McpAuthorizationService::class)->userHasMcpPermission($user, $client, 'mcp.catalog_read')) {

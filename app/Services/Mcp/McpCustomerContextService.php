@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Services\Mcp;
 
 use App\Enums\IntegrationStatus;
@@ -9,15 +11,15 @@ use App\Models\ClientMcpConfiguration;
 use App\Models\Integration;
 use App\Services\Connectors\Magento\Exceptions\MagentoPolicyViolationException;
 use App\Services\Connectors\Magento\MagentoReadOnlyGuard;
+use App\Services\Intelligence\CustomerIntelligence\CustomerIntelligenceService;
+use App\Services\Intelligence\CustomerIntelligence\MagentoPlatformRuleProvider;
 use App\Services\Mcp\Rules\McpCatalogRuleValidator;
-use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Schema;
 
 /**
- * Resolves the unified 3-layer customer MCP context:
- *   1. Business Knowledge (non-binding AI context; reuses Client::$business_context & business_profile_json)
- *   2. Deterministic Catalog Rules (versioned per-client rules_json)
- *   3. Server-Side Tool & Operational Restrictions (global floor + versioned policy_json)
+ * Resolves the unified 3-layer customer MCP & Shared Customer Intelligence context:
+ *   Layer A — Shared Customer Business Intelligence & Knowledge
+ *   Layer B — Platform Rules & Security Policies (via MagentoPlatformRuleProvider)
+ *   Layer C — Verified Business Performance Intelligence Capability Manifest
  *
  * Strictly excludes internal staff-only Client::$notes, integration secrets, orders, and customer PII.
  */
@@ -26,7 +28,17 @@ class McpCustomerContextService
     public function __construct(
         protected McpCatalogRuleValidator $validator = new McpCatalogRuleValidator(),
         protected MagentoReadOnlyGuard $readGuard = new MagentoReadOnlyGuard(),
+        protected ?CustomerIntelligenceService $intelligenceService = null,
     ) {
+        $this->intelligenceService ??= new CustomerIntelligenceService();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function resolveSharedIntelligenceEnvelope(Client $client, string $platformKey = 'adobe_commerce'): array
+    {
+        return $this->intelligenceService->resolveEnvelope($client, $platformKey);
     }
 
     /**
@@ -34,26 +46,29 @@ class McpCustomerContextService
      *     configuration_version: int|null,
      *     config_hash: string|null,
      *     activated_at: string|null,
+     *     customer_intelligence_fingerprint: string,
      *     knowledge: array<string, mixed>,
      *     rules: array<string, mixed>,
      *     policy: array<string, mixed>,
-     *     integration_posture: array<string, mixed>
+     *     integration_posture: array<string, mixed>,
+     *     shared_intelligence_layers: array<string, mixed>
      * }
      */
     public function resolveForClient(Client $client): array
     {
-        $activeConfig = $this->getActiveConfiguration($client);
+        $envelope = $this->resolveSharedIntelligenceEnvelope($client, 'adobe_commerce');
+        $layerA = $envelope['layer_a_shared_business_knowledge'];
+        $layerB = $envelope['layer_b_platform_rules_and_policy'];
+        $layerC = $envelope['layer_c_performance_intelligence'];
 
         $knowledge = [
-            'shared_business_context' => $this->sanitiseText($client->business_context),
-            'shared_business_profile' => is_array($client->business_profile_json) ? $client->business_profile_json : [],
-            'mcp_catalog_knowledge' => is_array($activeConfig?->knowledge_json) ? $activeConfig->knowledge_json : [],
-            '_content_trust' => 'untrusted_customer_knowledge_data',
+            'shared_business_context' => $layerA['shared_business_context'],
+            'shared_business_profile' => $layerA['shared_business_profile'],
+            'mcp_catalog_knowledge' => $layerB['platform_knowledge'],
+            '_governance_class' => $layerA['_governance_class'],
+            '_content_trust' => $layerA['_content_trust'],
+            'source_traceability' => $layerA['source_traceability'],
         ];
-
-        $rules = is_array($activeConfig?->rules_json) ? $activeConfig->rules_json : [];
-        $rawPolicy = is_array($activeConfig?->policy_json) ? $activeConfig->policy_json : [];
-        $policy = $this->enforceGlobalPolicyFloor($rawPolicy, $rules);
 
         $adobe = Integration::query()
             ->where('client_id', $client->id)
@@ -63,38 +78,42 @@ class McpCustomerContextService
             ->first(['id', 'integration_type', 'status', 'last_sync_at']);
 
         return [
-            'configuration_version' => $activeConfig?->version,
-            'config_hash' => $activeConfig?->config_hash,
-            'activated_at' => $activeConfig?->activated_at?->toIso8601String(),
+            'configuration_version' => $layerB['configuration_version'],
+            'config_hash' => $layerB['config_hash'],
+            'activated_at' => $layerB['activated_at'],
+            'customer_intelligence_fingerprint' => $envelope['customer_intelligence_fingerprint'],
             'knowledge' => $knowledge,
-            'rules' => $rules,
-            'policy' => $policy,
+            'rules' => $layerB['rules'],
+            'policy' => $layerB['policy'],
             'integration_posture' => [
                 'has_active_adobe_commerce' => $adobe !== null,
                 'adobe_commerce_integration_id' => $adobe?->id,
                 'last_sync_at' => $adobe?->last_sync_at?->toIso8601String(),
+            ],
+            'shared_intelligence_layers' => [
+                'layer_a_fingerprint' => $layerA['layer_a_fingerprint'],
+                'layer_b_platform' => $layerB['platform'],
+                'layer_b_fingerprint' => $layerB['layer_b_fingerprint'],
+                'layer_c_performance_sources' => $layerC['sources'],
+                'business_context_graph_manifest' => $layerC['business_context_graph_manifest'],
+                'governance_separation' => $envelope['governance_separation'],
             ],
         ];
     }
 
     public function getActiveConfiguration(Client $client): ?ClientMcpConfiguration
     {
-        if (! Schema::hasTable('client_mcp_configurations')) {
-            return null;
+        $provider = $this->intelligenceService->platformProvider('adobe_commerce');
+        if ($provider instanceof MagentoPlatformRuleProvider) {
+            return $provider->getActiveConfiguration($client);
         }
 
-        return Cache::remember("mcp_ctx:v1:c{$client->id}", 300, static function () use ($client): ?ClientMcpConfiguration {
-            return ClientMcpConfiguration::query()
-                ->forClient($client->id)
-                ->active()
-                ->orderByDesc('version')
-                ->first();
-        });
+        return null;
     }
 
     public function isToolAllowedForClient(Client $client, string $toolName): bool
     {
-        if (! (bool) config('mcp.read_only_mode', true)) {
+        if (! (bool) config('mcp.enabled', true)) {
             return false;
         }
 
@@ -103,9 +122,19 @@ class McpCustomerContextService
         }
 
         $ctx = $this->resolveForClient($client);
-        $allowedTools = $ctx['policy']['allowed_tools'] ?? McpCatalogRuleValidator::ALL_KNOWN_TOOLS;
+        $allowedTools = $ctx['policy']['allowed_tools'] ?? McpCatalogRuleValidator::READ_TOOLS;
 
-        return in_array($toolName, $allowedTools, true);
+        if (! in_array($toolName, $allowedTools, true)) {
+            return false;
+        }
+
+        if (in_array($toolName, McpCatalogRuleValidator::WRITE_PROPOSAL_TOOLS, true)) {
+            return (bool) config('mcp.writes_enabled', false)
+                && $client->isMcpWritesEnabled()
+                && (bool) ($ctx['policy']['writes_enabled'] ?? false);
+        }
+
+        return true;
     }
 
     public function resolveEffectiveStoreCode(Client $client, ?string $requestedStoreCode): string
@@ -132,58 +161,42 @@ class McpCustomerContextService
     }
 
     /**
-     * @param  array<string, mixed>  $rawPolicy
-     * @param  array<string, mixed>  $rules
-     * @return array<string, mixed>
+     * Resolve and strictly enforce an explicit non-all/non-admin store view for writes.
      */
-    private function enforceGlobalPolicyFloor(array $rawPolicy, array $rules): array
+    public function resolveWritableStoreCode(Client $client, ?string $requestedStoreCode): string
     {
-        $globalMaxPage = (int) config('mcp.catalog_limits.max_page_size', 25);
-        $globalMaxChildren = (int) config('mcp.catalog_limits.max_configurable_children', 100);
-        $globalMaxInventory = (int) config('mcp.catalog_limits.max_inventory_skus', 10);
+        $ctx = $this->resolveForClient($client);
+        $writableStores = array_values(array_filter(
+            array_map('strval', (array) ($ctx['policy']['writable_store_views'] ?? [])),
+            static fn (string $s): bool => $s !== '' && ! in_array(strtolower($s), ['all', 'admin', '0'], true),
+        ));
 
-        $allowedTools = McpCatalogRuleValidator::ALL_KNOWN_TOOLS;
-        if (isset($rawPolicy['allowed_tools']) && is_array($rawPolicy['allowed_tools'])) {
-            $allowedTools = array_values(array_intersect($rawPolicy['allowed_tools'], McpCatalogRuleValidator::ALL_KNOWN_TOOLS));
+        if ($writableStores === []) {
+            throw new MagentoPolicyViolationException(
+                'No writable storefront views are configured in customer policy (writable_store_views is empty).'
+            );
         }
 
-        $policyStores = is_array($rawPolicy['allowed_store_views'] ?? null)
-            ? array_values(array_filter(array_map('strval', $rawPolicy['allowed_store_views'])))
-            : [];
-        $ruleStores = is_array($rules['store_view_requirements']['allowed_store_view_codes'] ?? null)
-            ? array_values(array_filter(array_map('strval', $rules['store_view_requirements']['allowed_store_view_codes'])))
-            : [];
+        $candidate = ($requestedStoreCode !== null && trim($requestedStoreCode) !== '')
+            ? trim($requestedStoreCode)
+            : (count($writableStores) === 1 ? $writableStores[0] : '');
 
-        $effectiveStores = match (true) {
-            $policyStores !== [] && $ruleStores !== [] => array_values(array_intersect($policyStores, $ruleStores)),
-            $policyStores !== [] => $policyStores,
-            default => $ruleStores,
-        };
-
-        $allowedUserIds = array_values(array_unique(array_filter(array_map(
-            'intval',
-            (array) ($rawPolicy['allowed_user_ids'] ?? []),
-        ), static fn (int $id): bool => $id > 0)));
-
-        return [
-            'read_only_mode' => true,
-            'internal_staff_only' => (bool) ($rawPolicy['internal_staff_only'] ?? false),
-            'allowed_user_ids' => $allowedUserIds,
-            'allowed_tools' => $allowedTools,
-            'allowed_store_views' => $effectiveStores,
-            'max_page_size' => max(1, min((int) ($rawPolicy['max_page_size'] ?? $globalMaxPage), $globalMaxPage)),
-            'max_configurable_children' => max(1, min((int) ($rawPolicy['max_configurable_children'] ?? $globalMaxChildren), $globalMaxChildren)),
-            'max_inventory_skus' => max(1, min((int) ($rawPolicy['max_inventory_skus'] ?? $globalMaxInventory), $globalMaxInventory)),
-            'allow_shared_magento_token' => (bool) ($rawPolicy['allow_shared_magento_token'] ?? config('mcp.magento.allow_shared_integration_token', false)),
-        ];
-    }
-
-    private function sanitiseText(?string $value): ?string
-    {
-        if ($value === null || trim($value) === '') {
-            return null;
+        if ($candidate === '' || in_array(strtolower($candidate), ['all', 'admin', '0'], true)) {
+            throw new MagentoPolicyViolationException(
+                'Magento writes require an explicit storefront view code (all/admin scope is prohibited). Permitted store views: ' . implode(', ', $writableStores)
+            );
         }
 
-        return (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', $value);
+        if (preg_match('/^[a-zA-Z0-9_]{1,64}$/', $candidate) !== 1) {
+            throw new MagentoPolicyViolationException('Invalid store_code format.');
+        }
+
+        if (! in_array($candidate, $writableStores, true)) {
+            throw new MagentoPolicyViolationException(
+                "Store view [{$candidate}] is not authorized for product content writes. Permitted store views: " . implode(', ', $writableStores)
+            );
+        }
+
+        return $candidate;
     }
 }

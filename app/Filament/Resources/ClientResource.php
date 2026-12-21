@@ -277,8 +277,12 @@ class ClientResource extends Resource
                                     Forms\Components\Toggle::make('mcp_enabled')
                                         ->label('Enable MCP Endpoint Access')
                                         ->helperText('Defaults to disabled (fail-closed).')
-                                        ->default(false)
-                                        ->columnSpanFull(),
+                                        ->default(false),
+
+                                    Forms\Components\Toggle::make('mcp_writes_enabled')
+                                        ->label('Enable Phase 3 Product Content Proposals & Writes')
+                                        ->helperText('Requires global MCP_WRITES_ENABLED=true, dedicated write token, and explicit per-user opt-in role.')
+                                        ->default(false),
 
                                     Forms\Components\TextInput::make('slug')
                                         ->label('MCP Endpoint Slug')
@@ -381,9 +385,13 @@ class ClientResource extends Resource
                                             $toolsCount = count((array) ($ctx['policy']['allowed_tools'] ?? []));
                                             $draftText = $latestDraft ? ('v' . (int) $latestDraft->version . ' pending review') : 'None';
 
+                                            $writeModeLabel = $record->isMcpWritesEnabled() && ! empty($ctx['policy']['writes_enabled'])
+                                                ? 'Content Proposals Enabled (Human Approval Required)'
+                                                : 'Read-Only Mode (Writes Disabled)';
+
                                             $html = '<div class="text-sm space-y-1">';
                                             $html .= '<div><strong>Active Version:</strong> ' . $versionLabel . ' &middot; <strong>Pending Draft:</strong> ' . e($draftText) . '</div>';
-                                            $html .= '<div><strong>Shared Business Context:</strong> ' . e($sharedCtx) . ' &middot; <strong>Read-Only Mode:</strong> Enabled (enforced)</div>';
+                                            $html .= '<div><strong>Shared Business Context:</strong> ' . e($sharedCtx) . ' &middot; <strong>Mode:</strong> ' . e($writeModeLabel) . '</div>';
                                             $html .= '<div><strong>Allowed Tools:</strong> ' . $toolsCount . ' tool(s) &middot; <strong>Store View Scope:</strong> ' . e($storesText) . ' &middot; <strong>Max Page Size:</strong> ' . (int) ($ctx['policy']['max_page_size'] ?? 25) . '</div>';
                                             $html .= '</div>';
 

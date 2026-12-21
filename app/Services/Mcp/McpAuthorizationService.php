@@ -147,6 +147,17 @@ class McpAuthorizationService
     }
 
     /**
+     * Explicit opt-in permissions that MUST NOT be auto-granted via Super Admin wildcard.
+     *
+     * @var list<string>
+     */
+    public const WRITE_GOVERNANCE_PERMISSIONS = [
+        'mcp.content_propose',
+        'mcp.content_approve',
+        'mcp.content_publish',
+    ];
+
+    /**
      * Fail-closed customer-scoped permission check for MCP tools and governance.
      */
     public function userHasMcpPermission(User $user, Client $client, string $permission): bool
@@ -166,6 +177,7 @@ class McpAuthorizationService
         }
 
         $clientProjectIds = null;
+        $requiresExplicitGrant = in_array($permission, self::WRITE_GOVERNANCE_PERMISSIONS, true);
 
         foreach ($assignments as $assignment) {
             $role = $assignment->role;
@@ -176,7 +188,7 @@ class McpAuthorizationService
             $roleName = (string) $role->name;
             $isSuperAdmin = in_array($roleName, [Role::ROLE_SUPER_ADMIN, 'Super Admin'], true);
 
-            if ($isSuperAdmin && ($assignment->client_id === null || (int) $assignment->client_id === (int) $client->id)) {
+            if (! $requiresExplicitGrant && $isSuperAdmin && ($assignment->client_id === null || (int) $assignment->client_id === (int) $client->id)) {
                 return true;
             }
 
@@ -305,6 +317,41 @@ class McpAuthorizationService
         }
 
         return $revokedCount;
+    }
+
+    /**
+     * Customer-level Phase 3 write kill switch (independent of read-only MCP access).
+     */
+    public function setClientMcpWriteAccess(
+        Client $client,
+        bool $enabled,
+        ?User $actor = null,
+        ?string $reason = null,
+    ): void {
+        DB::transaction(function () use ($client, $enabled, $reason): void {
+            if (Schema::hasColumn('clients', 'mcp_writes_enabled')) {
+                $client->mcp_writes_enabled = $enabled;
+                $client->mcp_writes_disabled_reason = $enabled ? null : ($reason ?: 'Writes disabled by operator');
+                $client->mcp_writes_disabled_at = $enabled ? null : now();
+                $client->save();
+            }
+        });
+
+        if (Schema::hasTable('mcp_audit_logs')) {
+            McpAuditLog::create([
+                'correlation_id' => (string) Str::uuid(),
+                'client_id' => $client->id,
+                'user_id' => $actor?->id,
+                'event_type' => $enabled ? 'mcp_client_writes_enabled' : 'mcp_client_writes_disabled',
+                'status' => 'success',
+                'http_status' => 200,
+                'redacted_params_json' => [
+                    'mcp_writes_enabled' => $enabled,
+                    'reason' => $reason,
+                ],
+                'ip_address' => request()?->ip(),
+            ]);
+        }
     }
 
     /**

@@ -5,10 +5,12 @@ namespace App\Mcp\Servers;
 use App\Mcp\Tools\Commerce\GetAttributesAndSetsTool;
 use App\Mcp\Tools\Commerce\GetCategoriesTool;
 use App\Mcp\Tools\Commerce\GetConfigurableProductChildrenTool;
+use App\Mcp\Tools\Commerce\GetContentProposalsTool;
 use App\Mcp\Tools\Commerce\GetCustomerContextAndRulesTool;
 use App\Mcp\Tools\Commerce\GetProductDetailsTool;
 use App\Mcp\Tools\Commerce\GetProductInventoryTool;
 use App\Mcp\Tools\Commerce\GetStoreHierarchyTool;
+use App\Mcp\Tools\Commerce\ProposeProductContentUpdateTool;
 use App\Mcp\Tools\Commerce\SearchProductsTool;
 use App\Mcp\Tools\ConnectionDiagnosticsTool;
 use App\Mcp\Tools\PingTool;
@@ -38,5 +40,7 @@ class ForgeDiagnosticServer extends Server
         GetAttributesAndSetsTool::class,
         GetCategoriesTool::class,
         GetProductInventoryTool::class,
+        ProposeProductContentUpdateTool::class,
+        GetContentProposalsTool::class,
     ];
 }

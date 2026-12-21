@@ -28,8 +28,17 @@ return [
     // Internal operator email domains enforced when a customer's policy sets internal_staff_only = true.
     'internal_staff_domains' => $parseCsv(env('MCP_INTERNAL_STAFF_DOMAINS'), ['technopath.co']),
 
-    // Hard server-side read-only floor during Phase 2.
-    'read_only_mode' => true,
+    // Hard server-side read-only floor during Phase 2; Phase 3 controlled writes stay disabled by default.
+    'read_only_mode' => ! (bool) env('MCP_WRITES_ENABLED', false),
+
+    // Phase 3 global write kill switch (MUST remain false unless explicitly authorized).
+    'writes_enabled' => (bool) env('MCP_WRITES_ENABLED', false),
+
+    'proposals' => [
+        'default_ttl_hours' => (int) env('MCP_PROPOSAL_DEFAULT_TTL_HOURS', 72),
+        'max_ttl_hours' => 168,
+        'max_field_bytes' => 65_535,
+    ],
 
     // Persist dynamically registered clients in oauth_clients for auditability and revocation.
     'stateless_clients' => false,

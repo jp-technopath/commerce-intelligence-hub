@@ -13,6 +13,10 @@ class ApprovalService
      */
     public static function canApprove(User $user, Model $record, string $approvalType): bool
     {
+        if (in_array($approvalType, ['mcp_content_proposal', 'mcp_content_rollback'], true)) {
+            return static::canApproveMcpContentProposal($user, $record);
+        }
+
         // 1. Super Admin can override standard approval restrictions unless explicit self-approval rule applies
         if ($user->isSuperAdmin()) {
             // Even Super Admin cannot approve their own PR or deployment if they implemented it
@@ -143,5 +147,56 @@ class ApprovalService
         $projectId = $record->project_id ?? null;
 
         return $user->hasPermission('deployments.approve', $clientId, $projectId);
+    }
+
+    /**
+     * Phase 3 MCP product content approval gate.
+     *
+     * Requires explicit tenant-scoped mcp.content_approve permission (never auto-granted via
+     * Super Admin wildcard) and enforces non-self-approval by default, permitting only an
+     * explicitly configured single-operator pilot exception in ClientMcpConfiguration.policy_json.
+     */
+    protected static function canApproveMcpContentProposal(User $user, Model $record): bool
+    {
+        $clientId = $record->client_id ?? null;
+        if (! $clientId) {
+            return false;
+        }
+
+        $client = $record->client instanceof \App\Models\Client
+            ? $record->client
+            : \App\Models\Client::query()->find((int) $clientId);
+
+        if (! $client instanceof \App\Models\Client) {
+            return false;
+        }
+
+        $auth = app(\App\Services\Mcp\McpAuthorizationService::class);
+        if (! $auth->userHasMcpPermission($user, $client, 'mcp.content_approve')) {
+            return false;
+        }
+
+        $isSelfProposer = ((int) ($record->proposed_by_user_id ?? 0) === (int) $user->id)
+            || static::isSelfAuthorOrImplementer($user, $record);
+
+        if (! $isSelfProposer) {
+            return true;
+        }
+
+        // Default is strict distinct approver; allow only explicit pilot single-user exception.
+        if (! $client->isApprovedMcpPilot() && ! $client->isInternal()) {
+            return false;
+        }
+
+        $ctx = app(\App\Services\Mcp\McpCustomerContextService::class)->resolveForClient($client);
+        $policy = is_array($ctx['policy'] ?? null) ? $ctx['policy'] : [];
+
+        if (! empty($policy['require_distinct_approver'])) {
+            return false;
+        }
+
+        $exceptionIds = array_map('intval', (array) ($policy['self_approval_exception_user_ids'] ?? []));
+
+        return in_array((int) $user->id, $exceptionIds, true);
     }
 }
