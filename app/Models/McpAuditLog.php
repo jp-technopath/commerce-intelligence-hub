@@ -14,6 +14,7 @@ class McpAuditLog extends Model
         'oauth_client_id',
         'token_id',
         'event_type',
+        'traffic_category',
         'jsonrpc_method',
         'tool_name',
         'status',
@@ -21,6 +22,9 @@ class McpAuditLog extends Model
         'duration_ms',
         'request_bytes',
         'response_bytes',
+        'outbound_api_calls',
+        'cache_hits',
+        'cache_misses',
         'redacted_params_json',
         'error_code',
         'ip_address',
@@ -32,6 +36,9 @@ class McpAuditLog extends Model
         'duration_ms' => 'integer',
         'request_bytes' => 'integer',
         'response_bytes' => 'integer',
+        'outbound_api_calls' => 'integer',
+        'cache_hits' => 'integer',
+        'cache_misses' => 'integer',
     ];
 
     public function client(): BelongsTo

@@ -39,9 +39,9 @@ class McpClientAccessCommand extends Command
             return self::FAILURE;
         }
 
-        if ($enable && ! (bool) config('mcp.allow_external_customers', false)) {
+        if ($enable && ! (bool) config('mcp.allow_external_customers', false) && ! $client->isApprovedMcpPilot()) {
             if (! $client->isInternal() || $client->integrations()->exists()) {
-                $this->error("Refusing to enable MCP for [{$client->name}] (slug: {$client->slug}): mcp.allow_external_customers is disabled and only isolated internal synthetic workspaces with zero integrations may be enabled in this phase.");
+                $this->error("Refusing to enable MCP for [{$client->name}] (slug: {$client->slug}): mcp.allow_external_customers is disabled and only approved pilots or isolated internal synthetic workspaces may be enabled.");
 
                 return self::FAILURE;
             }

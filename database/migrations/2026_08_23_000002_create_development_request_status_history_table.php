@@ -17,7 +17,7 @@ return new class extends Migration
 
         Schema::create('development_request_status_histories', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('development_request_id')->constrained('development_requests')->cascadeOnDelete();
+            $table->foreignId('development_request_id')->constrained('development_requests', indexName: 'dev_req_status_hist_req_id_fk')->cascadeOnDelete();
             $table->string('old_state');
             $table->string('new_state');
             $table->foreignId('actor_user_id')->nullable()->constrained('users')->nullOnDelete();
@@ -33,10 +33,10 @@ return new class extends Migration
             // PostgreSQL permits multiple null values in unique indexes, so this is safe
             $table->unique(['development_request_id', 'idempotency_key'], 'unique_dev_req_idempotency');
 
-            $table->index(['development_request_id', 'created_at']);
+            $table->index(['development_request_id', 'created_at'], 'dev_req_status_hist_req_created_idx');
             $table->index(['new_state']);
             $table->index(['actor_user_id']);
-            $table->index(['correlation_identifier']);
+            $table->index(['correlation_identifier'], 'dev_req_status_hist_corr_id_idx');
         });
     }
 

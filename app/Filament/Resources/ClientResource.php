@@ -300,7 +300,7 @@ class ClientResource extends Resource
                                 ])
                                 ->columns(2),
 
-                            Forms\Components\Section::make('30-Day MCP Usage Summary')
+                            Forms\Components\Section::make('30-Day MCP Usage & API Telemetry Summary')
                                 ->schema([
                                     Forms\Components\Placeholder::make('mcp_usage_summary')
                                         ->label('')
@@ -310,22 +310,81 @@ class ClientResource extends Resource
                                             }
 
                                             $summary = app(\App\Services\Mcp\McpUsageTracker::class)->summarizeForClient($record, 30);
+                                            $consumable = $summary['consumable_tools'] ?? [];
+                                            $protocol = $summary['protocol_traffic'] ?? [];
+                                            $upstream = $summary['upstream_api'] ?? [];
 
                                             $html = '<div class="text-sm space-y-2">';
-                                            $html .= '<div><strong>Invocations (30d):</strong> ' . (int) $summary['total_invocations']
+                                            $html .= '<div><strong>Consumable Tool Calls (30d):</strong> ' . (int) $summary['total_invocations']
+                                                . ' (Commerce: ' . (int) ($consumable['commerce_invocations'] ?? 0)
+                                                . ', Diagnostic: ' . (int) ($consumable['diagnostic_invocations'] ?? 0) . ')'
                                                 . ' &middot; <strong>Successes:</strong> ' . (int) $summary['total_successes']
                                                 . ' &middot; <strong>Errors:</strong> ' . (int) $summary['total_errors']
+                                                . '</div>';
+
+                                            $html .= '<div><strong>Protocol Traffic (non-billable):</strong> ' . (int) ($protocol['invocations'] ?? 0)
+                                                . ' &middot; <strong>Outbound Magento API Calls:</strong> ' . (int) ($upstream['outbound_api_calls'] ?? 0)
+                                                . ' &middot; <strong>Cache Hits/Misses:</strong> ' . (int) ($upstream['cache_hits'] ?? 0)
+                                                . ' / ' . (int) ($upstream['cache_misses'] ?? 0)
                                                 . '</div>';
 
                                             if ($summary['by_tool'] !== []) {
                                                 $html .= '<div class="mt-2"><strong>By Tool:</strong> ';
                                                 $parts = array_map(
-                                                    static fn (array $row): string => e((string) $row['tool_name']) . ' (' . (int) $row['invocations'] . ')',
+                                                    static fn (array $row): string => e((string) $row['tool_name'])
+                                                        . ' (' . (int) $row['invocations'] . ', API: ' . (int) ($row['outbound_api_calls'] ?? 0) . ')',
                                                     $summary['by_tool']
                                                 );
                                                 $html .= implode(', ', $parts) . '</div>';
                                             }
 
+                                            $html .= '</div>';
+
+                                            return new HtmlString($html);
+                                        })
+                                        ->columnSpanFull(),
+                                ]),
+
+                            Forms\Components\Section::make('Customer MCP Knowledge, Rules & Policy (Versioned)')
+                                ->description('Active 3-layer customer configuration (AI Business Context, Deterministic Catalog Rules, Server-Side Operational Policy). Manage drafts, activation, and rollback from the header "MCP Catalog Rules" menu.')
+                                ->visible(function (?Client $record): bool {
+                                    $user = auth()->user();
+                                    if (! $user instanceof User) {
+                                        return false;
+                                    }
+                                    if ($user->isSuperAdmin() || $user->hasPermission('clients.manage')) {
+                                        return true;
+                                    }
+
+                                    return $record instanceof Client
+                                        && app(\App\Services\Mcp\McpAuthorizationService::class)->userHasMcpPermission($user, $record, 'mcp.config_view');
+                                })
+                                ->schema([
+                                    Forms\Components\Placeholder::make('mcp_rules_summary')
+                                        ->label('')
+                                        ->content(function (?Client $record): HtmlString {
+                                            if (! $record) {
+                                                return new HtmlString('<div class="text-sm text-gray-500">Save client first to configure customer MCP rules.</div>');
+                                            }
+
+                                            $ctx = app(\App\Services\Mcp\McpCustomerContextService::class)->resolveForClient($record);
+                                            $latestDraft = \Illuminate\Support\Facades\Schema::hasTable('client_mcp_configurations')
+                                                ? \App\Models\ClientMcpConfiguration::query()->forClient($record->id)->draft()->orderByDesc('version')->first()
+                                                : null;
+
+                                            $versionLabel = $ctx['configuration_version'] !== null
+                                                ? 'v' . (int) $ctx['configuration_version'] . ' (' . e((string) ($ctx['config_hash'] ? substr($ctx['config_hash'], 0, 12) : '')) . ')'
+                                                : 'Default Neutral Policy (no custom version published)';
+                                            $sharedCtx = filled($record->business_context) ? 'Configured in Monitoring Profile' : 'Empty';
+                                            $stores = $ctx['policy']['allowed_store_views'] ?? [];
+                                            $storesText = $stores !== [] ? implode(', ', $stores) : 'All active store views';
+                                            $toolsCount = count((array) ($ctx['policy']['allowed_tools'] ?? []));
+                                            $draftText = $latestDraft ? ('v' . (int) $latestDraft->version . ' pending review') : 'None';
+
+                                            $html = '<div class="text-sm space-y-1">';
+                                            $html .= '<div><strong>Active Version:</strong> ' . $versionLabel . ' &middot; <strong>Pending Draft:</strong> ' . e($draftText) . '</div>';
+                                            $html .= '<div><strong>Shared Business Context:</strong> ' . e($sharedCtx) . ' &middot; <strong>Read-Only Mode:</strong> Enabled (enforced)</div>';
+                                            $html .= '<div><strong>Allowed Tools:</strong> ' . $toolsCount . ' tool(s) &middot; <strong>Store View Scope:</strong> ' . e($storesText) . ' &middot; <strong>Max Page Size:</strong> ' . (int) ($ctx['policy']['max_page_size'] ?? 25) . '</div>';
                                             $html .= '</div>';
 
                                             return new HtmlString($html);

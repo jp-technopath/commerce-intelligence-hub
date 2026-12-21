@@ -12,12 +12,16 @@ class McpUsageDailyRollup extends Model
         'client_id',
         'user_id',
         'tool_name',
+        'traffic_category',
         'invocation_count',
         'success_count',
         'error_count',
         'total_duration_ms',
         'total_request_bytes',
         'total_response_bytes',
+        'outbound_api_calls',
+        'cache_hits',
+        'cache_misses',
         'last_invoked_at',
     ];
 
@@ -29,6 +33,9 @@ class McpUsageDailyRollup extends Model
         'total_duration_ms' => 'integer',
         'total_request_bytes' => 'integer',
         'total_response_bytes' => 'integer',
+        'outbound_api_calls' => 'integer',
+        'cache_hits' => 'integer',
+        'cache_misses' => 'integer',
         'last_invoked_at' => 'datetime',
     ];
 

@@ -1,0 +1,63 @@
+<?php
+
+namespace App\Mcp\Tools\Commerce;
+
+use App\Models\Client;
+use App\Services\Mcp\McpCustomerContextService;
+use Illuminate\Contracts\JsonSchema\JsonSchema;
+use Laravel\Mcp\Request;
+use Laravel\Mcp\Response;
+use Laravel\Mcp\ResponseFactory;
+use Laravel\Mcp\Server\Attributes\Description;
+use Laravel\Mcp\Server\Attributes\Name;
+use Laravel\Mcp\Server\Attributes\Title;
+use Laravel\Mcp\Server\Tools\Annotations\IsIdempotent;
+use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
+
+#[Name('get_customer_context_and_rules')]
+#[Title('Customer Business Context, Rules & Policy')]
+#[Description('Retrieve the authorized customer business knowledge, versioned catalog rules, allowed store views, operational limits, and active platform posture.')]
+#[IsReadOnly]
+#[IsIdempotent]
+class GetCustomerContextAndRulesTool extends AbstractCommerceReadTool
+{
+    protected bool $requiresCommerceIntegration = false;
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function schema(JsonSchema $schema): array
+    {
+        return [];
+    }
+
+    public function handle(Request $request, McpCustomerContextService $contextService): Response|ResponseFactory
+    {
+        return $this->runReadTool(function (Client $client) use ($contextService): array {
+            $ctx = $contextService->resolveForClient($client);
+
+            return [
+                'client' => [
+                    'id' => $client->id,
+                    'slug' => $client->slug,
+                    'name' => $client->name,
+                    'platform_type' => $client->platform_type,
+                    'timezone' => $client->timezone,
+                    'currency' => $client->currency,
+                ],
+                'configuration_version' => $ctx['configuration_version'],
+                'config_hash' => $ctx['config_hash'],
+                'activated_at' => $ctx['activated_at'],
+                'knowledge' => $ctx['knowledge'],
+                'rules' => $ctx['rules'],
+                'policy' => $ctx['policy'],
+                'integration_posture' => $ctx['integration_posture'],
+                'safety_posture' => [
+                    'read_only_mode' => true,
+                    'write_operations_enabled' => false,
+                    'order_and_pii_endpoints_blocked' => true,
+                ],
+            ];
+        });
+    }
+}

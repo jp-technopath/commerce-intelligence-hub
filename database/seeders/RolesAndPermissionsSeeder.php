@@ -41,6 +41,7 @@ class RolesAndPermissionsSeeder extends Seeder
             'roles' => ['view', 'view_any', 'create', 'update', 'delete'],
             'platform_settings' => ['view', 'manage'],
             'system_prompts' => ['view', 'view_any', 'update', 'publish', 'rollback'],
+            'mcp' => ['catalog_read', 'config_view', 'config_propose', 'config_publish', 'access_manage'],
         ];
 
         $createdPermissions = [];
@@ -75,6 +76,7 @@ class RolesAndPermissionsSeeder extends Seeder
                     'development_requests.prioritize', 'development_requests.cancel', 'testing.view', 'testing.approve', 'meetings.view',
                     'meetings.view_any', 'financials.view_customer', 'users.view', 'users.view_any',
                     'users.create', 'users.update', 'users.assign_roles',
+                    'mcp.catalog_read', 'mcp.config_view', 'mcp.config_propose',
                 ],
             ],
             Role::ROLE_PRODUCT_OWNER => [
@@ -94,6 +96,7 @@ class RolesAndPermissionsSeeder extends Seeder
                     'deployments.view', 'deployments.view_any', 'meetings.view', 'meetings.view_any',
                     'meetings.create', 'meetings.update', 'financials.view_customer',
                     'system_prompts.view', 'system_prompts.view_any', 'system_prompts.update', 'system_prompts.publish', 'system_prompts.rollback',
+                    'mcp.catalog_read', 'mcp.config_view', 'mcp.config_propose', 'mcp.config_publish',
                 ],
             ],
             Role::ROLE_ANALYST => [
@@ -109,6 +112,7 @@ class RolesAndPermissionsSeeder extends Seeder
                     'development_requests.view', 'development_requests.view_any', 'development_requests.create',
                     'meetings.view', 'meetings.view_any', 'meetings.create', 'meetings.update',
                     'deployments.view', 'deployments.view_any', 'financials.view_customer',
+                    'mcp.catalog_read', 'mcp.config_view', 'mcp.config_propose',
                 ],
             ],
             Role::ROLE_CLIENT_USER => [
@@ -131,6 +135,7 @@ class RolesAndPermissionsSeeder extends Seeder
                     'testing.view', 'testing.execute', 'repositories.view', 'repositories.view_any', 'repositories.manage',
                     'deployments.view', 'deployments.view_any', 'deployments.create', 'deployments.update', 'deployments.approve',
                     'meetings.view', 'meetings.view_any',
+                    'mcp.catalog_read', 'mcp.config_view',
                 ],
             ],
         ];

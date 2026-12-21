@@ -197,6 +197,163 @@ class EditClient extends EditRecord
             ->icon('heroicon-o-cog-6-tooth')
             ->button(),
 
+            Actions\ActionGroup::make([
+                Actions\Action::make('download_mcp_config_template')
+                    ->label('Download Neutral MCP Config Template (JSON)')
+                    ->icon('heroicon-o-arrow-down-tray')
+                    ->action(function () use ($client) {
+                        $template = (new \App\Services\Mcp\Rules\McpCatalogRuleValidator())->neutralTemplate();
+                        $filename = "mcp-rules-template-{$client->slug}.json";
+
+                        return response()->streamDownload(function () use ($template): void {
+                            echo json_encode($template, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+                        }, $filename, ['Content-Type' => 'application/json']);
+                    }),
+
+                Actions\Action::make('propose_mcp_configuration')
+                    ->label('Propose MCP Rules / Knowledge')
+                    ->icon('heroicon-o-document-plus')
+                    ->visible(function () use ($client): bool {
+                        $user = auth()->user();
+                        if (! $user instanceof \App\Models\User) {
+                            return false;
+                        }
+
+                        return app(\App\Services\Mcp\McpAuthorizationService::class)
+                            ->userHasMcpPermission($user, $client, 'mcp.config_propose');
+                    })
+                    ->modalHeading('Propose Customer MCP Knowledge & Rules')
+                    ->modalDescription('Paste validated JSON covering knowledge, rules, and (for authorized publishers) policy.')
+                    ->form([
+                        Forms\Components\TextInput::make('change_summary')
+                            ->label('Change Summary')
+                            ->maxLength(255)
+                            ->required(),
+
+                        Forms\Components\Textarea::make('config_json')
+                            ->label('MCP Configuration JSON')
+                            ->rows(10)
+                            ->required()
+                            ->default(fn () => json_encode(
+                                (new \App\Services\Mcp\Rules\McpCatalogRuleValidator())->neutralTemplate(),
+                                JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
+                            )),
+
+                        Forms\Components\Toggle::make('activate_now')
+                            ->label('Publish immediately (requires mcp.config_publish)')
+                            ->default(false)
+                            ->visible(function () use ($client): bool {
+                                $user = auth()->user();
+
+                                return $user instanceof \App\Models\User
+                                    && app(\App\Services\Mcp\McpAuthorizationService::class)
+                                        ->userHasMcpPermission($user, $client, 'mcp.config_publish');
+                            }),
+                    ])
+                    ->action(function (array $data) use ($client): void {
+                        $actor = auth()->user();
+                        if (! $actor instanceof \App\Models\User) {
+                            return;
+                        }
+
+                        $decoded = json_decode((string) ($data['config_json'] ?? ''), true);
+                        if (! is_array($decoded)) {
+                            Notification::make()->title('Invalid JSON')->danger()->send();
+
+                            return;
+                        }
+
+                        $authService = app(\App\Services\Mcp\McpAuthorizationService::class);
+                        $canPublish = $authService->userHasMcpPermission($actor, $client, 'mcp.config_publish');
+                        $active = \App\Models\ClientMcpConfiguration::query()->forClient($client->id)->active()->first();
+
+                        try {
+                            $validated = (new \App\Services\Mcp\Rules\McpCatalogRuleValidator())->validateConfiguration(
+                                $decoded,
+                                allowPolicyOverrides: $canPublish,
+                                existingActivePolicy: $active?->policy_json,
+                            );
+                        } catch (\Throwable $e) {
+                            Notification::make()->title('Validation Failed')->body($e->getMessage())->danger()->persistent()->send();
+
+                            return;
+                        }
+
+                        $version = \App\Models\ClientMcpConfiguration::nextVersionForClient((int) $client->id);
+                        $config = \App\Models\ClientMcpConfiguration::create([
+                            'client_id' => $client->id,
+                            'version' => $version,
+                            'schema_version' => (string) ($decoded['schema_version'] ?? '1.0'),
+                            'status' => \App\Models\ClientMcpConfiguration::STATUS_DRAFT,
+                            'knowledge_json' => $validated['knowledge'],
+                            'rules_json' => $validated['rules'],
+                            'policy_json' => $validated['policy'],
+                            'change_summary' => (string) ($data['change_summary'] ?? "Proposal v{$version}"),
+                            'created_by' => $actor->id,
+                        ]);
+
+                        if (! empty($data['activate_now']) && $canPublish) {
+                            $config->activate($actor);
+                            Notification::make()->title("MCP Config v{$version} Published")->success()->send();
+
+                            return;
+                        }
+
+                        Notification::make()->title("MCP Config Draft v{$version} Saved")->success()->send();
+                    }),
+
+                Actions\Action::make('activate_mcp_draft')
+                    ->label('Publish Latest Draft')
+                    ->icon('heroicon-o-check-circle')
+                    ->requiresConfirmation()
+                    ->visible(function () use ($client): bool {
+                        $user = auth()->user();
+                        if (! $user instanceof \App\Models\User || ! \Illuminate\Support\Facades\Schema::hasTable('client_mcp_configurations')) {
+                            return false;
+                        }
+
+                        return app(\App\Services\Mcp\McpAuthorizationService::class)->userHasMcpPermission($user, $client, 'mcp.config_publish')
+                            && \App\Models\ClientMcpConfiguration::query()->forClient($client->id)->draft()->exists();
+                    })
+                    ->action(function () use ($client): void {
+                        $actor = auth()->user();
+                        $draft = \App\Models\ClientMcpConfiguration::query()->forClient($client->id)->draft()->orderByDesc('version')->first();
+                        if ($actor instanceof \App\Models\User && $draft) {
+                            $draft->activate($actor);
+                            Notification::make()->title("MCP Config v{$draft->version} Published")->success()->send();
+                        }
+                    }),
+
+                Actions\Action::make('rollback_mcp_configuration')
+                    ->label('Rollback Active MCP Config')
+                    ->icon('heroicon-o-arrow-uturn-left')
+                    ->color('warning')
+                    ->requiresConfirmation()
+                    ->visible(function () use ($client): bool {
+                        $user = auth()->user();
+                        if (! $user instanceof \App\Models\User || ! \Illuminate\Support\Facades\Schema::hasTable('client_mcp_configurations')) {
+                            return false;
+                        }
+
+                        return app(\App\Services\Mcp\McpAuthorizationService::class)->userHasMcpPermission($user, $client, 'mcp.config_publish')
+                            && \App\Models\ClientMcpConfiguration::query()->forClient($client->id)->active()->exists();
+                    })
+                    ->action(function () use ($client): void {
+                        $actor = auth()->user();
+                        $active = \App\Models\ClientMcpConfiguration::query()->forClient($client->id)->active()->first();
+                        if ($actor instanceof \App\Models\User && $active) {
+                            $restored = $active->rollbackToPrevious($actor);
+                            Notification::make()
+                                ->title($restored ? "Rolled back to MCP Config v{$restored->version}" : 'Active MCP Config Deactivated')
+                                ->success()
+                                ->send();
+                        }
+                    }),
+            ])
+            ->label('MCP Catalog Rules')
+            ->icon('heroicon-o-adjustments-vertical')
+            ->button(),
+
             Actions\ViewAction::make(),
             Actions\DeleteAction::make(),
         ];

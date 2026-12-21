@@ -59,6 +59,9 @@ class VerifyMcpPhase1StatusCommand extends Command
             foreach ($enabledClients as $enabledClient) {
                 $inExternalScope = Client::query()->external()->where('id', $enabledClient->id)->exists();
                 $hasIntegrations = $enabledClient->integrations()->exists();
+                if ($enabledClient->isApprovedMcpPilot()) {
+                    continue;
+                }
                 if ($inExternalScope || ! $enabledClient->isInternal() || $hasIntegrations || ! in_array((string) $enabledClient->slug, $allowedSandboxes, true)) {
                     $externalOrIntegratedEnabledCount++;
                 }
@@ -158,11 +161,15 @@ class VerifyMcpPhase1StatusCommand extends Command
             'invariants_passed' => $invariantsPassed,
             'schema' => [
                 'tables_present' => $tablesPresent,
+                'phase2_tables_present' => [
+                    'client_mcp_configurations' => Schema::hasTable('client_mcp_configurations'),
+                ],
                 'clients_columns_present' => $clientColumnsPresent,
             ],
             'passport' => $passportStatus,
             'tenant_isolation' => [
                 'allow_external_customers' => (bool) config('mcp.allow_external_customers', false),
+                'approved_pilot_client_slugs' => array_values((array) config('mcp.approved_pilot_client_slugs', [])),
                 'external_or_integrated_mcp_enabled_count' => $externalOrIntegratedEnabledCount,
             ],
             'sandbox' => $sandboxStatus,

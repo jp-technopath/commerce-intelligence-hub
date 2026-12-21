@@ -4,6 +4,7 @@ namespace App\Http\Middleware\Mcp;
 
 use App\Models\Client;
 use App\Models\User;
+use App\Services\Mcp\McpRequestTelemetry;
 use App\Services\Mcp\McpUsageTracker;
 use Closure;
 use Illuminate\Http\Request;
@@ -20,6 +21,9 @@ class TrackMcpUsageAndAuditMiddleware
     public function handle(Request $request, Closure $next): Response
     {
         $startedAt = hrtime(true);
+        $telemetry = new McpRequestTelemetry();
+        $request->attributes->set('mcp_telemetry', $telemetry);
+        app()->instance(McpRequestTelemetry::class, $telemetry);
 
         /** @var Response $response */
         $response = $next($request);
@@ -83,7 +87,12 @@ class TrackMcpUsageAndAuditMiddleware
             errorCode: $errorCode,
             ipAddress: $request->ip(),
             correlationId: (string) ($request->attributes->get('mcp_correlation_id') ?: Str::uuid()),
+            outboundApiCalls: $telemetry->outboundApiCalls(),
+            cacheHits: $telemetry->cacheHits(),
+            cacheMisses: $telemetry->cacheMisses(),
         );
+
+        app()->forgetInstance(McpRequestTelemetry::class);
 
         return $response;
     }

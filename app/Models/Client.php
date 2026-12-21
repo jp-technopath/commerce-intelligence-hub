@@ -74,6 +74,20 @@ class Client extends Model
     /**
      * Explicit fail-closed operational control check for MCP access.
      */
+    public function isApprovedMcpPilot(): bool
+    {
+        if (! is_string($this->slug) || $this->slug === '') {
+            return false;
+        }
+
+        $approved = array_values(array_filter(array_map(
+            static fn ($v): string => trim((string) $v),
+            (array) config('mcp.approved_pilot_client_slugs', []),
+        ), static fn (string $v): bool => $v !== ''));
+
+        return in_array($this->slug, $approved, true);
+    }
+
     public function isMcpEnabled(): bool
     {
         if (! (bool) config('mcp.enabled', true)) {
@@ -92,7 +106,7 @@ class Client extends Model
             return false;
         }
 
-        if (! (bool) config('mcp.allow_external_customers', false)) {
+        if (! (bool) config('mcp.allow_external_customers', false) && ! $this->isApprovedMcpPilot()) {
             if (! $this->isInternal() || $this->integrations()->exists()) {
                 return false;
             }
@@ -109,6 +123,18 @@ class Client extends Model
     public function mcpUsageDailyRollups(): HasMany
     {
         return $this->hasMany(McpUsageDailyRollup::class);
+    }
+
+    public function mcpConfigurations(): HasMany
+    {
+        return $this->hasMany(ClientMcpConfiguration::class);
+    }
+
+    public function activeMcpConfiguration(): HasOne
+    {
+        return $this->hasOne(ClientMcpConfiguration::class)
+            ->where('status', ClientMcpConfiguration::STATUS_ACTIVE)
+            ->latestOfMany('version');
     }
 
     // ── Monitoring config helpers ────────────────────────────────────────

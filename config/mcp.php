@@ -19,8 +19,14 @@ return [
 
     'environment_mode' => env('MCP_ENVIRONMENT_MODE', 'controlled_diagnostic_validation'),
 
-    // Fail-closed safety lock: keep real external or integrated customers blocked until Phase 1 validation completes.
+    // Fail-closed safety lock: keep real external or integrated customers blocked until approved per pilot.
     'allow_external_customers' => (bool) env('MCP_ALLOW_EXTERNAL_CUSTOMERS', env('APP_ENV') === 'testing'),
+
+    // Granular per-customer pilot allowlist when global allow_external_customers is false.
+    'approved_pilot_client_slugs' => $parseCsv(env('MCP_APPROVED_PILOT_SLUGS'), []),
+
+    // Hard server-side read-only floor during Phase 2.
+    'read_only_mode' => true,
 
     // Persist dynamically registered clients in oauth_clients for auditability and revocation.
     'stateless_clients' => false,
@@ -60,6 +66,23 @@ return [
     'tool_search' => [
         'max_tool_calls' => 10,
         'max_output_bytes' => 65_536,
+    ],
+
+    'catalog_limits' => [
+        'max_page_size' => 25,
+        'default_page_size' => 20,
+        'max_configurable_children' => 100,
+        'max_inventory_skus' => 10,
+        'max_category_depth' => 5,
+        'max_category_nodes' => 200,
+        'metadata_cache_ttl_seconds' => 900,
+        'entity_cache_ttl_seconds' => 60,
+    ],
+
+    'magento' => [
+        'allow_shared_integration_token' => (bool) env('MCP_MAGENTO_ALLOW_SHARED_TOKEN', false),
+        'allow_admin_user_credentials' => (bool) env('MCP_MAGENTO_ALLOW_ADMIN_CREDENTIALS', false),
+        'timeout_seconds' => (int) env('MCP_MAGENTO_TIMEOUT_SECONDS', 25),
     ],
 
     'clients' => [],

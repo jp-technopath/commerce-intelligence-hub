@@ -106,6 +106,55 @@ class McpAuthorizationService
     }
 
     /**
+     * Fail-closed customer-scoped permission check for MCP tools and governance.
+     */
+    public function userHasMcpPermission(User $user, Client $client, string $permission): bool
+    {
+        $assignments = UserRoleAssignment::query()
+            ->where('user_id', $user->id)
+            ->currentlyActive()
+            ->with('role.permissions')
+            ->get();
+
+        if ($assignments->isEmpty()) {
+            return false;
+        }
+
+        $clientProjectIds = null;
+
+        foreach ($assignments as $assignment) {
+            $role = $assignment->role;
+            if (! $role) {
+                continue;
+            }
+
+            $roleName = (string) $role->name;
+            $isSuperAdmin = in_array($roleName, [Role::ROLE_SUPER_ADMIN, 'Super Admin'], true);
+
+            if ($isSuperAdmin && ($assignment->client_id === null || (int) $assignment->client_id === (int) $client->id)) {
+                return true;
+            }
+
+            $appliesToClient = $assignment->client_id !== null && (int) $assignment->client_id === (int) $client->id;
+            if (! $appliesToClient && $assignment->project_id !== null) {
+                $clientProjectIds ??= Project::query()
+                    ->where('client_id', $client->id)
+                    ->pluck('id')
+                    ->map(static fn ($id): int => (int) $id)
+                    ->all();
+
+                $appliesToClient = in_array((int) $assignment->project_id, $clientProjectIds, true);
+            }
+
+            if ($appliesToClient && $role->permissions->contains('name', $permission)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @return Collection<int, Client>
      */
     public function getAuthorizedMcpClientsForUser(User $user): Collection

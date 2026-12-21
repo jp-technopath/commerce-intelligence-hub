@@ -8,13 +8,13 @@ use App\Models\CommerceOrder;
 use App\Models\Integration;
 use App\Models\SyncLog;
 use App\Services\Configuration\ClientConfigurationManager;
+use App\Services\Connectors\Magento\MagentoApiTransport;
 use App\Services\Intelligence\CustomerIdentityResolverService;
 use App\Services\Intelligence\CustomerPurchaseFactsReconciler;
 use App\Services\Metrics\OrderQualificationPolicy;
 use App\Services\Metrics\ValidOrderFilter;
 use App\Services\Security\CustomerIdentityHasher;
 use Carbon\Carbon;
-use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -41,6 +41,7 @@ class AdobeCommerceConnector
     private CustomerIdentityResolverService $identityResolver;
     private CustomerPurchaseFactsReconciler $factsReconciler;
     private ClientConfigurationManager $configManager;
+    private MagentoApiTransport $transport;
 
     public function __construct(
         private readonly Integration $integration,
@@ -55,6 +56,7 @@ class AdobeCommerceConnector
         $this->identityResolver    = $identityResolver ?? app(CustomerIdentityResolverService::class);
         $this->factsReconciler     = $factsReconciler ?? app(CustomerPurchaseFactsReconciler::class);
         $this->configManager       = $configManager ?? app(ClientConfigurationManager::class);
+        $this->transport           = new MagentoApiTransport($this->integration, MagentoApiTransport::MODE_SYNC);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -578,113 +580,12 @@ class AdobeCommerceConnector
 
     private function sendWithRetry(callable $requestFn, string $operation): Response
     {
-        $maxAttempts = max(1, (int) config('intelligence.commerce_sync.retry_max_attempts', 3));
-        $baseDelayMs = max(0, (int) config('intelligence.commerce_sync.retry_base_delay_ms', 1000));
-        $retryableStatuses = [429, 500, 502, 503, 504];
-
-        $lastException = null;
-        $lastResponse = null;
-
-        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
-            try {
-                /** @var Response $response */
-                $response = $requestFn();
-                $lastResponse = $response;
-
-                if (! in_array($response->status(), $retryableStatuses, true) || $attempt === $maxAttempts) {
-                    return $response;
-                }
-
-                $delayMs = $baseDelayMs * (2 ** ($attempt - 1));
-                Log::warning("AdobeCommerceConnector: transient HTTP {$response->status()} on {$operation}, retrying", [
-                    'integration_id' => $this->integration->id,
-                    'attempt'        => $attempt,
-                    'max_attempts'   => $maxAttempts,
-                    'delay_ms'       => $delayMs,
-                ]);
-            } catch (ConnectionException $e) {
-                $lastException = $e;
-                if ($attempt === $maxAttempts) {
-                    throw $e;
-                }
-
-                $delayMs = $baseDelayMs * (2 ** ($attempt - 1));
-                Log::warning("AdobeCommerceConnector: connection error on {$operation}, retrying", [
-                    'integration_id' => $this->integration->id,
-                    'attempt'        => $attempt,
-                    'error'          => $e->getMessage(),
-                ]);
-            }
-
-            if ($delayMs > 0) {
-                usleep($delayMs * 1000);
-            }
-        }
-
-        if ($lastResponse instanceof Response) {
-            return $lastResponse;
-        }
-
-        throw $lastException ?? new \RuntimeException("Adobe Commerce {$operation} failed after retries.");
+        return $this->transport->sendWithRetry($requestFn, $operation);
     }
 
     private function getAdminToken(array $creds, bool $forceRefresh = false): string
     {
-        // 1. If an explicit Integration Access Token / Bearer Token is provided, use it directly
-        if (! empty($creds['access_token'])) {
-            return trim($creds['access_token']);
-        }
-        if (! empty($creds['bearer_token'])) {
-            return trim($creds['bearer_token']);
-        }
-
-        $cacheKey = 'adobe_token:' . $this->integration->id;
-
-        if ($forceRefresh) {
-            Cache::forget($cacheKey);
-        }
-
-        return Cache::remember($cacheKey, 3600, function () use ($creds) {
-            $baseUrl   = rtrim($creds['base_url'], '/');
-            $endpoints = [
-                $baseUrl . '/rest/V1/integration/admin/token',
-                $baseUrl . '/rest/all/V1/integration/admin/token',
-                $baseUrl . '/rest/default/V1/integration/admin/token',
-            ];
-
-            $lastError = null;
-
-            foreach ($endpoints as $endpoint) {
-                try {
-                    $response = $this->sendWithRetry(fn () => Http::timeout(30)
-                        ->withHeaders([
-                            'User-Agent'      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                            'Content-Type'    => 'application/json',
-                            'Accept'          => 'application/json, text/plain, */*',
-                            'Accept-Language' => 'en-US,en;q=0.9',
-                            'Cache-Control'   => 'no-cache',
-                        ])
-                        ->post($endpoint, [
-                            'username' => $creds['admin_username'] ?? '',
-                            'password' => $creds['admin_password'] ?? '',
-                        ]), 'admin_token');
-
-                    if ($response->successful()) {
-                        $token = trim($response->body(), " \t\n\r\0\x0B\"");
-                        if (! empty($token)) {
-                            return $token;
-                        }
-                    }
-
-                    $lastError = "Adobe Commerce auth failed (HTTP {$response->status()}): " . $this->parseResponseError($response);
-
-                } catch (\Exception $e) {
-                    $lastError = $e->getMessage();
-                }
-            }
-
-            throw new \RuntimeException($lastError ?? 'Adobe Commerce authentication failed. Check credentials or Cloudflare settings.');
-        });
+        return $this->transport->getAdminToken($creds, $forceRefresh);
     }
 
     private function fetchOrders(
@@ -878,54 +779,11 @@ class AdobeCommerceConnector
 
     private function parseResponseError(\Illuminate\Http\Client\Response $response): string
     {
-        $status = $response->status();
-        $body   = $response->body();
-
-        // Detect Cloudflare WAF Managed Challenge
-        if (str_contains($body, 'Just a moment...') || str_contains($body, 'challenges.cloudflare.com') || str_contains($body, '_cf_chl_opt')) {
-            $serverIp = $this->getServerPublicIp();
-            $configuredUrl = (string) ($this->integration->credentials_json['base_url'] ?? '');
-            $storeHost = $configuredUrl ? (parse_url($configuredUrl, PHP_URL_HOST) ?: $configuredUrl) : 'configured store';
-            return "Cloudflare WAF Security Challenge (HTTP {$status}). Target store ({$storeHost}) Cloudflare firewall blocked the API request. Production server outbound IP: {$serverIp}. Ensure IP {$serverIp} is whitelisted in Cloudflare (Security > WAF > Tools > IP Access Rules) or set rule Action to 'Skip' / 'Bypass'.";
-        }
-
-        $jsonMsg = $response->json('message');
-        if (is_string($jsonMsg) && ! empty($jsonMsg)) {
-            return $jsonMsg;
-        }
-
-        // If body is HTML or contains markup, strip tags and summarize
-        if (str_starts_with(trim($body), '<') || str_contains($body, '<html')) {
-            $stripped = trim(strip_tags($body));
-            $summary  = strlen($stripped) > 150 ? substr($stripped, 0, 150) . '...' : $stripped;
-            return "HTTP {$status} HTML Response: " . ($summary ?: 'Access Denied');
-        }
-
-        return strlen($body) < 200 ? $body : "HTTP {$status}";
-    }
-
-    private function getServerPublicIp(): string
-    {
-        return Cache::remember('server_public_ip', 86400, function () {
-            try {
-                $resp = Http::timeout(3)->get('https://api.ipify.org');
-                if ($resp->successful()) {
-                    return trim($resp->body());
-                }
-            } catch (\Exception $e) {
-                // Ignore
-            }
-            return request()->server('SERVER_ADDR') ?? 'unknown';
-        });
+        return $this->transport->parseResponseError($response);
     }
 
     private function sanitiseError(string $message, array $creds): string
     {
-        foreach (['admin_password', 'admin_username'] as $key) {
-            if (! empty($creds[$key]) && strlen($creds[$key]) > 2) {
-                $message = str_replace($creds[$key], '••••••', $message);
-            }
-        }
-        return $message;
+        return $this->transport->sanitiseError($message, $creds);
     }
 }

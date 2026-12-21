@@ -14,9 +14,34 @@ use Illuminate\Support\Str;
 
 class McpUsageTracker
 {
+    public const CATEGORY_PROTOCOL = 'protocol';
+
+    public const CATEGORY_DIAGNOSTIC_TOOL = 'diagnostic_tool';
+
+    public const CATEGORY_COMMERCE_TOOL = 'commerce_tool';
+
+    public const DIAGNOSTIC_TOOLS = [
+        'ping',
+        'who_am_i',
+        'connection_diagnostics',
+    ];
+
     public function __construct(
         protected PayloadRedactor $redactor,
     ) {
+    }
+
+    public static function classifyTrafficCategory(?string $toolName, ?string $jsonrpcMethod = null): string
+    {
+        if ($toolName === null || $toolName === '' || str_starts_with($toolName, 'rpc:')) {
+            return self::CATEGORY_PROTOCOL;
+        }
+
+        if (in_array($toolName, self::DIAGNOSTIC_TOOLS, true)) {
+            return self::CATEGORY_DIAGNOSTIC_TOOL;
+        }
+
+        return self::CATEGORY_COMMERCE_TOOL;
     }
 
     public function recordAuditEvent(
@@ -36,12 +61,15 @@ class McpUsageTracker
         int $responseBytes = 0,
         ?string $ipAddress = null,
         ?string $correlationId = null,
+        int $outboundApiCalls = 0,
+        int $cacheHits = 0,
+        int $cacheMisses = 0,
     ): void {
         if (! Schema::hasTable('mcp_audit_logs')) {
             return;
         }
 
-        McpAuditLog::create([
+        $attributes = [
             'correlation_id' => $correlationId ?: (string) Str::uuid(),
             'client_id' => $client?->id,
             'user_id' => $user?->id,
@@ -58,7 +86,16 @@ class McpUsageTracker
             'redacted_params_json' => $params !== [] ? $this->redactor->redact($params) : null,
             'error_code' => $errorCode,
             'ip_address' => $ipAddress,
-        ]);
+        ];
+
+        if (Schema::hasColumn('mcp_audit_logs', 'traffic_category')) {
+            $attributes['traffic_category'] = self::classifyTrafficCategory($toolName, $jsonrpcMethod);
+            $attributes['outbound_api_calls'] = max(0, $outboundApiCalls);
+            $attributes['cache_hits'] = max(0, $cacheHits);
+            $attributes['cache_misses'] = max(0, $cacheMisses);
+        }
+
+        McpAuditLog::create($attributes);
     }
 
     public function recordMcpCall(
@@ -77,6 +114,9 @@ class McpUsageTracker
         ?string $errorCode = null,
         ?string $ipAddress = null,
         ?string $correlationId = null,
+        int $outboundApiCalls = 0,
+        int $cacheHits = 0,
+        int $cacheMisses = 0,
     ): void {
         $this->recordAuditEvent(
             eventType: $toolName !== null ? 'mcp_tool_call' : 'mcp_rpc_call',
@@ -95,6 +135,9 @@ class McpUsageTracker
             responseBytes: $responseBytes,
             ipAddress: $ipAddress,
             correlationId: $correlationId,
+            outboundApiCalls: $outboundApiCalls,
+            cacheHits: $cacheHits,
+            cacheMisses: $cacheMisses,
         );
 
         if (! Schema::hasTable('mcp_usage_daily_rollups')) {
@@ -102,6 +145,8 @@ class McpUsageTracker
         }
 
         $effectiveToolName = $toolName ?: ($jsonrpcMethod ? "rpc:{$jsonrpcMethod}" : 'rpc:unknown');
+        $trafficCategory = self::classifyTrafficCategory($effectiveToolName, $jsonrpcMethod);
+        $hasExtendedColumns = Schema::hasColumn('mcp_usage_daily_rollups', 'traffic_category');
         $today = now()->toDateString();
 
         DB::transaction(function () use (
@@ -109,10 +154,15 @@ class McpUsageTracker
             $client,
             $user,
             $effectiveToolName,
+            $trafficCategory,
+            $hasExtendedColumns,
             $succeeded,
             $durationMs,
             $requestBytes,
-            $responseBytes
+            $responseBytes,
+            $outboundApiCalls,
+            $cacheHits,
+            $cacheMisses
         ): void {
             $rollup = McpUsageDailyRollup::query()
                 ->whereDate('usage_date', $today)
@@ -123,7 +173,7 @@ class McpUsageTracker
                 ->first();
 
             if (! $rollup) {
-                McpUsageDailyRollup::create([
+                $payload = [
                     'usage_date' => $today,
                     'client_id' => $client->id,
                     'user_id' => $user->id,
@@ -135,23 +185,43 @@ class McpUsageTracker
                     'total_request_bytes' => max(0, $requestBytes),
                     'total_response_bytes' => max(0, $responseBytes),
                     'last_invoked_at' => now(),
-                ]);
+                ];
+
+                if ($hasExtendedColumns) {
+                    $payload['traffic_category'] = $trafficCategory;
+                    $payload['outbound_api_calls'] = max(0, $outboundApiCalls);
+                    $payload['cache_hits'] = max(0, $cacheHits);
+                    $payload['cache_misses'] = max(0, $cacheMisses);
+                }
+
+                McpUsageDailyRollup::create($payload);
 
                 return;
             }
 
+            $increments = [
+                'invocation_count' => 1,
+                'success_count' => $succeeded ? 1 : 0,
+                'error_count' => $succeeded ? 0 : 1,
+                'total_duration_ms' => max(0, $durationMs),
+                'total_request_bytes' => max(0, $requestBytes),
+                'total_response_bytes' => max(0, $responseBytes),
+            ];
+
+            $extra = [
+                'last_invoked_at' => now(),
+            ];
+
+            if ($hasExtendedColumns) {
+                $increments['outbound_api_calls'] = max(0, $outboundApiCalls);
+                $increments['cache_hits'] = max(0, $cacheHits);
+                $increments['cache_misses'] = max(0, $cacheMisses);
+                $extra['traffic_category'] = $trafficCategory;
+            }
+
             $rollup::query()
                 ->whereKey($rollup->getKey())
-                ->incrementEach([
-                    'invocation_count' => 1,
-                    'success_count' => $succeeded ? 1 : 0,
-                    'error_count' => $succeeded ? 0 : 1,
-                    'total_duration_ms' => max(0, $durationMs),
-                    'total_request_bytes' => max(0, $requestBytes),
-                    'total_response_bytes' => max(0, $responseBytes),
-                ], [
-                    'last_invoked_at' => now(),
-                ]);
+                ->incrementEach($increments, $extra);
         });
     }
 
@@ -164,28 +234,43 @@ class McpUsageTracker
             return 0;
         }
 
+        $hasAuditExtended = Schema::hasColumn('mcp_audit_logs', 'traffic_category');
+        $hasRollupExtended = Schema::hasColumn('mcp_usage_daily_rollups', 'traffic_category');
+
+        $columns = [
+            'client_id',
+            'user_id',
+            'tool_name',
+            'jsonrpc_method',
+            'status',
+            'duration_ms',
+            'request_bytes',
+            'response_bytes',
+            'created_at',
+        ];
+
+        if ($hasAuditExtended) {
+            $columns = array_merge($columns, [
+                'traffic_category',
+                'outbound_api_calls',
+                'cache_hits',
+                'cache_misses',
+            ]);
+        }
+
         $logs = McpAuditLog::query()
             ->whereIn('event_type', ['mcp_tool_call', 'mcp_rpc_call'])
             ->whereNotNull('client_id')
             ->whereNotNull('user_id')
             ->when($client !== null, static fn ($query) => $query->where('client_id', $client->id))
             ->orderBy('id')
-            ->get([
-                'client_id',
-                'user_id',
-                'tool_name',
-                'jsonrpc_method',
-                'status',
-                'duration_ms',
-                'request_bytes',
-                'response_bytes',
-                'created_at',
-            ]);
+            ->get($columns);
 
         $buckets = [];
         foreach ($logs as $log) {
             $usageDate = $log->created_at?->toDateString() ?? now()->toDateString();
             $effectiveToolName = $log->tool_name ?: ($log->jsonrpc_method ? "rpc:{$log->jsonrpc_method}" : 'rpc:unknown');
+            $trafficCategory = self::classifyTrafficCategory($effectiveToolName, $log->jsonrpc_method);
             $key = "{$usageDate}|{$log->client_id}|{$log->user_id}|{$effectiveToolName}";
             $succeeded = $log->status === 'success';
             $invokedAt = $log->created_at ?? now();
@@ -204,6 +289,13 @@ class McpUsageTracker
                     'total_response_bytes' => 0,
                     'last_invoked_at' => $invokedAt,
                 ];
+
+                if ($hasRollupExtended) {
+                    $buckets[$key]['traffic_category'] = $trafficCategory;
+                    $buckets[$key]['outbound_api_calls'] = 0;
+                    $buckets[$key]['cache_hits'] = 0;
+                    $buckets[$key]['cache_misses'] = 0;
+                }
             }
 
             $buckets[$key]['invocation_count'] += 1;
@@ -212,6 +304,12 @@ class McpUsageTracker
             $buckets[$key]['total_duration_ms'] += max(0, (int) ($log->duration_ms ?? 0));
             $buckets[$key]['total_request_bytes'] += max(0, (int) ($log->request_bytes ?? 0));
             $buckets[$key]['total_response_bytes'] += max(0, (int) ($log->response_bytes ?? 0));
+
+            if ($hasRollupExtended) {
+                $buckets[$key]['outbound_api_calls'] += max(0, (int) ($log->outbound_api_calls ?? 0));
+                $buckets[$key]['cache_hits'] += max(0, (int) ($log->cache_hits ?? 0));
+                $buckets[$key]['cache_misses'] += max(0, (int) ($log->cache_misses ?? 0));
+            }
 
             if ($invokedAt->greaterThan($buckets[$key]['last_invoked_at'])) {
                 $buckets[$key]['last_invoked_at'] = $invokedAt;
@@ -232,7 +330,10 @@ class McpUsageTracker
     }
 
     /**
-     * Lightweight usage rollup summary strictly scoped to a single customer.
+     * Usage rollup summary scoped to a single customer.
+     *
+     * Top-level totals count customer-consumable tool calls ONLY (excluding MCP protocol traffic
+     * such as initialize/tools_list), while protocol traffic is returned separately for ops telemetry.
      *
      * @return array{
      *     window_days: int,
@@ -242,6 +343,9 @@ class McpUsageTracker
      *     total_duration_ms: int,
      *     total_request_bytes: int,
      *     total_response_bytes: int,
+     *     consumable_tools: array<string, int>,
+     *     protocol_traffic: array<string, mixed>,
+     *     upstream_api: array<string, int|float>,
      *     by_tool: array<int, array<string, int|string>>,
      *     by_user: array<int, array<string, int|string|null>>
      * }
@@ -257,6 +361,34 @@ class McpUsageTracker
                 'total_duration_ms' => 0,
                 'total_request_bytes' => 0,
                 'total_response_bytes' => 0,
+                'consumable_tools' => [
+                    'invocations' => 0,
+                    'commerce_invocations' => 0,
+                    'diagnostic_invocations' => 0,
+                    'successes' => 0,
+                    'errors' => 0,
+                    'duration_ms' => 0,
+                    'request_bytes' => 0,
+                    'response_bytes' => 0,
+                    'outbound_api_calls' => 0,
+                    'cache_hits' => 0,
+                    'cache_misses' => 0,
+                ],
+                'protocol_traffic' => [
+                    'invocations' => 0,
+                    'successes' => 0,
+                    'errors' => 0,
+                    'duration_ms' => 0,
+                    'request_bytes' => 0,
+                    'response_bytes' => 0,
+                    'by_method' => [],
+                ],
+                'upstream_api' => [
+                    'outbound_api_calls' => 0,
+                    'cache_hits' => 0,
+                    'cache_misses' => 0,
+                    'cache_hit_rate' => 0.0,
+                ],
                 'by_tool' => [],
                 'by_user' => [],
             ];
@@ -270,9 +402,52 @@ class McpUsageTracker
             ->with('user:id,name,email')
             ->get();
 
-        $byTool = $rows->groupBy('tool_name')->map(function ($group, string $toolName): array {
+        $classified = $rows->map(function (McpUsageDailyRollup $row): array {
+            $category = is_string($row->traffic_category ?? null) && $row->traffic_category !== ''
+                ? $row->traffic_category
+                : self::classifyTrafficCategory((string) $row->tool_name);
+
+            return [
+                'row' => $row,
+                'category' => $category,
+            ];
+        });
+
+        $consumable = $classified
+            ->filter(static fn (array $item): bool => $item['category'] !== self::CATEGORY_PROTOCOL)
+            ->pluck('row');
+
+        $protocol = $classified
+            ->filter(static fn (array $item): bool => $item['category'] === self::CATEGORY_PROTOCOL)
+            ->pluck('row');
+
+        $commerceInvocations = (int) $classified
+            ->filter(static fn (array $item): bool => $item['category'] === self::CATEGORY_COMMERCE_TOOL)
+            ->sum(static fn (array $item): int => (int) $item['row']->invocation_count);
+
+        $diagnosticInvocations = (int) $classified
+            ->filter(static fn (array $item): bool => $item['category'] === self::CATEGORY_DIAGNOSTIC_TOOL)
+            ->sum(static fn (array $item): int => (int) $item['row']->invocation_count);
+
+        $byTool = $consumable->groupBy('tool_name')->map(function ($group, string $toolName): array {
             return [
                 'tool_name' => $toolName,
+                'traffic_category' => self::classifyTrafficCategory($toolName),
+                'invocations' => (int) $group->sum('invocation_count'),
+                'successes' => (int) $group->sum('success_count'),
+                'errors' => (int) $group->sum('error_count'),
+                'duration_ms' => (int) $group->sum('total_duration_ms'),
+                'request_bytes' => (int) $group->sum('total_request_bytes'),
+                'response_bytes' => (int) $group->sum('total_response_bytes'),
+                'outbound_api_calls' => (int) $group->sum('outbound_api_calls'),
+                'cache_hits' => (int) $group->sum('cache_hits'),
+                'cache_misses' => (int) $group->sum('cache_misses'),
+            ];
+        })->sortByDesc('invocations')->values()->all();
+
+        $protocolByMethod = $protocol->groupBy('tool_name')->map(function ($group, string $toolName): array {
+            return [
+                'method' => $toolName,
                 'invocations' => (int) $group->sum('invocation_count'),
                 'successes' => (int) $group->sum('success_count'),
                 'errors' => (int) $group->sum('error_count'),
@@ -280,7 +455,7 @@ class McpUsageTracker
             ];
         })->sortByDesc('invocations')->values()->all();
 
-        $byUser = $rows->groupBy('user_id')->map(function ($group, $userId): array {
+        $byUser = $consumable->groupBy('user_id')->map(function ($group, $userId): array {
             $firstUser = $group->first()?->user;
 
             return [
@@ -289,17 +464,58 @@ class McpUsageTracker
                 'invocations' => (int) $group->sum('invocation_count'),
                 'successes' => (int) $group->sum('success_count'),
                 'errors' => (int) $group->sum('error_count'),
+                'outbound_api_calls' => (int) $group->sum('outbound_api_calls'),
             ];
         })->sortByDesc('invocations')->values()->all();
 
+        $outboundCalls = (int) $consumable->sum('outbound_api_calls');
+        $cacheHits = (int) $consumable->sum('cache_hits');
+        $cacheMisses = (int) $consumable->sum('cache_misses');
+        $cacheTotal = $cacheHits + $cacheMisses;
+
+        $totalInvocations = (int) $consumable->sum('invocation_count');
+        $totalSuccesses = (int) $consumable->sum('success_count');
+        $totalErrors = (int) $consumable->sum('error_count');
+        $totalDurationMs = (int) $consumable->sum('total_duration_ms');
+        $totalRequestBytes = (int) $consumable->sum('total_request_bytes');
+        $totalResponseBytes = (int) $consumable->sum('total_response_bytes');
+
         return [
             'window_days' => $days,
-            'total_invocations' => (int) $rows->sum('invocation_count'),
-            'total_successes' => (int) $rows->sum('success_count'),
-            'total_errors' => (int) $rows->sum('error_count'),
-            'total_duration_ms' => (int) $rows->sum('total_duration_ms'),
-            'total_request_bytes' => (int) $rows->sum('total_request_bytes'),
-            'total_response_bytes' => (int) $rows->sum('total_response_bytes'),
+            'total_invocations' => $totalInvocations,
+            'total_successes' => $totalSuccesses,
+            'total_errors' => $totalErrors,
+            'total_duration_ms' => $totalDurationMs,
+            'total_request_bytes' => $totalRequestBytes,
+            'total_response_bytes' => $totalResponseBytes,
+            'consumable_tools' => [
+                'invocations' => $totalInvocations,
+                'commerce_invocations' => $commerceInvocations,
+                'diagnostic_invocations' => $diagnosticInvocations,
+                'successes' => $totalSuccesses,
+                'errors' => $totalErrors,
+                'duration_ms' => $totalDurationMs,
+                'request_bytes' => $totalRequestBytes,
+                'response_bytes' => $totalResponseBytes,
+                'outbound_api_calls' => $outboundCalls,
+                'cache_hits' => $cacheHits,
+                'cache_misses' => $cacheMisses,
+            ],
+            'protocol_traffic' => [
+                'invocations' => (int) $protocol->sum('invocation_count'),
+                'successes' => (int) $protocol->sum('success_count'),
+                'errors' => (int) $protocol->sum('error_count'),
+                'duration_ms' => (int) $protocol->sum('total_duration_ms'),
+                'request_bytes' => (int) $protocol->sum('total_request_bytes'),
+                'response_bytes' => (int) $protocol->sum('total_response_bytes'),
+                'by_method' => $protocolByMethod,
+            ],
+            'upstream_api' => [
+                'outbound_api_calls' => $outboundCalls,
+                'cache_hits' => $cacheHits,
+                'cache_misses' => $cacheMisses,
+                'cache_hit_rate' => $cacheTotal > 0 ? round($cacheHits / $cacheTotal, 4) : 0.0,
+            ],
             'by_tool' => $byTool,
             'by_user' => $byUser,
         ];
