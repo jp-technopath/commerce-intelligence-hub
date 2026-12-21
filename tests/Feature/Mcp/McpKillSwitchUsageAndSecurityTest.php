@@ -53,6 +53,7 @@ class McpKillSwitchUsageAndSecurityTest extends TestCase
             'integration_type' => 'adobe_commerce',
             'credentials_json' => ['base_url' => 'https://staging.transparts.example', 'access_token' => 'DO-NOT-LEAK-TOKEN'],
             'status' => 'active',
+            'last_sync_at' => \Illuminate\Support\Carbon::parse('2026-12-21T12:00:00Z'),
         ]);
 
         $this->authorizedUser = User::factory()->create([
@@ -155,27 +156,31 @@ class McpKillSwitchUsageAndSecurityTest extends TestCase
     {
         $grant = $this->issueTokenForUser($this->authorizedUser, $this->transparts);
 
-        // 1. Non-secret connection diagnostics returns integration metadata without secrets.
-        $diag = $this->withToken($grant['access_token'])
-            ->postJson('/mcp/transparts', [
-                'jsonrpc' => '2.0',
-                'id' => 11,
-                'method' => 'tools/call',
-                'params' => ['name' => 'connection_diagnostics', 'arguments' => ['days' => 7]],
-            ])
-            ->assertStatus(200);
+        // 1. Non-secret connection diagnostics works across {"days": 7}, {"days": 1}, and {} without leaking secrets.
+        foreach ([['days' => 7], ['days' => 1], (object) []] as $index => $arguments) {
+            $diag = $this->withToken($grant['access_token'])
+                ->postJson('/mcp/transparts', [
+                    'jsonrpc' => '2.0',
+                    'id' => 10 + $index,
+                    'method' => 'tools/call',
+                    'params' => ['name' => 'connection_diagnostics', 'arguments' => $arguments],
+                ])
+                ->assertStatus(200);
 
-        $rawBody = (string) $diag->getContent();
-        $this->assertStringNotContainsString('DO-NOT-LEAK-TOKEN', $rawBody);
-        $diag->assertJsonPath('result.structuredContent.integrations_configured.0.integration_type', 'adobe_commerce')
-            ->assertJsonPath('result.structuredContent.safety_posture.credentials_exposed', false)
-            ->assertJsonPath('result.structuredContent.safety_posture.magento_writes_enabled', false);
+            $rawBody = (string) $diag->getContent();
+            $this->assertStringNotContainsString('DO-NOT-LEAK-TOKEN', $rawBody);
+            $this->assertFalse((bool) ($diag->json('result.isError') ?? false));
+            $diag->assertJsonPath('result.structuredContent.integrations_configured.0.integration_type', 'adobe_commerce')
+                ->assertJsonPath('result.structuredContent.integrations_configured.0.last_synced_at', '2026-12-21T12:00:00+00:00')
+                ->assertJsonPath('result.structuredContent.safety_posture.credentials_exposed', false)
+                ->assertJsonPath('result.structuredContent.safety_posture.magento_writes_enabled', false);
+        }
 
-        // 2. Ping with secret-like field name ensures PayloadRedactor masks audit parameters.
+        // 2. Ping (twice) with secret-like field name ensures PayloadRedactor masks audit parameters, plus who_am_i once.
         $this->withToken($grant['access_token'])
             ->postJson('/mcp/transparts', [
                 'jsonrpc' => '2.0',
-                'id' => 12,
+                'id' => 13,
                 'method' => 'tools/call',
                 'params' => [
                     'name' => 'ping',
@@ -187,10 +192,34 @@ class McpKillSwitchUsageAndSecurityTest extends TestCase
             ])
             ->assertStatus(200);
 
+        $this->withToken($grant['access_token'])
+            ->postJson('/mcp/transparts', [
+                'jsonrpc' => '2.0',
+                'id' => 14,
+                'method' => 'tools/call',
+                'params' => [
+                    'name' => 'ping',
+                    'arguments' => ['echo' => 'second'],
+                ],
+            ])
+            ->assertStatus(200);
+
+        $this->withToken($grant['access_token'])
+            ->postJson('/mcp/transparts', [
+                'jsonrpc' => '2.0',
+                'id' => 15,
+                'method' => 'tools/call',
+                'params' => [
+                    'name' => 'who_am_i',
+                    'arguments' => (object) [],
+                ],
+            ])
+            ->assertStatus(200);
+
         $pingAudit = McpAuditLog::query()
             ->where('client_id', $this->transparts->id)
             ->where('tool_name', 'ping')
-            ->latest('id')
+            ->orderBy('id')
             ->firstOrFail();
 
         $this->assertSame('[redacted]', $pingAudit->redacted_params_json['password'] ?? null);
@@ -199,7 +228,7 @@ class McpKillSwitchUsageAndSecurityTest extends TestCase
         $this->withToken($grant['access_token'])
             ->postJson('/mcp/transparts', [
                 'jsonrpc' => '2.0',
-                'id' => 13,
+                'id' => 16,
                 'method' => 'tools/call',
                 'params' => [
                     'name' => 'ping',
@@ -208,17 +237,106 @@ class McpKillSwitchUsageAndSecurityTest extends TestCase
             ])
             ->assertStatus(403);
 
-        // 4. Lightweight daily usage rollups are scoped by customer, user, and tool.
-        $summary = app(McpUsageTracker::class)->summarizeForClient($this->transparts, 30);
-        $this->assertSame(2, $summary['total_invocations']);
-        $this->assertSame(2, $summary['total_successes']);
+        // 4. Daily usage rollups isolate counts per tool without cross-row inflation and reconcile cleanly.
+        $tracker = app(McpUsageTracker::class);
+        $summary = $tracker->summarizeForClient($this->transparts, 30);
+        $this->assertSame(6, $summary['total_invocations']);
+        $this->assertSame(6, $summary['total_successes']);
+        $this->assertDatabaseHas('mcp_usage_daily_rollups', [
+            'client_id' => $this->transparts->id,
+            'user_id' => $this->authorizedUser->id,
+            'tool_name' => 'connection_diagnostics',
+            'invocation_count' => 3,
+        ]);
         $this->assertDatabaseHas('mcp_usage_daily_rollups', [
             'client_id' => $this->transparts->id,
             'user_id' => $this->authorizedUser->id,
             'tool_name' => 'ping',
+            'invocation_count' => 2,
+        ]);
+        $this->assertDatabaseHas('mcp_usage_daily_rollups', [
+            'client_id' => $this->transparts->id,
+            'user_id' => $this->authorizedUser->id,
+            'tool_name' => 'who_am_i',
             'invocation_count' => 1,
         ]);
-        $this->assertSame(0, app(McpUsageTracker::class)->summarizeForClient($this->otherClient, 30)['total_invocations']);
+        $this->assertSame(0, $tracker->summarizeForClient($this->otherClient, 30)['total_invocations']);
+
+        // 5. Corrupt rollups deterministically recover from immutable mcp_audit_logs.
+        McpUsageDailyRollup::query()->update(['invocation_count' => 999]);
+        $rebuiltRows = $tracker->reconcileRollupsFromAuditLogs($this->transparts);
+        $this->assertSame(3, $rebuiltRows);
+        $this->assertDatabaseHas('mcp_usage_daily_rollups', [
+            'client_id' => $this->transparts->id,
+            'tool_name' => 'connection_diagnostics',
+            'invocation_count' => 3,
+        ]);
+        $this->assertDatabaseHas('mcp_usage_daily_rollups', [
+            'client_id' => $this->transparts->id,
+            'tool_name' => 'ping',
+            'invocation_count' => 2,
+        ]);
+        $this->assertDatabaseHas('mcp_usage_daily_rollups', [
+            'client_id' => $this->transparts->id,
+            'tool_name' => 'who_am_i',
+            'invocation_count' => 1,
+        ]);
+    }
+
+    public function test_global_kill_switch_and_claude_connector_compatibility(): void
+    {
+        // Claude redirect URIs are accepted via DCR.
+        $claudeReg = $this->postJson('/oauth/register', [
+            'client_name' => 'Claude Live Compatibility Check',
+            'redirect_uris' => [
+                'https://claude.ai/api/mcp/auth_callback',
+                'https://claude.com/api/mcp/auth_callback',
+            ],
+        ])->assertStatus(201);
+
+        $oauthClientId = (string) $claudeReg->json('client_id');
+        $grant = $this->issueTokenForUser($this->authorizedUser, $this->transparts);
+
+        // Allowed Claude origin succeeds while untrusted Origin is rejected.
+        $this->withToken($grant['access_token'])
+            ->withHeaders(['Origin' => 'https://claude.ai'])
+            ->postJson('/mcp/transparts', [
+                'jsonrpc' => '2.0',
+                'id' => 21,
+                'method' => 'tools/call',
+                'params' => ['name' => 'ping', 'arguments' => ['echo' => 'claude']],
+            ])
+            ->assertStatus(200);
+
+        $this->withToken($grant['access_token'])
+            ->withHeaders(['Origin' => 'https://evil.example'])
+            ->postJson('/mcp/transparts', [
+                'jsonrpc' => '2.0',
+                'id' => 22,
+                'method' => 'tools/call',
+                'params' => ['name' => 'ping', 'arguments' => ['echo' => 'blocked']],
+            ])
+            ->assertStatus(403);
+
+        // Global kill switch immediately blocks PRM, /oauth/authorize, and /mcp/{slug}.
+        config(['mcp.enabled' => false]);
+
+        $this->getJson('/.well-known/oauth-protected-resource/mcp/transparts')
+            ->assertStatus(403);
+
+        $this->withToken($grant['access_token'])
+            ->withHeaders(['Origin' => 'https://claude.ai'])
+            ->postJson('/mcp/transparts', [
+                'jsonrpc' => '2.0',
+                'id' => 23,
+                'method' => 'tools/call',
+                'params' => ['name' => 'ping', 'arguments' => ['echo' => 'global-disabled']],
+            ])
+            ->assertStatus(403);
+
+        $this->actingAs($this->authorizedUser)
+            ->get('/oauth/authorize?client_id='.urlencode($oauthClientId).'&redirect_uri='.urlencode('https://claude.ai/api/mcp/auth_callback').'&response_type=code&scope='.urlencode('mcp:use mcp:client:transparts'))
+            ->assertStatus(403);
     }
 
     public function test_operational_kill_switch_disables_customer_immediately_via_cli_and_model(): void

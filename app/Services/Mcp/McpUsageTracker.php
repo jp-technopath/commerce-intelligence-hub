@@ -140,17 +140,95 @@ class McpUsageTracker
                 return;
             }
 
-            $rollup->incrementEach([
-                'invocation_count' => 1,
-                'success_count' => $succeeded ? 1 : 0,
-                'error_count' => $succeeded ? 0 : 1,
-                'total_duration_ms' => max(0, $durationMs),
-                'total_request_bytes' => max(0, $requestBytes),
-                'total_response_bytes' => max(0, $responseBytes),
-            ], [
-                'last_invoked_at' => now(),
-            ]);
+            $rollup::query()
+                ->whereKey($rollup->getKey())
+                ->incrementEach([
+                    'invocation_count' => 1,
+                    'success_count' => $succeeded ? 1 : 0,
+                    'error_count' => $succeeded ? 0 : 1,
+                    'total_duration_ms' => max(0, $durationMs),
+                    'total_request_bytes' => max(0, $requestBytes),
+                    'total_response_bytes' => max(0, $responseBytes),
+                ], [
+                    'last_invoked_at' => now(),
+                ]);
         });
+    }
+
+    /**
+     * Rebuild daily usage rollups deterministically from immutable MCP audit logs.
+     */
+    public function reconcileRollupsFromAuditLogs(?Client $client = null): int
+    {
+        if (! Schema::hasTable('mcp_usage_daily_rollups') || ! Schema::hasTable('mcp_audit_logs')) {
+            return 0;
+        }
+
+        $logs = McpAuditLog::query()
+            ->whereIn('event_type', ['mcp_tool_call', 'mcp_rpc_call'])
+            ->whereNotNull('client_id')
+            ->whereNotNull('user_id')
+            ->when($client !== null, static fn ($query) => $query->where('client_id', $client->id))
+            ->orderBy('id')
+            ->get([
+                'client_id',
+                'user_id',
+                'tool_name',
+                'jsonrpc_method',
+                'status',
+                'duration_ms',
+                'request_bytes',
+                'response_bytes',
+                'created_at',
+            ]);
+
+        $buckets = [];
+        foreach ($logs as $log) {
+            $usageDate = $log->created_at?->toDateString() ?? now()->toDateString();
+            $effectiveToolName = $log->tool_name ?: ($log->jsonrpc_method ? "rpc:{$log->jsonrpc_method}" : 'rpc:unknown');
+            $key = "{$usageDate}|{$log->client_id}|{$log->user_id}|{$effectiveToolName}";
+            $succeeded = $log->status === 'success';
+            $invokedAt = $log->created_at ?? now();
+
+            if (! isset($buckets[$key])) {
+                $buckets[$key] = [
+                    'usage_date' => $usageDate,
+                    'client_id' => (int) $log->client_id,
+                    'user_id' => (int) $log->user_id,
+                    'tool_name' => $effectiveToolName,
+                    'invocation_count' => 0,
+                    'success_count' => 0,
+                    'error_count' => 0,
+                    'total_duration_ms' => 0,
+                    'total_request_bytes' => 0,
+                    'total_response_bytes' => 0,
+                    'last_invoked_at' => $invokedAt,
+                ];
+            }
+
+            $buckets[$key]['invocation_count'] += 1;
+            $buckets[$key]['success_count'] += $succeeded ? 1 : 0;
+            $buckets[$key]['error_count'] += $succeeded ? 0 : 1;
+            $buckets[$key]['total_duration_ms'] += max(0, (int) ($log->duration_ms ?? 0));
+            $buckets[$key]['total_request_bytes'] += max(0, (int) ($log->request_bytes ?? 0));
+            $buckets[$key]['total_response_bytes'] += max(0, (int) ($log->response_bytes ?? 0));
+
+            if ($invokedAt->greaterThan($buckets[$key]['last_invoked_at'])) {
+                $buckets[$key]['last_invoked_at'] = $invokedAt;
+            }
+        }
+
+        DB::transaction(function () use ($client, $buckets): void {
+            McpUsageDailyRollup::query()
+                ->when($client !== null, static fn ($query) => $query->where('client_id', $client->id))
+                ->delete();
+
+            foreach ($buckets as $bucket) {
+                McpUsageDailyRollup::query()->create($bucket);
+            }
+        });
+
+        return count($buckets);
     }
 
     /**

@@ -54,14 +54,18 @@ class ConnectionDiagnosticsTool extends Tool
         // Explicitly select only non-secret operational columns (never credentials_json).
         $integrations = Integration::query()
             ->where('client_id', $client->id)
-            ->select(['id', 'integration_type', 'status', 'last_synced_at', 'updated_at'])
+            ->select(['id', 'integration_type', 'status', 'last_sync_at', 'updated_at'])
             ->orderBy('id')
             ->get()
             ->map(static fn (Integration $integration): array => [
                 'integration_id' => $integration->id,
-                'integration_type' => $integration->integration_type,
-                'status' => $integration->status,
-                'last_synced_at' => $integration->last_synced_at?->toIso8601String(),
+                'integration_type' => $integration->integration_type instanceof \BackedEnum
+                    ? $integration->integration_type->value
+                    : $integration->integration_type,
+                'status' => $integration->status instanceof \BackedEnum
+                    ? $integration->status->value
+                    : $integration->status,
+                'last_synced_at' => $integration->last_sync_at?->toIso8601String(),
             ])
             ->values()
             ->all();
