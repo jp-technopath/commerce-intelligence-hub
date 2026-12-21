@@ -160,8 +160,15 @@ class McpCustomerContextService
             default => $ruleStores,
         };
 
+        $allowedUserIds = array_values(array_unique(array_filter(array_map(
+            'intval',
+            (array) ($rawPolicy['allowed_user_ids'] ?? []),
+        ), static fn (int $id): bool => $id > 0)));
+
         return [
             'read_only_mode' => true,
+            'internal_staff_only' => (bool) ($rawPolicy['internal_staff_only'] ?? false),
+            'allowed_user_ids' => $allowedUserIds,
             'allowed_tools' => $allowedTools,
             'allowed_store_views' => $effectiveStores,
             'max_page_size' => max(1, min((int) ($rawPolicy['max_page_size'] ?? $globalMaxPage), $globalMaxPage)),

@@ -11,7 +11,8 @@ use Illuminate\Support\Facades\Http;
 /**
  * Customer-scoped read-only HTTP client for Magento MCP operations.
  * Wraps MagentoApiTransport + MagentoReadOnlyGuard and enforces fail-closed
- * tenant scoping, read-only endpoint allowlisting, telemetry, and secret redaction.
+ * tenant scoping, read-only endpoint allowlisting, OAuth 1.0a / Bearer auth,
+ * telemetry, and secret redaction.
  */
 class MagentoMcpHttpClient
 {
@@ -43,21 +44,19 @@ class MagentoMcpHttpClient
         $baseUrl = $this->transport->resolveBaseUrl();
         $url = $this->guard->assertAllowedRequest('GET', $baseUrl, $relativePath, $queryParams);
 
-        $tokenMeta = $this->transport->resolveAccessTokenWithSource(
+        $authMeta = $this->transport->buildMcpAuthHeaders(
+            httpMethod: 'GET',
+            fullUrl: $url,
             forceRefresh: false,
             allowSharedTokenOverride: $allowSharedTokenOverride,
         );
 
         $timeoutSeconds = max(5, (int) config('mcp.magento.timeout_seconds', 25));
 
-        $response = $this->sendGet($url, $tokenMeta['token'], $timeoutSeconds, $operation);
+        $response = $this->sendGet($url, $timeoutSeconds, $operation, forceRefresh: false, allowSharedTokenOverride: $allowSharedTokenOverride);
 
-        if ($response->status() === 401 && $tokenMeta['refreshable']) {
-            $tokenMeta = $this->transport->resolveAccessTokenWithSource(
-                forceRefresh: true,
-                allowSharedTokenOverride: $allowSharedTokenOverride,
-            );
-            $response = $this->sendGet($url, $tokenMeta['token'], $timeoutSeconds, "{$operation}_retry");
+        if ($response->status() === 401 && $authMeta['refreshable']) {
+            $response = $this->sendGet($url, $timeoutSeconds, "{$operation}_retry", forceRefresh: true, allowSharedTokenOverride: $allowSharedTokenOverride);
         }
 
         if (! $response->successful()) {
@@ -76,14 +75,25 @@ class MagentoMcpHttpClient
         return $decoded;
     }
 
-    private function sendGet(string $url, string $token, int $timeoutSeconds, string $operation): \Illuminate\Http\Client\Response
-    {
-        return $this->transport->sendWithRetry(function () use ($url, $token, $timeoutSeconds) {
+    private function sendGet(
+        string $url,
+        int $timeoutSeconds,
+        string $operation,
+        bool $forceRefresh,
+        ?bool $allowSharedTokenOverride,
+    ): \Illuminate\Http\Client\Response {
+        return $this->transport->sendWithRetry(function () use ($url, $timeoutSeconds, $forceRefresh, $allowSharedTokenOverride) {
             McpRequestTelemetry::current()->recordOutboundApiCall(1);
+            $freshAuth = $this->transport->buildMcpAuthHeaders(
+                httpMethod: 'GET',
+                fullUrl: $url,
+                forceRefresh: $forceRefresh,
+                allowSharedTokenOverride: $allowSharedTokenOverride,
+            );
 
             return Http::timeout($timeoutSeconds)
                 ->withHeaders([
-                    'Authorization' => "Bearer {$token}",
+                    ...$freshAuth['headers'],
                     'Accept' => 'application/json',
                     'Cache-Control' => 'no-cache',
                 ])

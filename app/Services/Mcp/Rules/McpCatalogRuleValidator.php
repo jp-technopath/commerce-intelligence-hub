@@ -117,6 +117,8 @@ class McpCatalogRuleValidator
             ],
             'policy' => [
                 'read_only_mode' => true,
+                'internal_staff_only' => false,
+                'allowed_user_ids' => [],
                 'allowed_tools' => self::ALL_KNOWN_TOOLS,
                 'allowed_store_views' => [],
                 'max_page_size' => (int) config('mcp.catalog_limits.max_page_size', 25),
@@ -593,8 +595,21 @@ class McpCatalogRuleValidator
         $maxChildren = isset($policy['max_configurable_children']) ? (int) $policy['max_configurable_children'] : $globalMaxChildren;
         $maxInventory = isset($policy['max_inventory_skus']) ? (int) $policy['max_inventory_skus'] : $globalMaxInventory;
 
+        $allowedUserIds = [];
+        if (isset($policy['allowed_user_ids'])) {
+            if (! is_array($policy['allowed_user_ids'])) {
+                throw new InvalidArgumentException('policy.allowed_user_ids must be an array of positive integer user IDs.');
+            }
+            $allowedUserIds = array_values(array_unique(array_filter(array_map(
+                'intval',
+                $policy['allowed_user_ids'],
+            ), static fn (int $id): bool => $id > 0)));
+        }
+
         return [
             'read_only_mode' => true,
+            'internal_staff_only' => (bool) ($policy['internal_staff_only'] ?? false),
+            'allowed_user_ids' => $allowedUserIds,
             'allowed_tools' => $allowedTools,
             'allowed_store_views' => $this->codeList($policy['allowed_store_views'] ?? []),
             'max_page_size' => max(1, min($maxPage, $globalMaxPage)),

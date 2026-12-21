@@ -28,6 +28,7 @@ class Client extends Model
         'monthly_allocated_hours',
         'status',
         'mcp_enabled',
+        'mcp_pilot_approved',
         'mcp_disabled_at',
         'mcp_disabled_reason',
         'project_lead_id',
@@ -43,6 +44,7 @@ class Client extends Model
         'status' => ClientStatus::class,
         'monthly_allocated_hours' => 'integer',
         'mcp_enabled' => 'boolean',
+        'mcp_pilot_approved' => 'boolean',
         'mcp_disabled_at' => 'datetime',
         'monitoring_config' => 'array',
         'business_profile_json' => 'array',
@@ -76,6 +78,10 @@ class Client extends Model
      */
     public function isApprovedMcpPilot(): bool
     {
+        if ((bool) ($this->mcp_pilot_approved ?? false)) {
+            return true;
+        }
+
         if (! is_string($this->slug) || $this->slug === '') {
             return false;
         }
@@ -380,7 +386,7 @@ class Client extends Model
                 $client->reattributeMeetingsToLead();
             }
 
-            if ($client->wasChanged('mcp_enabled') || $client->wasChanged('mcp_disabled_reason')) {
+            if ($client->wasChanged('mcp_enabled') || $client->wasChanged('mcp_pilot_approved') || $client->wasChanged('mcp_disabled_reason')) {
                 app(\App\Services\Mcp\McpScopeRegistrar::class)->sync();
 
                 if (Schema::hasTable('client_configuration_audits')) {
@@ -390,13 +396,15 @@ class Client extends Model
                         actorUserId: auth()->id(),
                         configScope: 'client.mcp_access',
                         version: 1,
-                        changedKeys: array_values(array_intersect(array_keys($client->getChanges()), ['mcp_enabled', 'mcp_disabled_at', 'mcp_disabled_reason'])),
+                        changedKeys: array_values(array_intersect(array_keys($client->getChanges()), ['mcp_enabled', 'mcp_pilot_approved', 'mcp_disabled_at', 'mcp_disabled_reason'])),
                         before: [
                             'mcp_enabled' => (bool) $client->getOriginal('mcp_enabled'),
+                            'mcp_pilot_approved' => (bool) $client->getOriginal('mcp_pilot_approved'),
                             'mcp_disabled_reason' => $client->getOriginal('mcp_disabled_reason'),
                         ],
                         after: [
                             'mcp_enabled' => (bool) $client->mcp_enabled,
+                            'mcp_pilot_approved' => (bool) $client->mcp_pilot_approved,
                             'mcp_disabled_reason' => $client->mcp_disabled_reason,
                         ],
                         source: app()->runningInConsole() ? 'cli_or_test' : 'filament_or_web',

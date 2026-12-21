@@ -60,6 +60,10 @@ class McpAuthorizationService
      */
     public function isUserAuthorizedForClient(User $user, Client $client): bool
     {
+        if (! $this->passesCustomerAccessPolicy($user, $client)) {
+            return false;
+        }
+
         $assignments = UserRoleAssignment::query()
             ->where('user_id', $user->id)
             ->currentlyActive()
@@ -106,10 +110,51 @@ class McpAuthorizationService
     }
 
     /**
+     * Enforce optional per-customer MCP user restrictions (internal_staff_only, allowed_user_ids)
+     * before granting OAuth consent, token issuance/refresh, or tool calls.
+     */
+    protected function passesCustomerAccessPolicy(User $user, Client $client): bool
+    {
+        if (! Schema::hasTable('client_mcp_configurations')) {
+            return true;
+        }
+
+        $activeConfig = app(McpCustomerContextService::class)->getActiveConfiguration($client);
+        $policy = is_array($activeConfig?->policy_json) ? $activeConfig->policy_json : [];
+
+        if (! empty($policy['internal_staff_only'])) {
+            $email = strtolower(trim((string) ($user->email ?? '')));
+            $atPos = strrpos($email, '@');
+            $domain = $atPos !== false ? substr($email, $atPos + 1) : '';
+            $allowedDomains = array_map(
+                static fn ($d): string => strtolower(trim((string) $d)),
+                (array) config('mcp.internal_staff_domains', ['technopath.co']),
+            );
+
+            if ($domain === '' || ! in_array($domain, $allowedDomains, true)) {
+                return false;
+            }
+        }
+
+        if (! empty($policy['allowed_user_ids']) && is_array($policy['allowed_user_ids'])) {
+            $allowedIds = array_map('intval', $policy['allowed_user_ids']);
+            if (! in_array((int) $user->id, $allowedIds, true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Fail-closed customer-scoped permission check for MCP tools and governance.
      */
     public function userHasMcpPermission(User $user, Client $client, string $permission): bool
     {
+        if (! $this->isUserAuthorizedForClient($user, $client)) {
+            return false;
+        }
+
         $assignments = UserRoleAssignment::query()
             ->where('user_id', $user->id)
             ->currentlyActive()
@@ -221,11 +266,15 @@ class McpAuthorizationService
         ?User $actor = null,
         ?string $reason = null,
         bool $revokeTokens = false,
+        ?bool $pilotApproved = null,
     ): int {
         $revokedCount = 0;
 
-        DB::transaction(function () use ($client, $enabled, $reason, $revokeTokens, &$revokedCount): void {
+        DB::transaction(function () use ($client, $enabled, $reason, $revokeTokens, $pilotApproved, &$revokedCount): void {
             $client->mcp_enabled = $enabled;
+            if ($pilotApproved !== null && Schema::hasColumn('clients', 'mcp_pilot_approved')) {
+                $client->mcp_pilot_approved = $pilotApproved;
+            }
             $client->mcp_disabled_reason = $enabled ? null : ($reason ?: 'Disabled by operator');
             $client->mcp_disabled_at = $enabled ? null : now();
             $client->save();
@@ -247,6 +296,7 @@ class McpAuthorizationService
                 'http_status' => 200,
                 'redacted_params_json' => [
                     'mcp_enabled' => $enabled,
+                    'mcp_pilot_approved' => $pilotApproved ?? (bool) ($client->mcp_pilot_approved ?? false),
                     'reason' => $reason,
                     'tokens_revoked' => $revokedCount,
                 ],

@@ -12,19 +12,29 @@ class McpClientAccessCommand extends Command
                             {client : The client ID or slug}
                             {--enable : Enable MCP access for this client}
                             {--disable : Disable MCP access for this client}
+                            {--approve-pilot : Approve this customer for the controlled external MCP pilot}
+                            {--revoke-pilot : Revoke controlled external MCP pilot approval}
                             {--revoke-tokens : Immediately revoke all active OAuth tokens bound to this client}
                             {--reason= : Audit reason recorded when disabling MCP access}';
 
-    protected $description = 'Immediately enable or disable MCP access for an individual customer and optionally revoke active OAuth tokens.';
+    protected $description = 'Immediately enable or disable MCP access for an individual customer and optionally manage pilot approval or revoke OAuth tokens.';
 
     public function handle(McpAuthorizationService $authorization): int
     {
         $identifier = (string) $this->argument('client');
         $enable = (bool) $this->option('enable');
         $disable = (bool) $this->option('disable');
+        $approvePilot = (bool) $this->option('approve-pilot');
+        $revokePilot = (bool) $this->option('revoke-pilot');
 
         if ($enable === $disable) {
             $this->error('Specify exactly one of --enable or --disable.');
+
+            return self::FAILURE;
+        }
+
+        if ($approvePilot && $revokePilot) {
+            $this->error('Specify at most one of --approve-pilot or --revoke-pilot.');
 
             return self::FAILURE;
         }
@@ -39,7 +49,11 @@ class McpClientAccessCommand extends Command
             return self::FAILURE;
         }
 
-        if ($enable && ! (bool) config('mcp.allow_external_customers', false) && ! $client->isApprovedMcpPilot()) {
+        $pilotWillBeApproved = $approvePilot
+            ? true
+            : ($revokePilot ? false : $client->isApprovedMcpPilot());
+
+        if ($enable && ! (bool) config('mcp.allow_external_customers', false) && ! $pilotWillBeApproved) {
             if (! $client->isInternal() || $client->integrations()->exists()) {
                 $this->error("Refusing to enable MCP for [{$client->name}] (slug: {$client->slug}): mcp.allow_external_customers is disabled and only approved pilots or isolated internal synthetic workspaces may be enabled.");
 
@@ -49,6 +63,7 @@ class McpClientAccessCommand extends Command
 
         $revokeTokens = (bool) $this->option('revoke-tokens');
         $reason = $this->option('reason') ? (string) $this->option('reason') : null;
+        $pilotOverride = $approvePilot ? true : ($revokePilot ? false : null);
 
         $revokedCount = $authorization->setClientMcpAccess(
             client: $client,
@@ -56,10 +71,15 @@ class McpClientAccessCommand extends Command
             actor: null,
             reason: $reason,
             revokeTokens: $revokeTokens,
+            pilotApproved: $pilotOverride,
         );
 
         $stateLabel = $enable ? 'ENABLED' : 'DISABLED';
         $this->info("MCP access {$stateLabel} for [{$client->name}] (slug: {$client->slug}).");
+
+        if ($pilotOverride !== null) {
+            $this->info('Controlled pilot approval: ' . ($pilotOverride ? 'APPROVED' : 'REVOKED') . '.');
+        }
 
         if ($revokeTokens) {
             $this->info("Revoked {$revokedCount} active OAuth token(s).");

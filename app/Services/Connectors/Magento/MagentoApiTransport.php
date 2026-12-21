@@ -73,6 +73,70 @@ class MagentoApiTransport
     }
 
     /**
+     * Build Authorization headers for read-only MCP Magento calls, supporting both
+     * RFC 5849 OAuth 1.0a (HMAC-SHA256) and standalone Integration Bearer tokens.
+     *
+     * @return array{
+     *     headers: array<string, string>,
+     *     source: string,
+     *     auth_scheme: string,
+     *     refreshable: bool,
+     *     distinct_from_sync: bool
+     * }
+     */
+    public function buildMcpAuthHeaders(
+        string $httpMethod,
+        string $fullUrl,
+        bool $forceRefresh = false,
+        ?bool $allowSharedTokenOverride = null,
+    ): array {
+        $creds = $this->credentials();
+
+        $consumerKey = trim((string) ($creds['mcp_consumer_key'] ?? ''));
+        $consumerSecret = trim((string) ($creds['mcp_consumer_secret'] ?? ''));
+        $mcpToken = trim((string) ($creds['mcp_access_token'] ?? ''));
+        $mcpTokenSecret = trim((string) ($creds['mcp_access_token_secret'] ?? ''));
+
+        $syncToken = trim((string) ($creds['access_token'] ?? ($creds['bearer_token'] ?? '')));
+
+        if ($this->credentialMode === self::MODE_MCP_READ
+            && $consumerKey !== ''
+            && $consumerSecret !== ''
+            && $mcpToken !== ''
+            && $mcpTokenSecret !== ''
+        ) {
+            $header = (new MagentoOAuth1Signer())->buildAuthorizationHeader(
+                httpMethod: $httpMethod,
+                fullUrl: $fullUrl,
+                consumerKey: $consumerKey,
+                consumerSecret: $consumerSecret,
+                accessToken: $mcpToken,
+                accessTokenSecret: $mcpTokenSecret,
+            );
+
+            return [
+                'headers' => ['Authorization' => $header],
+                'source' => 'dedicated_mcp_oauth1',
+                'auth_scheme' => 'oauth1_hmac_sha256',
+                'refreshable' => false,
+                'distinct_from_sync' => $syncToken === '' || $mcpToken !== $syncToken,
+            ];
+        }
+
+        $tokenMeta = $this->resolveAccessTokenWithSource($forceRefresh, $allowSharedTokenOverride);
+        $distinctFromSync = $tokenMeta['source'] === 'dedicated_mcp_token'
+            && ($syncToken === '' || $tokenMeta['token'] !== $syncToken);
+
+        return [
+            'headers' => ['Authorization' => 'Bearer ' . $tokenMeta['token']],
+            'source' => $tokenMeta['source'],
+            'auth_scheme' => 'bearer',
+            'refreshable' => $tokenMeta['refreshable'],
+            'distinct_from_sync' => $distinctFromSync,
+        ];
+    }
+
+    /**
      * Resolve an API bearer token plus provenance label without leaking secrets.
      *
      * @return array{token: string, source: string, refreshable: bool}
@@ -237,13 +301,25 @@ class MagentoApiTransport
     {
         $creds ??= $this->credentials();
 
-        foreach (['mcp_access_token', 'access_token', 'bearer_token', 'admin_password', 'admin_username', 'db_password'] as $key) {
+        foreach ([
+            'mcp_consumer_key',
+            'mcp_consumer_secret',
+            'mcp_access_token',
+            'mcp_access_token_secret',
+            'access_token',
+            'bearer_token',
+            'admin_password',
+            'admin_username',
+            'db_password',
+        ] as $key) {
             if (! empty($creds[$key]) && is_string($creds[$key]) && strlen($creds[$key]) > 2) {
                 $message = str_replace($creds[$key], '••••••', $message);
             }
         }
 
-        return (string) preg_replace('/Bearer\s+[A-Za-z0-9._\-]+/i', 'Bearer ••••••', $message);
+        $message = (string) preg_replace('/Bearer\s+[A-Za-z0-9._\-]+/i', 'Bearer ••••••', $message);
+
+        return (string) preg_replace('/OAuth\s+[^\r\n]+/i', 'OAuth ••••••', $message);
     }
 
     private function fetchAndCacheAdminToken(array $creds, string $cacheKey, bool $forceRefresh): string

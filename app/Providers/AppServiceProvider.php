@@ -106,6 +106,10 @@ class AppServiceProvider extends ServiceProvider
             \App\Services\Mcp\McpAuthorizationService::SCOPE_USE => 'Use Forge MCP server',
         ]);
 
+        if (! $this->app->runningInConsole()) {
+            app(\App\Services\Mcp\McpScopeRegistrar::class)->sync();
+        }
+
         $flushRequestCaches = function (): void {
             \App\Support\CommerceCurrency::clearCache();
             \App\Services\Intelligence\CanonicalCustomerIdentityDisplayService::clearCache();

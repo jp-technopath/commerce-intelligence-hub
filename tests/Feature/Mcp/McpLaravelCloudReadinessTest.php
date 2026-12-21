@@ -314,7 +314,7 @@ class McpLaravelCloudReadinessTest extends TestCase
             'updated_at' => now(),
         ]);
 
-        $this->artisan('migrate:rollback', ['--step' => 8, '--no-interaction' => true])
+        $this->artisan('migrate:rollback', ['--step' => 9, '--no-interaction' => true])
             ->assertSuccessful();
 
         foreach ([
@@ -330,7 +330,7 @@ class McpLaravelCloudReadinessTest extends TestCase
             $this->assertFalse(Schema::hasTable($table), "Expected {$table} to be dropped on rollback.");
         }
 
-        foreach (['slug', 'mcp_enabled', 'mcp_disabled_at', 'mcp_disabled_reason'] as $col) {
+        foreach (['slug', 'mcp_enabled', 'mcp_pilot_approved', 'mcp_disabled_at', 'mcp_disabled_reason'] as $col) {
             $this->assertFalse(Schema::hasColumn('clients', $col), "Expected clients.{$col} to be dropped on rollback.");
         }
 
@@ -339,11 +339,11 @@ class McpLaravelCloudReadinessTest extends TestCase
             'name' => 'Transparts Legacy Customer',
         ]);
 
-        // Re-run only the 7 Phase 1 migrations against the intact legacy clients table.
+        // Re-run all Phase 1 & Phase 2 migrations against the intact legacy clients table.
         $this->artisan('migrate', ['--no-interaction' => true])
             ->assertSuccessful();
 
-        foreach (['slug', 'mcp_enabled', 'mcp_disabled_at', 'mcp_disabled_reason'] as $col) {
+        foreach (['slug', 'mcp_enabled', 'mcp_pilot_approved', 'mcp_disabled_at', 'mcp_disabled_reason'] as $col) {
             $this->assertTrue(Schema::hasColumn('clients', $col));
         }
 

@@ -121,8 +121,17 @@ class McpPhase2SecurityAndRulesGovernanceTest extends TestCase
             if (str_contains($url, '/V1/store/storeViews')) {
                 return Http::response([['id' => 1]], 200);
             }
+            if (str_contains($url, '/V1/products/attribute-sets/sets/list')) {
+                return Http::response(['items' => [['attribute_set_id' => 4]]], 200);
+            }
+            if (str_contains($url, '/V1/categories')) {
+                return Http::response(['id' => 2, 'name' => 'Root'], 200);
+            }
+            if (str_contains($url, '/V1/inventory/source-items')) {
+                return Http::response(['items' => [['sku' => 'CAM-1', 'quantity' => 5]]], 200);
+            }
             if (str_contains($url, '/V1/products')) {
-                return Http::response(['items' => []], 200);
+                return Http::response(['items' => [['sku' => 'CAM-1']]], 200);
             }
             if (str_contains($url, '/V1/orders')) {
                 return $ordersForbidden
@@ -338,5 +347,180 @@ class McpPhase2SecurityAndRulesGovernanceTest extends TestCase
         $names = collect($list->json('result.tools'))->pluck('name')->all();
         $this->assertNotContains('get_customer_context_and_rules', $names);
         $this->assertNotContains('search_products', $names);
+    }
+
+    public function test_magento_oauth1_signer_and_5_api_cloud_verification_job(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+
+        $signer = new \App\Services\Connectors\Magento\MagentoOAuth1Signer();
+        $urlWithBrackets = 'https://store.example.test/rest/all/V1/products?searchCriteria[filter_groups][0][filters][0][field]=sku&searchCriteria[pageSize]=1';
+        $authHeaderA = $signer->buildAuthorizationHeader('GET', $urlWithBrackets, 'ck_123', 'cs_456', 'at_789', 'as_012', 1700000000, 'nonce_abc');
+        $authHeaderB = $signer->buildAuthorizationHeader('GET', $urlWithBrackets, 'ck_123', 'cs_456', 'at_789', 'as_012', 1700000000, 'nonce_abc');
+
+        $this->assertSame($authHeaderA, $authHeaderB);
+        $this->assertStringStartsWith('OAuth ', $authHeaderA);
+        $this->assertStringContainsString('oauth_signature_method="HMAC-SHA256"', $authHeaderA);
+        $this->assertStringContainsString('oauth_consumer_key="ck_123"', $authHeaderA);
+        $this->assertStringContainsString('oauth_token="at_789"', $authHeaderA);
+
+        $client = Client::create([
+            'name' => 'Transparts',
+            'slug' => 'transpart',
+            'status' => ClientStatus::Active->value,
+        ]);
+
+        // 1. Standalone bearer rejected 401 triggers standalone_bearer_rejected_hint = true.
+        $integration = Integration::create([
+            'client_id' => $client->id,
+            'integration_type' => IntegrationType::AdobeCommerce,
+            'status' => IntegrationStatus::Active,
+            'credentials_json' => [
+                'base_url' => 'https://transparts-test.example.test',
+                'access_token' => 'SYNC-TOKEN-1',
+                'mcp_access_token' => 'MCP-DEDICATED-TOKEN-2',
+            ],
+        ]);
+
+        Http::fake(function (\Illuminate\Http\Client\Request $request) {
+            $auth = (string) ($request->header('Authorization')[0] ?? '');
+            $url = $request->url();
+            if (str_starts_with($auth, 'Bearer ')) {
+                return Http::response(['message' => 'The consumer isn\'t authorized to access %resources.'], 401);
+            }
+            if (str_contains($url, '/V1/orders') || str_contains($url, '/V1/customers/search')) {
+                return Http::response(['message' => 'Forbidden'], 403);
+            }
+            if (str_contains($url, '/V1/inventory/source-items')) {
+                return Http::response(['message' => 'Not found'], 404);
+            }
+            if (str_contains($url, '/V1/stockItems/TP-100')) {
+                return Http::response(['sku' => 'TP-100', 'qty' => 5], 200);
+            }
+            if (str_contains($url, '/V1/products?')) {
+                return Http::response(['items' => [['sku' => 'TP-100']]], 200);
+            }
+
+            return Http::response([['id' => 1]], 200);
+        });
+
+        $bearerReport = app(MagentoCredentialCapabilityVerifier::class)->verify($client);
+        $this->assertFalse($bearerReport['least_privilege_compliant']);
+        $this->assertTrue($bearerReport['standalone_bearer_rejected_hint']);
+
+        // 2. Adding OAuth 1.0a companion keys succeeds via OAuth HMAC-SHA256 + queued Cloud job writes McpAuditLog.
+        $integration->update([
+            'credentials_json' => [
+                'base_url' => 'https://transparts-test.example.test',
+                'access_token' => 'SYNC-TOKEN-1',
+                'mcp_consumer_key' => 'CK-MCP',
+                'mcp_consumer_secret' => 'CS-MCP-SECRET',
+                'mcp_access_token' => 'MCP-DEDICATED-TOKEN-2',
+                'mcp_access_token_secret' => 'AS-MCP-SECRET',
+            ],
+        ]);
+
+        $auditId = 'audit-oauth1-5api-test';
+        (new \App\Jobs\Security\VerifyMagentoMcpCredentialsJob($client->id, $auditId))->handle(
+            app(MagentoCredentialCapabilityVerifier::class),
+            app(\App\Services\Mcp\McpUsageTracker::class),
+        );
+
+        $this->artisan('mcp:verify-magento-credentials', [
+            'client' => 'transpart',
+            '--status' => true,
+            '--audit-id' => $auditId,
+            '--json' => true,
+        ])->assertSuccessful();
+
+        $log = \App\Models\McpAuditLog::where('correlation_id', $auditId)->firstOrFail();
+        $saved = $log->redacted_params_json;
+        $this->assertSame('oauth1_hmac_sha256', $saved['auth_scheme_used']);
+        $this->assertTrue($saved['isolated_from_sync_auth']);
+        $this->assertTrue($saved['dedicated_mcp_oauth1_configured']);
+        $this->assertTrue($saved['store_views_read_granted']);
+        $this->assertTrue($saved['catalog_products_read_granted']);
+        $this->assertTrue($saved['attributes_read_granted']);
+        $this->assertTrue($saved['categories_read_granted']);
+        $this->assertTrue($saved['inventory_read_granted']);
+        $this->assertSame('legacy_stock', $saved['inventory_mode']);
+        $this->assertFalse($saved['overprivileged_orders_access']);
+        $this->assertFalse($saved['overprivileged_customers_pii_access']);
+        $this->assertTrue($saved['least_privilege_compliant']);
+        $this->assertStringNotContainsString('CS-MCP-SECRET', json_encode($saved) ?: '');
+    }
+
+    public function test_internal_staff_only_and_mcp_pilot_approved_lock_out_external_client_users(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        config([
+            'mcp.allow_external_customers' => false,
+            'mcp.approved_pilot_client_slugs' => [],
+            'mcp.internal_staff_domains' => ['technopath.co'],
+        ]);
+
+        $transpart = Client::create([
+            'name' => 'Transpart',
+            'slug' => 'transpart',
+            'status' => ClientStatus::Active->value,
+            'is_internal' => false,
+            'mcp_enabled' => false,
+            'mcp_pilot_approved' => false,
+        ]);
+
+        $cambro = Client::create([
+            'name' => 'Cambro',
+            'slug' => 'cambro',
+            'status' => ClientStatus::Active->value,
+            'is_internal' => false,
+            'mcp_enabled' => true,
+            'mcp_pilot_approved' => false,
+        ]);
+
+        $internalJp = User::factory()->create(['email' => 'jp@technopath.co', 'is_admin' => true]);
+        $externalPo = User::factory()->create(['email' => 'customer.po@gmail.com', 'is_admin' => false]);
+
+        $poRoleId = Role::where('name', Role::ROLE_PRODUCT_OWNER)->value('id');
+        $saRoleId = Role::where('name', Role::ROLE_SUPER_ADMIN)->value('id');
+
+        UserRoleAssignment::create(['user_id' => $internalJp->id, 'role_id' => $saRoleId, 'client_id' => null, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $internalJp->id, 'role_id' => $poRoleId, 'client_id' => $transpart->id, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $externalPo->id, 'role_id' => $poRoleId, 'client_id' => $transpart->id, 'is_active' => true]);
+
+        // Publish internal_staff_only policy on transpart.
+        $validated = (new McpCatalogRuleValidator())->validateConfiguration([
+            'policy' => ['read_only_mode' => true, 'internal_staff_only' => true],
+        ], allowPolicyOverrides: true);
+
+        ClientMcpConfiguration::create([
+            'client_id' => $transpart->id,
+            'version' => 1,
+            'status' => ClientMcpConfiguration::STATUS_ACTIVE,
+            'knowledge_json' => $validated['knowledge'],
+            'rules_json' => $validated['rules'],
+            'policy_json' => $validated['policy'],
+            'created_by' => $internalJp->id,
+            'activated_by' => $internalJp->id,
+            'activated_at' => now(),
+        ]);
+
+        // Approve & enable ONLY transpart via CLI command.
+        $this->artisan('mcp:client-access', [
+            'client' => 'transpart',
+            '--approve-pilot' => true,
+            '--enable' => true,
+        ])->assertSuccessful();
+
+        $this->getJson('/.well-known/oauth-protected-resource/mcp/transpart')->assertStatus(200);
+        $this->getJson('/.well-known/oauth-protected-resource/mcp/cambro')->assertStatus(403);
+
+        $auth = app(\App\Services\Mcp\McpAuthorizationService::class);
+        $this->assertTrue($auth->isUserAuthorizedForClient($internalJp, $transpart));
+        $this->assertTrue($auth->userHasMcpPermission($internalJp, $transpart, 'mcp.catalog_read'));
+
+        // External customer PO keeps their UserRoleAssignment untouched, yet is blocked from MCP!
+        $this->assertFalse($auth->isUserAuthorizedForClient($externalPo, $transpart));
+        $this->assertFalse($auth->userHasMcpPermission($externalPo, $transpart, 'mcp.catalog_read'));
+        $this->assertDatabaseHas('user_role_assignments', ['user_id' => $externalPo->id, 'client_id' => $transpart->id, 'is_active' => true]);
     }
 }

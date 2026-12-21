@@ -20,11 +20,16 @@ class McpScopeRegistrar
         ];
 
         try {
+            $columns = ['id', 'name', 'slug', 'status', 'mcp_enabled', 'is_internal', 'monitoring_config', 'jira_project_key'];
+            if (\Illuminate\Support\Facades\Schema::hasColumn('clients', 'mcp_pilot_approved')) {
+                $columns[] = 'mcp_pilot_approved';
+            }
+
             $clients = Client::query()
                 ->where('mcp_enabled', true)
                 ->where('status', ClientStatus::Active->value)
                 ->whereNotNull('slug')
-                ->get(['id', 'name', 'slug', 'status', 'mcp_enabled', 'is_internal', 'monitoring_config', 'jira_project_key']);
+                ->get($columns);
 
             foreach ($clients as $client) {
                 if (! $client->isMcpEnabled()) {

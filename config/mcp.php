@@ -25,6 +25,9 @@ return [
     // Granular per-customer pilot allowlist when global allow_external_customers is false.
     'approved_pilot_client_slugs' => $parseCsv(env('MCP_APPROVED_PILOT_SLUGS'), []),
 
+    // Internal operator email domains enforced when a customer's policy sets internal_staff_only = true.
+    'internal_staff_domains' => $parseCsv(env('MCP_INTERNAL_STAFF_DOMAINS'), ['technopath.co']),
+
     // Hard server-side read-only floor during Phase 2.
     'read_only_mode' => true,
 
