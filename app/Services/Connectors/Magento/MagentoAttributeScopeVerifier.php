@@ -23,10 +23,42 @@ class MagentoAttributeScopeVerifier
      *     active_store_views: list<string>,
      *     sibling_store_views: list<string>,
      *     attribute_scopes: array<string, string>,
-     *     safe_for_store_view_write: bool
+     *     safe_for_store_view_write: bool,
+     *     scope_warnings: list<array{rule: string, field: string, message: string}>
      * }
      */
     public function verifyForWrite(
+        Client $client,
+        Integration $integration,
+        string $storeCode,
+        array $changedFields,
+        array $writableStoreViews = [],
+    ): array {
+        $snapshot = $this->inspectForProposal($client, $integration, $storeCode, $changedFields, $writableStoreViews);
+
+        if (! $snapshot['safe_for_store_view_write'] && $snapshot['scope_warnings'] !== []) {
+            throw new MagentoPolicyViolationException($snapshot['scope_warnings'][0]['message']);
+        }
+
+        return $snapshot;
+    }
+
+    /**
+     * Non-throwing read-only inspection used when creating proposals so reviewers see exact
+     * EAV attribute scopes and any multi-storefront risk before publication (where verifyForWrite fails closed).
+     *
+     * @param  list<string>  $changedFields
+     * @param  list<string>  $writableStoreViews
+     * @return array{
+     *     store_code: string,
+     *     active_store_views: list<string>,
+     *     sibling_store_views: list<string>,
+     *     attribute_scopes: array<string, string>,
+     *     safe_for_store_view_write: bool,
+     *     scope_warnings: list<array{rule: string, field: string, message: string}>
+     * }
+     */
+    public function inspectForProposal(
         Client $client,
         Integration $integration,
         string $storeCode,
@@ -79,6 +111,7 @@ class MagentoAttributeScopeVerifier
         }
 
         $attributeScopes = [];
+        $scopeWarnings = [];
         foreach ($changedFields as $field) {
             $encoded = rawurlencode($field);
             $attr = $http->getJson("/rest/all/V1/products/attributes/{$encoded}", [], $client, false, 'scope_verify_attr');
@@ -98,21 +131,23 @@ class MagentoAttributeScopeVerifier
             $attributeScopes[$field] = $rawScope;
 
             if ($hasMultipleStoreViews && $rawScope === 'global') {
-                throw new MagentoPolicyViolationException(
-                    "Attribute [{$field}] has [global] scope in multi-storefront Magento; modifying it via store view [{$storeCode}] would affect other storefronts (" . implode(', ', $siblingCodes) . ').'
-                );
-            }
-
-            if ($hasMultipleStoreViews && $rawScope === 'website' && $sameWebsiteUntrustedSiblings !== []) {
-                throw new MagentoPolicyViolationException(
-                    "Attribute [{$field}] has [website] scope and shares website_id [{$targetWebsiteId}] with non-writable storefront(s): " . implode(', ', $sameWebsiteUntrustedSiblings) . '.'
-                );
-            }
-
-            if ($hasMultipleStoreViews && $rawScope === 'unknown') {
-                throw new MagentoPolicyViolationException(
-                    "Unable to verify Magento EAV attribute scope for [{$field}]; aborting multi-storefront write."
-                );
+                $scopeWarnings[] = [
+                    'rule' => 'attribute_scope.global_cross_storefront_impact',
+                    'field' => $field,
+                    'message' => "Attribute [{$field}] currently has [global] EAV scope in multi-storefront Magento; publishing via store view [{$storeCode}] would also affect sibling storefront(s): " . implode(', ', $siblingCodes) . '. Live publication is blocked until scope is changed to Store View in Magento Admin or handled via a global-approved workflow.',
+                ];
+            } elseif ($hasMultipleStoreViews && $rawScope === 'website' && $sameWebsiteUntrustedSiblings !== []) {
+                $scopeWarnings[] = [
+                    'rule' => 'attribute_scope.website_cross_storefront_impact',
+                    'field' => $field,
+                    'message' => "Attribute [{$field}] has [website] scope and shares website_id [{$targetWebsiteId}] with non-writable storefront(s): " . implode(', ', $sameWebsiteUntrustedSiblings) . '.',
+                ];
+            } elseif ($hasMultipleStoreViews && $rawScope === 'unknown') {
+                $scopeWarnings[] = [
+                    'rule' => 'attribute_scope.unknown_scope',
+                    'field' => $field,
+                    'message' => "Unable to verify Magento EAV attribute scope for [{$field}]; aborting multi-storefront write.",
+                ];
             }
         }
 
@@ -121,7 +156,8 @@ class MagentoAttributeScopeVerifier
             'active_store_views' => array_values(array_map(static fn (array $v): string => (string) $v['code'], $activeNonAdminViews)),
             'sibling_store_views' => $siblingCodes,
             'attribute_scopes' => $attributeScopes,
-            'safe_for_store_view_write' => true,
+            'safe_for_store_view_write' => $scopeWarnings === [],
+            'scope_warnings' => $scopeWarnings,
         ];
     }
 }

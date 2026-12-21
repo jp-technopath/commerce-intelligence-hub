@@ -153,10 +153,11 @@ class McpContentProposalService
         $expiresAt = now()->addHours($ttlHours);
         $cleanRationale = $rationale !== null ? mb_substr(trim((string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', $rationale)), 0, 2000) : null;
 
-        // Verify attribute & storefront scope read-only using MODE_MCP_READ before persisting/returning proposal.
+        // Inspect attribute & storefront scope read-only using MODE_MCP_READ before persisting/returning proposal.
+        // Note: inspectForProposal surfaces global/website scope warnings to reviewers while publish() enforces verifyForWrite() fail-closed.
         $attributeScopeSnapshot = ClientScopeContext::forClient(
             $client,
-            fn (): array => (new MagentoAttributeScopeVerifier())->verifyForWrite(
+            fn (): array => (new MagentoAttributeScopeVerifier())->inspectForProposal(
                 $client,
                 $integration,
                 $effectiveStore,
@@ -164,6 +165,13 @@ class McpContentProposalService
                 array_values(array_map('strval', (array) ($policy['writable_store_views'] ?? []))),
             ),
         );
+
+        if (! empty($attributeScopeSnapshot['scope_warnings'])) {
+            $validation['warnings'] = array_values(array_merge(
+                is_array($validation['warnings'] ?? null) ? $validation['warnings'] : [],
+                $attributeScopeSnapshot['scope_warnings'],
+            ));
+        }
 
         if ($dryRun) {
             return [

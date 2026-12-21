@@ -642,11 +642,11 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
             if (str_contains($url, '/V1/store/storeViews')) {
                 return Http::response([
                     ['id' => 1, 'code' => 'transparts', 'website_id' => 1, 'is_active' => true],
-                    ['id' => 2, 'code' => 'sibling_store', 'website_id' => 2, 'is_active' => true],
+                    ['id' => 2, 'code' => 'norcal_trans', 'website_id' => 2, 'is_active' => true],
                 ], 200);
             }
             if (str_contains($url, '/V1/products/attributes/meta_description')) {
-                return Http::response(['attribute_code' => 'meta_description', 'scope' => 'store'], 200);
+                return Http::response(['attribute_code' => 'meta_description', 'scope' => 'global'], 200);
             }
             if (str_contains($url, '/V1/products/BK107WS')) {
                 return Http::response($storeState, 200);
@@ -670,6 +670,7 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
             ->assertJsonPath('result.structuredContent.safety_posture.proposal_workflow_enabled', true);
 
         // 2. Proposer sees 13 tools and successfully creates proposal WITHOUT write token or writes_enabled=true.
+        //    When meta_description is global across multi-storefront Magento, propose() warns + sets safe_for_store_view_write=false while verifyForWrite() remains fail-closed.
         $proposerToken = $this->issueToken($this->proposer, $this->transpart);
         $propTools = $this->withToken($proposerToken)
             ->postJson('/mcp/transpart', ['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list'])
@@ -686,7 +687,27 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
         ]);
         $proposeResp->assertJsonPath('result.structuredContent.created', true)
             ->assertJsonPath('result.structuredContent.status', McpContentProposal::STATUS_PENDING_APPROVAL)
-            ->assertJsonPath('result.structuredContent.attribute_scope_snapshot.attribute_scopes.meta_description', 'store');
+            ->assertJsonPath('result.structuredContent.attribute_scope_snapshot.attribute_scopes.meta_description', 'global')
+            ->assertJsonPath('result.structuredContent.attribute_scope_snapshot.safe_for_store_view_write', false);
+
+        $warningRules = collect($proposeResp->json('result.structuredContent.validation.warnings'))->pluck('rule')->all();
+        $this->assertContains('attribute_scope.global_cross_storefront_impact', $warningRules);
+
+        // Confirm verifyForWrite() still throws fail-closed for global attribute on multi-storefront Magento.
+        $scopeBlocked = false;
+        try {
+            $this->switchWebUser($this->proposer);
+            (new \App\Services\Connectors\Magento\MagentoAttributeScopeVerifier())->verifyForWrite(
+                $this->transpart,
+                $this->transpartIntegration,
+                'transparts',
+                ['meta_description'],
+                ['transparts'],
+            );
+        } catch (MagentoPolicyViolationException) {
+            $scopeBlocked = true;
+        }
+        $this->assertTrue($scopeBlocked);
 
         $uuid = (string) $proposeResp->json('result.structuredContent.proposal_uuid');
         $proposal = McpContentProposal::where('uuid', $uuid)->firstOrFail();

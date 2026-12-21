@@ -94,7 +94,7 @@
         @endif
 
         @if (! empty($scopeSnapshot['attribute_scopes']))
-            <div class="text-xs text-gray-600 dark:text-gray-300 border-t border-gray-100 dark:border-gray-800 pt-2">
+            <div class="text-xs text-gray-600 dark:text-gray-300 border-t border-gray-100 dark:border-gray-800 pt-2 space-y-2">
                 <div>
                     <strong>Storefront Isolation Snapshot:</strong>
                     Target store <code>{{ $scopeSnapshot['store_code'] ?? $proposal->store_code }}</code>
@@ -104,9 +104,14 @@
                         <span class="inline-block rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">{{ $attrCode }}={{ $attrScope }}</span>
                     @endforeach
                     @if (! empty($scopeSnapshot['sibling_store_views']))
-                        &middot; Sibling storefronts verified untouched: {{ implode(', ', (array) $scopeSnapshot['sibling_store_views']) }}
+                        &middot; Sibling storefronts: {{ implode(', ', (array) $scopeSnapshot['sibling_store_views']) }}
                     @endif
                 </div>
+                @if (array_key_exists('safe_for_store_view_write', $scopeSnapshot) && ! $scopeSnapshot['safe_for_store_view_write'])
+                    <div class="rounded-md bg-amber-50 p-2.5 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                        <strong>Storefront Scope Guard Active:</strong> Live publication is currently blocked by Forge because one or more target attributes do not have Store View EAV scope on this multi-storefront Magento instance.
+                    </div>
+                @endif
             </div>
         @endif
 
