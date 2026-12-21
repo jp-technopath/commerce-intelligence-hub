@@ -183,6 +183,7 @@ class McpCatalogRuleValidator
             ],
             'policy' => [
                 'read_only_mode' => true,
+                'proposals_enabled' => false,
                 'writes_enabled' => false,
                 'internal_staff_only' => false,
                 'allowed_user_ids' => [],
@@ -717,6 +718,12 @@ class McpCatalogRuleValidator
     private function normalizePolicy(array $policy): array
     {
         $writesEnabled = (bool) ($policy['writes_enabled'] ?? false);
+        $proposalsEnabled = array_key_exists('proposals_enabled', $policy)
+            ? (bool) $policy['proposals_enabled']
+            : $writesEnabled;
+        if ($writesEnabled) {
+            $proposalsEnabled = true;
+        }
         if (array_key_exists('read_only_mode', $policy) && $policy['read_only_mode'] === false && ! $writesEnabled) {
             throw new InvalidArgumentException('Phase 2 strictly requires read_only_mode=true when writes_enabled is false.');
         }
@@ -727,7 +734,7 @@ class McpCatalogRuleValidator
         $defaultTtl = max(1, (int) config('mcp.proposals.default_ttl_hours', 72));
         $maxTtl = max($defaultTtl, (int) config('mcp.proposals.max_ttl_hours', 168));
 
-        $allowedTools = $writesEnabled ? self::ALL_KNOWN_TOOLS : self::READ_TOOLS;
+        $allowedTools = ($proposalsEnabled || $writesEnabled) ? self::ALL_KNOWN_TOOLS : self::READ_TOOLS;
         if (isset($policy['allowed_tools'])) {
             $requestedTools = $this->stringList($policy['allowed_tools']);
             $unknown = array_values(array_diff($requestedTools, self::ALL_KNOWN_TOOLS));
@@ -777,6 +784,7 @@ class McpCatalogRuleValidator
 
         return [
             'read_only_mode' => ! $writesEnabled,
+            'proposals_enabled' => $proposalsEnabled,
             'writes_enabled' => $writesEnabled,
             'internal_staff_only' => (bool) ($policy['internal_staff_only'] ?? false),
             'allowed_user_ids' => $allowedUserIds,

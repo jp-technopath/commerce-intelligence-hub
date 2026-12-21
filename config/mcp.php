@@ -31,6 +31,9 @@ return [
     // Hard server-side read-only floor during Phase 2; Phase 3 controlled writes stay disabled by default.
     'read_only_mode' => ! (bool) env('MCP_WRITES_ENABLED', false),
 
+    // Phase 3 global proposal switch: allows drafting/reviewing/approving proposals while Magento writes remain disabled.
+    'proposals_enabled' => (bool) env('MCP_PROPOSALS_ENABLED', true),
+
     // Phase 3 global write kill switch (MUST remain false unless explicitly authorized).
     'writes_enabled' => (bool) env('MCP_WRITES_ENABLED', false),
 

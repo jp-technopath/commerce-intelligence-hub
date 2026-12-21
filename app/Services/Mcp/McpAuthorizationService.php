@@ -320,6 +320,41 @@ class McpAuthorizationService
     }
 
     /**
+     * Customer-level Phase 3 proposal control (allows creating, reviewing, and approving proposals while writes stay disabled).
+     */
+    public function setClientMcpProposalAccess(
+        Client $client,
+        bool $enabled,
+        ?User $actor = null,
+        ?string $reason = null,
+    ): void {
+        DB::transaction(function () use ($client, $enabled, $reason): void {
+            if (Schema::hasColumn('clients', 'mcp_proposals_enabled')) {
+                $client->mcp_proposals_enabled = $enabled;
+                $client->mcp_proposals_disabled_reason = $enabled ? null : ($reason ?: 'Proposals disabled by operator');
+                $client->mcp_proposals_disabled_at = $enabled ? null : now();
+                $client->save();
+            }
+        });
+
+        if (Schema::hasTable('mcp_audit_logs')) {
+            McpAuditLog::create([
+                'correlation_id' => (string) Str::uuid(),
+                'client_id' => $client->id,
+                'user_id' => $actor?->id,
+                'event_type' => $enabled ? 'mcp_client_proposals_enabled' : 'mcp_client_proposals_disabled',
+                'status' => 'success',
+                'http_status' => 200,
+                'redacted_params_json' => [
+                    'mcp_proposals_enabled' => $enabled,
+                    'reason' => $reason,
+                ],
+                'ip_address' => request()?->ip(),
+            ]);
+        }
+    }
+
+    /**
      * Customer-level Phase 3 write kill switch (independent of read-only MCP access).
      */
     public function setClientMcpWriteAccess(

@@ -251,7 +251,7 @@ class ViewMcpContentProposal extends ViewRecord
                     $client = $proposal->client ?? Client::query()->find($proposal->client_id);
 
                     return $client instanceof Client
-                        && $client->isMcpWritesEnabled()
+                        && $client->isMcpProposalsEnabled()
                         && app(McpAuthorizationService::class)->userHasMcpPermission($user, $client, 'mcp.content_propose');
                 })
                 ->action(function (array $data): mixed {

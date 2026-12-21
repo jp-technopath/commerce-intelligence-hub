@@ -314,7 +314,7 @@ class McpLaravelCloudReadinessTest extends TestCase
             'updated_at' => now(),
         ]);
 
-        $this->artisan('migrate:rollback', ['--step' => 10, '--no-interaction' => true])
+        $this->artisan('migrate:rollback', ['--step' => 11, '--no-interaction' => true])
             ->assertSuccessful();
 
         foreach ([
@@ -331,7 +331,7 @@ class McpLaravelCloudReadinessTest extends TestCase
             $this->assertFalse(Schema::hasTable($table), "Expected {$table} to be dropped on rollback.");
         }
 
-        foreach (['slug', 'mcp_enabled', 'mcp_pilot_approved', 'mcp_writes_enabled', 'mcp_disabled_at', 'mcp_disabled_reason'] as $col) {
+        foreach (['slug', 'mcp_enabled', 'mcp_pilot_approved', 'mcp_proposals_enabled', 'mcp_writes_enabled', 'mcp_disabled_at', 'mcp_disabled_reason'] as $col) {
             $this->assertFalse(Schema::hasColumn('clients', $col), "Expected clients.{$col} to be dropped on rollback.");
         }
 
@@ -344,7 +344,7 @@ class McpLaravelCloudReadinessTest extends TestCase
         $this->artisan('migrate', ['--no-interaction' => true])
             ->assertSuccessful();
 
-        foreach (['slug', 'mcp_enabled', 'mcp_pilot_approved', 'mcp_writes_enabled', 'mcp_disabled_at', 'mcp_disabled_reason'] as $col) {
+        foreach (['slug', 'mcp_enabled', 'mcp_pilot_approved', 'mcp_proposals_enabled', 'mcp_writes_enabled', 'mcp_disabled_at', 'mcp_disabled_reason'] as $col) {
             $this->assertTrue(Schema::hasColumn('clients', $col));
         }
         $this->assertTrue(Schema::hasTable('mcp_content_proposals'));

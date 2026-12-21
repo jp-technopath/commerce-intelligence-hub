@@ -279,9 +279,14 @@ class ClientResource extends Resource
                                         ->helperText('Defaults to disabled (fail-closed).')
                                         ->default(false),
 
+                                    Forms\Components\Toggle::make('mcp_proposals_enabled')
+                                        ->label('Enable Phase 3 Product Content Proposals (Review/Approve Only)')
+                                        ->helperText('Allows authorized proposers and reviewers to draft, validate, approve, and reject content proposals using read-only catalog access while Magento write publication remains disabled.')
+                                        ->default(false),
+
                                     Forms\Components\Toggle::make('mcp_writes_enabled')
-                                        ->label('Enable Phase 3 Product Content Proposals & Writes')
-                                        ->helperText('Requires global MCP_WRITES_ENABLED=true, dedicated write token, and explicit per-user opt-in role.')
+                                        ->label('Enable Phase 3 Magento Content Publication (Live Writes)')
+                                        ->helperText('Requires global MCP_WRITES_ENABLED=true, dedicated write token, and explicit mcp_content_publisher role.')
                                         ->default(false),
 
                                     Forms\Components\TextInput::make('slug')
@@ -385,9 +390,13 @@ class ClientResource extends Resource
                                             $toolsCount = count((array) ($ctx['policy']['allowed_tools'] ?? []));
                                             $draftText = $latestDraft ? ('v' . (int) $latestDraft->version . ' pending review') : 'None';
 
-                                            $writeModeLabel = $record->isMcpWritesEnabled() && ! empty($ctx['policy']['writes_enabled'])
-                                                ? 'Content Proposals Enabled (Human Approval Required)'
-                                                : 'Read-Only Mode (Writes Disabled)';
+                                            if ($record->isMcpWritesEnabled() && ! empty($ctx['policy']['writes_enabled'])) {
+                                                $writeModeLabel = 'Live Publication Enabled (Human Approval Required)';
+                                            } elseif ($record->isMcpProposalsEnabled() && (! empty($ctx['policy']['proposals_enabled']) || ! empty($ctx['policy']['writes_enabled']))) {
+                                                $writeModeLabel = 'Proposal & Approval Mode Only (Magento Publication Disabled)';
+                                            } else {
+                                                $writeModeLabel = 'Read-Only Mode (Proposals & Writes Disabled)';
+                                            }
 
                                             $html = '<div class="text-sm space-y-1">';
                                             $html .= '<div><strong>Active Version:</strong> ' . $versionLabel . ' &middot; <strong>Pending Draft:</strong> ' . e($draftText) . '</div>';

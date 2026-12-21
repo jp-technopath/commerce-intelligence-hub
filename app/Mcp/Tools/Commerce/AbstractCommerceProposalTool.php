@@ -34,11 +34,7 @@ abstract class AbstractCommerceProposalTool extends Tool
             return false;
         }
 
-        if (! (bool) config('mcp.enabled', true) || ! (bool) config('mcp.writes_enabled', false)) {
-            return false;
-        }
-
-        if (! $client->isMcpWritesEnabled()) {
+        if (! (bool) config('mcp.enabled', true) || ! $client->isMcpProposalsEnabled()) {
             return false;
         }
 
@@ -69,12 +65,12 @@ abstract class AbstractCommerceProposalTool extends Tool
 
         ClientScopeContext::assertAuthorizedForClient($client, $user);
 
-        if (! (bool) config('mcp.enabled', true) || ! (bool) config('mcp.writes_enabled', false)) {
-            throw new AuthorizationException('Phase 3 content proposals and writes are globally disabled.');
+        if (! (bool) config('mcp.enabled', true) || ! $client->isMcpEnabled()) {
+            throw new AuthorizationException('MCP access is currently disabled for this customer.');
         }
 
-        if (! $client->isMcpWritesEnabled()) {
-            throw new AuthorizationException('MCP content proposals and writes are disabled for this customer.');
+        if (! $client->isMcpProposalsEnabled()) {
+            throw new AuthorizationException('MCP content proposals are disabled for this customer.');
         }
 
         if (! $this->userHasAnyRequiredPermission($user, $client)) {

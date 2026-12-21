@@ -29,6 +29,9 @@ class Client extends Model
         'status',
         'mcp_enabled',
         'mcp_pilot_approved',
+        'mcp_proposals_enabled',
+        'mcp_proposals_disabled_at',
+        'mcp_proposals_disabled_reason',
         'mcp_writes_enabled',
         'mcp_writes_disabled_at',
         'mcp_writes_disabled_reason',
@@ -48,6 +51,8 @@ class Client extends Model
         'monthly_allocated_hours' => 'integer',
         'mcp_enabled' => 'boolean',
         'mcp_pilot_approved' => 'boolean',
+        'mcp_proposals_enabled' => 'boolean',
+        'mcp_proposals_disabled_at' => 'datetime',
         'mcp_writes_enabled' => 'boolean',
         'mcp_writes_disabled_at' => 'datetime',
         'mcp_disabled_at' => 'datetime',
@@ -124,6 +129,19 @@ class Client extends Model
         }
 
         return true;
+    }
+
+    public function isMcpProposalsEnabled(): bool
+    {
+        if (! $this->isMcpEnabled()) {
+            return false;
+        }
+
+        if ((bool) config('mcp.proposals_enabled', true) && (bool) ($this->mcp_proposals_enabled ?? false)) {
+            return true;
+        }
+
+        return $this->isMcpWritesEnabled();
     }
 
     public function isMcpWritesEnabled(): bool
@@ -409,7 +427,7 @@ class Client extends Model
                 $client->reattributeMeetingsToLead();
             }
 
-            if ($client->wasChanged('mcp_enabled') || $client->wasChanged('mcp_pilot_approved') || $client->wasChanged('mcp_writes_enabled') || $client->wasChanged('mcp_disabled_reason')) {
+            if ($client->wasChanged('mcp_enabled') || $client->wasChanged('mcp_pilot_approved') || $client->wasChanged('mcp_proposals_enabled') || $client->wasChanged('mcp_writes_enabled') || $client->wasChanged('mcp_disabled_reason')) {
                 app(\App\Services\Mcp\McpScopeRegistrar::class)->sync();
 
                 if (Schema::hasTable('client_configuration_audits')) {
@@ -419,16 +437,18 @@ class Client extends Model
                         actorUserId: auth()->id(),
                         configScope: 'client.mcp_access',
                         version: 1,
-                        changedKeys: array_values(array_intersect(array_keys($client->getChanges()), ['mcp_enabled', 'mcp_pilot_approved', 'mcp_writes_enabled', 'mcp_writes_disabled_at', 'mcp_writes_disabled_reason', 'mcp_disabled_at', 'mcp_disabled_reason'])),
+                        changedKeys: array_values(array_intersect(array_keys($client->getChanges()), ['mcp_enabled', 'mcp_pilot_approved', 'mcp_proposals_enabled', 'mcp_proposals_disabled_at', 'mcp_proposals_disabled_reason', 'mcp_writes_enabled', 'mcp_writes_disabled_at', 'mcp_writes_disabled_reason', 'mcp_disabled_at', 'mcp_disabled_reason'])),
                         before: [
                             'mcp_enabled' => (bool) $client->getOriginal('mcp_enabled'),
                             'mcp_pilot_approved' => (bool) $client->getOriginal('mcp_pilot_approved'),
+                            'mcp_proposals_enabled' => (bool) $client->getOriginal('mcp_proposals_enabled'),
                             'mcp_writes_enabled' => (bool) $client->getOriginal('mcp_writes_enabled'),
                             'mcp_disabled_reason' => $client->getOriginal('mcp_disabled_reason'),
                         ],
                         after: [
                             'mcp_enabled' => (bool) $client->mcp_enabled,
                             'mcp_pilot_approved' => (bool) $client->mcp_pilot_approved,
+                            'mcp_proposals_enabled' => (bool) $client->mcp_proposals_enabled,
                             'mcp_writes_enabled' => (bool) $client->mcp_writes_enabled,
                             'mcp_disabled_reason' => $client->mcp_disabled_reason,
                         ],

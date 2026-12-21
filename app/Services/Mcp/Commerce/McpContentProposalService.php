@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Services\ApprovalService;
 use App\Services\Connectors\Magento\Exceptions\MagentoCredentialPolicyException;
 use App\Services\Connectors\Magento\Exceptions\MagentoPolicyViolationException;
+use App\Services\Connectors\Magento\MagentoAttributeScopeVerifier;
 use App\Services\Mcp\Commerce\Magento\MagentoCatalogReadService;
 use App\Services\Mcp\Commerce\Magento\MagentoProductContentWriteExecutor;
 use App\Services\Mcp\McpAuthorizationService;
@@ -152,6 +153,18 @@ class McpContentProposalService
         $expiresAt = now()->addHours($ttlHours);
         $cleanRationale = $rationale !== null ? mb_substr(trim((string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', $rationale)), 0, 2000) : null;
 
+        // Verify attribute & storefront scope read-only using MODE_MCP_READ before persisting/returning proposal.
+        $attributeScopeSnapshot = ClientScopeContext::forClient(
+            $client,
+            fn (): array => (new MagentoAttributeScopeVerifier())->verifyForWrite(
+                $client,
+                $integration,
+                $effectiveStore,
+                $validation['changed_fields'],
+                array_values(array_map('strval', (array) ($policy['writable_store_views'] ?? []))),
+            ),
+        );
+
         if ($dryRun) {
             return [
                 'created' => false,
@@ -167,6 +180,7 @@ class McpContentProposalService
                 'baseline_fingerprint' => $baselineFingerprint,
                 'before_and_after' => $this->buildDiffSummary($beforeFields, $validation['sanitized_proposed_values']),
                 'validation' => $validation,
+                'attribute_scope_snapshot' => $attributeScopeSnapshot,
                 'expires_at' => $expiresAt->toIso8601String(),
             ];
         }
@@ -180,6 +194,7 @@ class McpContentProposalService
             $effectiveStore,
             $ctx,
             $validation,
+            $attributeScopeSnapshot,
             $beforeFields,
             $baselineFingerprint,
             $cleanRationale,
@@ -205,6 +220,7 @@ class McpContentProposalService
                 'proposed_values_json' => $validation['sanitized_proposed_values'],
                 'baseline_fingerprint' => $baselineFingerprint,
                 'validation_result_json' => $validation,
+                'attribute_scope_snapshot_json' => $attributeScopeSnapshot,
                 'rationale' => $cleanRationale,
                 'idempotency_key' => $cleanIdempotency,
                 'proposed_by_user_id' => $proposer->id,
@@ -298,6 +314,7 @@ class McpContentProposalService
     public function approve(McpContentProposal $proposal, User $approver, ?string $notes = null): McpContentProposal
     {
         $client = $proposal->client ?? Client::query()->findOrFail($proposal->client_id);
+        $this->assertProposalGovernanceGates($client);
 
         if ($proposal->status !== McpContentProposal::STATUS_PENDING_APPROVAL) {
             throw new AuthorizationException("Only pending proposals can be approved (current status: {$proposal->status}).");
@@ -362,6 +379,7 @@ class McpContentProposalService
     public function reject(McpContentProposal $proposal, User $reviewer, string $notes): McpContentProposal
     {
         $client = $proposal->client ?? Client::query()->findOrFail($proposal->client_id);
+        $this->assertProposalGovernanceGates($client);
 
         if (! $this->authorization->userHasMcpPermission($reviewer, $client, 'mcp.content_approve')) {
             throw new AuthorizationException('User lacks mcp.content_approve permission to reject proposals.');
@@ -723,6 +741,7 @@ class McpContentProposalService
             'changed_fields' => $changedFields,
             'before_and_after' => $this->buildDiffSummary($before, $proposed),
             'validation' => $proposal->validation_result_json,
+            'attribute_scope_snapshot' => $proposal->attribute_scope_snapshot_json,
             'configuration_version' => $proposal->configuration_version,
             'config_hash' => $proposal->config_hash,
             'customer_intelligence_fingerprint' => $proposal->customer_intelligence_fingerprint,
@@ -734,20 +753,25 @@ class McpContentProposalService
         ];
     }
 
-    private function assertProposalCreateGates(Client $client, User $user): void
+    private function assertProposalGovernanceGates(Client $client): void
     {
         if (! (bool) config('mcp.enabled', true) || ! $client->isMcpEnabled()) {
             throw new AuthorizationException('MCP access is currently disabled for this customer.');
         }
 
-        if (! (bool) config('mcp.writes_enabled', false) || ! $client->isMcpWritesEnabled()) {
-            throw new AuthorizationException('MCP content proposals and writes are currently disabled.');
+        if (! $client->isMcpProposalsEnabled()) {
+            throw new AuthorizationException('MCP content proposals are currently disabled.');
         }
 
         $ctx = $this->contextService->resolveForClient($client);
-        if (empty($ctx['policy']['writes_enabled'])) {
-            throw new AuthorizationException('Customer operational policy has writes_enabled disabled.');
+        if (empty($ctx['policy']['proposals_enabled']) && empty($ctx['policy']['writes_enabled'])) {
+            throw new AuthorizationException('Customer operational policy has proposals_enabled disabled.');
         }
+    }
+
+    private function assertProposalCreateGates(Client $client, User $user): void
+    {
+        $this->assertProposalGovernanceGates($client);
 
         if (! $this->authorization->userHasMcpPermission($user, $client, 'mcp.content_propose')) {
             throw new AuthorizationException('User lacks explicit mcp.content_propose permission for this customer.');

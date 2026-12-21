@@ -109,14 +109,18 @@ class MagentoPlatformRuleProvider implements PlatformRuleProviderInterface
 
         $writesEnabled = (bool) config('mcp.writes_enabled', false)
             && (bool) ($rawPolicy['writes_enabled'] ?? false);
+        $proposalsEnabled = $writesEnabled || (
+            (bool) config('mcp.proposals_enabled', true)
+            && (bool) ($rawPolicy['proposals_enabled'] ?? false)
+        );
 
         $readTools = McpCatalogRuleValidator::READ_TOOLS;
         $knownTools = McpCatalogRuleValidator::ALL_KNOWN_TOOLS;
 
-        $allowedTools = $writesEnabled ? $knownTools : $readTools;
+        $allowedTools = $proposalsEnabled ? $knownTools : $readTools;
         if (isset($rawPolicy['allowed_tools']) && is_array($rawPolicy['allowed_tools'])) {
             $allowedTools = array_values(array_intersect($rawPolicy['allowed_tools'], $knownTools));
-            if (! $writesEnabled) {
+            if (! $proposalsEnabled) {
                 $allowedTools = array_values(array_intersect($allowedTools, $readTools));
             }
         }
@@ -164,6 +168,7 @@ class MagentoPlatformRuleProvider implements PlatformRuleProviderInterface
 
         return [
             'read_only_mode' => ! $writesEnabled,
+            'proposals_enabled' => $proposalsEnabled,
             'writes_enabled' => $writesEnabled,
             'internal_staff_only' => (bool) ($rawPolicy['internal_staff_only'] ?? false),
             'allowed_user_ids' => $allowedUserIds,

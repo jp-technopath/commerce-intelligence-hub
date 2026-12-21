@@ -14,6 +14,8 @@
     $warnings = (array) ($validation['warnings'] ?? []);
     $techCheck = is_array($validation['technical_fact_check'] ?? null) ? $validation['technical_fact_check'] : [];
     $pbDetected = (array) ($validation['pagebuilder_detected_fields'] ?? []);
+    $scopeSnapshot = is_array($proposal->attribute_scope_snapshot_json) ? $proposal->attribute_scope_snapshot_json : [];
+    $clientWritesActive = $proposal->client?->isMcpWritesEnabled() ?? false;
 
     $fieldLabels = [
         'name' => 'Product Name',
@@ -82,6 +84,29 @@
         @if ($pbDetected !== [])
             <div class="rounded-md bg-red-50 p-3 text-red-800 dark:bg-red-950/40 dark:text-red-200">
                 <strong>PageBuilder Protection Active:</strong> Magento PageBuilder or CMS directives were detected on: {{ implode(', ', $pbDetected) }}.
+            </div>
+        @endif
+
+        @if ($proposal->status === \App\Models\McpContentProposal::STATUS_APPROVED && ! $clientWritesActive)
+            <div class="rounded-md bg-blue-50 p-3 text-blue-800 dark:bg-blue-950/40 dark:text-blue-200">
+                <strong>Proposal Approved — Magento Publication Disabled:</strong> This proposal is approved and locked, and will remain safely queued in Forge until Magento write publication is explicitly enabled.
+            </div>
+        @endif
+
+        @if (! empty($scopeSnapshot['attribute_scopes']))
+            <div class="text-xs text-gray-600 dark:text-gray-300 border-t border-gray-100 dark:border-gray-800 pt-2">
+                <div>
+                    <strong>Storefront Isolation Snapshot:</strong>
+                    Target store <code>{{ $scopeSnapshot['store_code'] ?? $proposal->store_code }}</code>
+                    &middot;
+                    Attribute scope(s):
+                    @foreach ((array) ($scopeSnapshot['attribute_scopes'] ?? []) as $attrCode => $attrScope)
+                        <span class="inline-block rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">{{ $attrCode }}={{ $attrScope }}</span>
+                    @endforeach
+                    @if (! empty($scopeSnapshot['sibling_store_views']))
+                        &middot; Sibling storefronts verified untouched: {{ implode(', ', (array) $scopeSnapshot['sibling_store_views']) }}
+                    @endif
+                </div>
             </div>
         @endif
 

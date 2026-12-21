@@ -12,8 +12,10 @@ class McpClientAccessCommand extends Command
                             {client : The client ID or slug}
                             {--enable : Enable MCP access for this client}
                             {--disable : Disable MCP access for this client}
-                            {--enable-writes : Enable controlled Phase 3 MCP content proposals/writes for this client}
-                            {--disable-writes : Immediately disable Phase 3 MCP content proposals/writes for this client}
+                            {--enable-proposals : Enable Phase 3 MCP content proposals (without enabling Magento writes)}
+                            {--disable-proposals : Immediately disable Phase 3 MCP content proposals}
+                            {--enable-writes : Enable controlled Phase 3 MCP content writes for this client}
+                            {--disable-writes : Immediately disable Phase 3 MCP content writes for this client}
                             {--approve-pilot : Approve this customer for the controlled external MCP pilot}
                             {--revoke-pilot : Revoke controlled external MCP pilot approval}
                             {--revoke-tokens : Immediately revoke all active OAuth tokens bound to this client}
@@ -26,6 +28,8 @@ class McpClientAccessCommand extends Command
         $identifier = (string) $this->argument('client');
         $enable = (bool) $this->option('enable');
         $disable = (bool) $this->option('disable');
+        $enableProposals = (bool) $this->option('enable-proposals');
+        $disableProposals = (bool) $this->option('disable-proposals');
         $enableWrites = (bool) $this->option('enable-writes');
         $disableWrites = (bool) $this->option('disable-writes');
         $approvePilot = (bool) $this->option('approve-pilot');
@@ -37,14 +41,20 @@ class McpClientAccessCommand extends Command
             return self::FAILURE;
         }
 
+        if ($enableProposals && $disableProposals) {
+            $this->error('Specify at most one of --enable-proposals or --disable-proposals.');
+
+            return self::FAILURE;
+        }
+
         if ($enableWrites && $disableWrites) {
             $this->error('Specify at most one of --enable-writes or --disable-writes.');
 
             return self::FAILURE;
         }
 
-        if (! $enable && ! $disable && ! $enableWrites && ! $disableWrites) {
-            $this->error('Specify --enable, --disable, --enable-writes, or --disable-writes.');
+        if (! $enable && ! $disable && ! $enableProposals && ! $disableProposals && ! $enableWrites && ! $disableWrites) {
+            $this->error('Specify --enable, --disable, --enable-proposals, --disable-proposals, --enable-writes, or --disable-writes.');
 
             return self::FAILURE;
         }
@@ -101,6 +111,17 @@ class McpClientAccessCommand extends Command
             if ($revokeTokens) {
                 $this->info("Revoked {$revokedCount} active OAuth token(s).");
             }
+        }
+
+        if ($enableProposals || $disableProposals) {
+            $authorization->setClientMcpProposalAccess(
+                client: $client,
+                enabled: $enableProposals,
+                actor: null,
+                reason: $reason,
+            );
+
+            $this->info('MCP content proposals ' . ($enableProposals ? 'ENABLED' : 'DISABLED') . " for [{$client->name}] (slug: {$client->slug}). Global config mcp.proposals_enabled=" . (config('mcp.proposals_enabled', true) ? 'true' : 'false') . ', mcp.writes_enabled=' . (config('mcp.writes_enabled') ? 'true' : 'false') . '.');
         }
 
         if ($enableWrites || $disableWrites) {

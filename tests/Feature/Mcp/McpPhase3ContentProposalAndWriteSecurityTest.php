@@ -549,6 +549,253 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
         $this->assertSame(McpContentProposal::STATUS_STALE_BLOCKED, $stale->status);
     }
 
+    public function test_proposals_can_be_created_reviewed_approved_and_rejected_while_writes_are_disabled_and_without_write_token(): void
+    {
+        // Configure global & client proposal mode ON while Magento writes stay OFF, and remove write token entirely.
+        config([
+            'mcp.writes_enabled' => false,
+            'mcp.proposals_enabled' => true,
+        ]);
+
+        $this->transpart->update([
+            'mcp_writes_enabled' => false,
+            'mcp_proposals_enabled' => true,
+        ]);
+
+        $this->transpartIntegration->update([
+            'credentials_json' => [
+                'base_url' => 'https://transparts-magento.example.test',
+                'access_token' => 'TRANSPARTS-SYNC-SECRET',
+                'mcp_access_token' => 'TRANSPARTS-MCP-READ-SECRET',
+            ],
+        ]);
+
+        $validator = new McpCatalogRuleValidator();
+        $validated = $validator->validateConfiguration([
+            'knowledge' => ['catalog_summary' => 'Aftermarket transmission parts supplier.'],
+            'rules' => [
+                'seo_rules' => [
+                    'meta_title_max_length' => 120,
+                    'meta_description_max_length' => 500,
+                    'meta_description_recommended_min' => 70,
+                    'meta_description_recommended_max' => 160,
+                ],
+                'technical_fact_rules' => [
+                    'block_on_unverified_tokens' => true,
+                    'must_preserve_existing_technical_tokens' => false,
+                ],
+                'write_protection_rules' => [
+                    'locked_content_fields' => ['name'],
+                ],
+            ],
+            'policy' => [
+                'read_only_mode' => true,
+                'proposals_enabled' => true,
+                'writes_enabled' => false,
+                'internal_staff_only' => false,
+                'allowed_user_ids' => [$this->proposer->id, $this->approver->id, $this->readOnlyUser->id],
+                'allowed_store_views' => ['transparts'],
+                'writable_store_views' => ['transparts'],
+                'require_distinct_approver' => true,
+            ],
+        ], allowPolicyOverrides: true);
+
+        ClientMcpConfiguration::query()->forClient($this->transpart->id)->active()->update(['status' => ClientMcpConfiguration::STATUS_ARCHIVED]);
+        ClientMcpConfiguration::create([
+            'client_id' => $this->transpart->id,
+            'version' => ClientMcpConfiguration::nextVersionForClient($this->transpart->id),
+            'schema_version' => '1.1',
+            'status' => ClientMcpConfiguration::STATUS_ACTIVE,
+            'knowledge_json' => $validated['knowledge'],
+            'rules_json' => $validated['rules'],
+            'policy_json' => $validated['policy'],
+            'created_by' => $this->proposer->id,
+            'activated_by' => $this->proposer->id,
+            'activated_at' => now(),
+        ]);
+        \Illuminate\Support\Facades\Cache::forget("mcp_ctx:v1:c{$this->transpart->id}");
+
+        $putCalled = false;
+        $storeState = [
+            'id' => 107,
+            'sku' => 'BK107WS',
+            'name' => 'BK107WS Bearing Kit',
+            'type_id' => 'simple',
+            'attribute_set_id' => 4,
+            'price' => 89.50,
+            'status' => 1,
+            'visibility' => 4,
+            'updated_at' => '2026-12-21 15:00:00',
+            'custom_attributes' => [
+                ['attribute_code' => 'short_description', 'value' => 'BK107WS manual transmission bearing kit with synchro rings'],
+                ['attribute_code' => 'meta_description', 'value' => ''],
+            ],
+        ];
+
+        Http::fake(function (HttpClientRequest $req) use (&$storeState, &$putCalled) {
+            $url = $req->url();
+            if ($req->method() === 'PUT') {
+                $putCalled = true;
+
+                return Http::response([], 500);
+            }
+            if (str_contains($url, '/V1/store/storeViews')) {
+                return Http::response([
+                    ['id' => 1, 'code' => 'transparts', 'website_id' => 1, 'is_active' => true],
+                    ['id' => 2, 'code' => 'sibling_store', 'website_id' => 2, 'is_active' => true],
+                ], 200);
+            }
+            if (str_contains($url, '/V1/products/attributes/meta_description')) {
+                return Http::response(['attribute_code' => 'meta_description', 'scope' => 'store'], 200);
+            }
+            if (str_contains($url, '/V1/products/BK107WS')) {
+                return Http::response($storeState, 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        // 1. Read-only user (Noor equivalent) sees only 11 tools and is denied proposal creation & write governance.
+        $readOnlyToken = $this->issueToken($this->readOnlyUser, $this->transpart);
+        $roTools = $this->withToken($readOnlyToken)
+            ->postJson('/mcp/transpart', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list'])
+            ->assertStatus(200);
+        $roNames = collect($roTools->json('result.tools'))->pluck('name')->all();
+        $this->assertCount(11, $roNames);
+        $this->assertNotContains('propose_product_content_update', $roNames);
+
+        $roCtx = $this->callMcp($readOnlyToken, 'transpart', 'get_customer_context_and_rules', []);
+        $roCtx->assertJsonPath('result.structuredContent.safety_posture.read_only_mode', true)
+            ->assertJsonPath('result.structuredContent.safety_posture.write_operations_enabled', false)
+            ->assertJsonPath('result.structuredContent.safety_posture.proposal_workflow_enabled', true);
+
+        // 2. Proposer sees 13 tools and successfully creates proposal WITHOUT write token or writes_enabled=true.
+        $proposerToken = $this->issueToken($this->proposer, $this->transpart);
+        $propTools = $this->withToken($proposerToken)
+            ->postJson('/mcp/transpart', ['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list'])
+            ->assertStatus(200);
+        $this->assertCount(13, collect($propTools->json('result.tools'))->pluck('name')->all());
+
+        $proposeResp = $this->callMcp($proposerToken, 'transpart', 'propose_product_content_update', [
+            'sku' => 'BK107WS',
+            'store_code' => 'transparts',
+            'proposed_fields' => [
+                'meta_description' => 'Shop BK107WS Bearing Kit: manual transmission bearing kit with synchro rings at Transparts Warehouse.',
+            ],
+            'rationale' => 'Populate SEO meta_description grounded strictly in verified product facts.',
+        ]);
+        $proposeResp->assertJsonPath('result.structuredContent.created', true)
+            ->assertJsonPath('result.structuredContent.status', McpContentProposal::STATUS_PENDING_APPROVAL)
+            ->assertJsonPath('result.structuredContent.attribute_scope_snapshot.attribute_scopes.meta_description', 'store');
+
+        $uuid = (string) $proposeResp->json('result.structuredContent.proposal_uuid');
+        $proposal = McpContentProposal::where('uuid', $uuid)->firstOrFail();
+
+        // Read back via get_content_proposals tool.
+        $listProposals = $this->callMcp($proposerToken, 'transpart', 'get_content_proposals', ['sku' => 'BK107WS']);
+        $listProposals->assertJsonPath('result.structuredContent.count', 1);
+
+        // 3. Approver can approve in Forge while Magento publication is disabled, and Filament shows held banner & no Publish button.
+        $svc = app(McpContentProposalService::class);
+        $approved = $svc->approve($proposal, $this->approver, 'Content approved while writes remain disabled');
+        $this->assertSame(McpContentProposal::STATUS_APPROVED, $approved->status);
+
+        $this->switchWebUser($this->approver);
+        $this->get('/admin/mcp-content-proposals/' . $approved->uuid)
+            ->assertStatus(200)
+            ->assertSee('Magento Publication Disabled')
+            ->assertDontSee('Publish to Magento');
+
+        // 4. Attempting publish() fails closed and sends ZERO PUT requests to Magento.
+        $publishBlocked = false;
+        try {
+            $svc->publish($approved, $this->publisher);
+        } catch (\Illuminate\Auth\Access\AuthorizationException) {
+            $publishBlocked = true;
+        }
+        $this->assertTrue($publishBlocked);
+        $this->assertFalse($putCalled);
+
+        // 5. Approver can reject cleanly without writes enabled.
+        $rejected = $svc->reject($approved, $this->approver, 'Superseded by revised SEO wording');
+        $this->assertSame(McpContentProposal::STATUS_REJECTED, $rejected->status);
+        $this->assertFalse($putCalled);
+    }
+
+    public function test_mcp_pilot_proposal_command_inspects_and_proposes_cleanly_via_queue(): void
+    {
+        config([
+            'mcp.writes_enabled' => false,
+            'mcp.proposals_enabled' => true,
+        ]);
+
+        $this->transpart->update([
+            'mcp_writes_enabled' => false,
+            'mcp_proposals_enabled' => true,
+        ]);
+        $this->publishTranspartsConfig(requireDistinctApprover: false, selfApprovalIds: [$this->proposer->id]);
+
+        Http::fake([
+            'https://transparts-magento.example.test/rest/all/V1/store/storeViews' => Http::response([
+                ['id' => 1, 'code' => 'default', 'name' => 'Default Store View', 'website_id' => 1, 'store_group_id' => 1, 'is_active' => true],
+            ], 200),
+            'https://transparts-magento.example.test/rest/all/V1/products/attributes/*' => Http::response([
+                'attribute_code' => 'meta_description',
+                'scope' => 'store',
+                'is_global' => 0,
+                'frontend_input' => 'textarea',
+            ], 200),
+            'https://transparts-magento.example.test/rest/*/V1/products/TP-4001' => Http::response([
+                'id' => 401,
+                'sku' => 'TP-4001',
+                'name' => '4L60E Master Rebuild Kit TP-4001',
+                'type_id' => 'simple',
+                'attribute_set_id' => 4,
+                'price' => 199.99,
+                'status' => 1,
+                'visibility' => 4,
+                'updated_at' => '2026-12-21 12:00:00',
+                'custom_attributes' => [
+                    ['attribute_code' => 'short_description', 'value' => 'OEM rebuild kit for 4L60E'],
+                    ['attribute_code' => 'meta_description', 'value' => ''],
+                ],
+            ], 200),
+        ]);
+
+        $inspectCode = \Illuminate\Support\Facades\Artisan::call('mcp:pilot-proposal', [
+            'client' => 'transpart',
+            '--sku' => 'TP-4001',
+            '--store' => 'default',
+            '--inspect' => true,
+            '--json' => true,
+        ]);
+        $inspectOut = \Illuminate\Support\Facades\Artisan::output();
+        $inspectJson = json_decode($inspectOut, true);
+        $this->assertSame(0, $inspectCode, $inspectOut);
+        $this->assertSame('success', $inspectJson['audit_status'] ?? null, $inspectOut);
+
+        $proposeCode = \Illuminate\Support\Facades\Artisan::call('mcp:pilot-proposal', [
+            'client' => 'transpart',
+            '--sku' => 'TP-4001',
+            '--store' => 'default',
+            '--propose' => true,
+            '--proposer-id' => $this->proposer->id,
+            '--fields-json' => json_encode(['meta_description' => '4L60E Master Rebuild Kit TP-4001 OEM rebuild kit for 4L60E transmission service.']),
+            '--rationale' => 'CLI pilot proposal test',
+            '--idempotency-key' => 'cli-pilot-test-1',
+            '--json' => true,
+        ]);
+        $proposeOut = \Illuminate\Support\Facades\Artisan::output();
+        $this->assertSame(0, $proposeCode, $proposeOut);
+
+        $this->assertDatabaseHas('mcp_content_proposals', [
+            'client_id' => $this->transpart->id,
+            'sku' => 'TP-4001',
+            'store_code' => 'default',
+            'status' => McpContentProposal::STATUS_PENDING_APPROVAL,
+        ]);
+    }
+
     /**
      * @param  list<int>  $selfApprovalIds
      */

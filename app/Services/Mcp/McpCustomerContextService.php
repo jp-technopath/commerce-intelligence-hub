@@ -129,9 +129,11 @@ class McpCustomerContextService
         }
 
         if (in_array($toolName, McpCatalogRuleValidator::WRITE_PROPOSAL_TOOLS, true)) {
-            return (bool) config('mcp.writes_enabled', false)
-                && $client->isMcpWritesEnabled()
-                && (bool) ($ctx['policy']['writes_enabled'] ?? false);
+            return $client->isMcpProposalsEnabled()
+                && (
+                    (bool) ($ctx['policy']['proposals_enabled'] ?? false)
+                    || (bool) ($ctx['policy']['writes_enabled'] ?? false)
+                );
         }
 
         return true;
