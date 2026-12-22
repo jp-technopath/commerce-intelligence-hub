@@ -162,6 +162,7 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
         Http::fake([
             'https://transparts-magento.example.test/rest/all/V1/store/storeViews' => Http::response([['id' => 1, 'code' => 'default']], 200),
             'https://transparts-magento.example.test/rest/all/V1/products?*' => Http::response(['items' => [['sku' => 'TP-4001']]], 200),
+            'https://transparts-magento.example.test/rest/all/V1/products/attributes?*' => Http::response(['items' => []], 200),
             'https://transparts-magento.example.test/rest/all/V1/products/attribute-sets/sets/list?*' => Http::response(['items' => []], 200),
             'https://transparts-magento.example.test/rest/all/V1/categories?*' => Http::response(['id' => 2], 200),
             'https://transparts-magento.example.test/rest/all/V1/inventory/source-items?*' => Http::response([], 404),
@@ -170,9 +171,10 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
             'https://transparts-magento.example.test/rest/all/V1/customers/search?*' => Http::response(['message' => 'Denied'], 401),
         ]);
 
-        $this->artisan('mcp:verify-magento-credentials transpart --mode=write --json')
-            ->assertSuccessful()
-            ->expectsOutputToContain('"least_privilege_compliant": true');
+        $exitCode = \Illuminate\Support\Facades\Artisan::call('mcp:verify-magento-credentials transpart --mode=write --json');
+        $verifyOut = \Illuminate\Support\Facades\Artisan::output();
+        $this->assertSame(0, $exitCode, $verifyOut);
+        $this->assertStringContainsString('"least_privilege_compliant": true', $verifyOut);
 
         // Reusing read-only MCP token as write token is hard-blocked.
         $badIntegration = Integration::create([
@@ -916,6 +918,145 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
         $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $publishedRb->status);
         $this->assertSame($origRaw, $capturedPutValues[1]);
         $this->assertSame(McpContentProposal::STATUS_ROLLED_BACK, $published->fresh()->status);
+    }
+
+    public function test_operational_write_window_pins_single_proposal_and_rollback_flags_use_default_followup(): void
+    {
+        $this->transpart->update(['mcp_proposals_enabled' => true]);
+        $origHtml = "<p>Rebuild Kit. Please idenitfy what you have!</p>\r\n<p>&nbsp;</p>";
+        $storeState = [
+            'id' => 5,
+            'sku' => 'BK107WS',
+            'name' => 'BK107WS - GM Chevy Ford T5 5 Speed Transmission Rebuild Kit',
+            'type_id' => 'simple',
+            'attribute_set_id' => 4,
+            'price' => 171.67,
+            'status' => 1,
+            'visibility' => 4,
+            'updated_at' => '2026-12-07 17:18:47',
+            'custom_attributes' => [
+                ['attribute_code' => 'short_description', 'value' => $origHtml],
+                ['attribute_code' => 'meta_description', 'value' => 'Existing global meta description'],
+            ],
+        ];
+        $globalState = $storeState;
+        $siblingState = $storeState;
+
+        Http::fake(function (HttpClientRequest $req) use (&$storeState, &$globalState, &$siblingState) {
+            $url = $req->url();
+            if ($req->method() === 'GET' && str_contains($url, '/V1/store/storeViews')) {
+                return Http::response([
+                    ['id' => 1, 'code' => 'default', 'website_id' => 1, 'is_active' => true],
+                    ['id' => 2, 'code' => 'trans_es', 'website_id' => 2, 'is_active' => true],
+                ], 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/V1/products/attributes/')) {
+                return Http::response(['attribute_code' => 'short_description', 'scope' => 'store'], 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/default/V1/products/BK107WS')) {
+                return Http::response($storeState, 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/all/V1/products/BK107WS')) {
+                return Http::response($globalState, 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/trans_es/V1/products/BK107WS')) {
+                return Http::response($siblingState, 200);
+            }
+            if ($req->method() === 'PUT' && str_contains($url, '/rest/default/V1/products/BK107WS')) {
+                $body = $req->data();
+                $storeState['custom_attributes'][0]['value'] = (string) ($body['product']['custom_attributes'][0]['value'] ?? '');
+                $storeState['updated_at'] = '2026-12-22 19:40:00';
+
+                return Http::response($storeState, 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        $svc = app(McpContentProposalService::class);
+        $res1 = $svc->propose(
+            $this->transpart,
+            $this->proposer,
+            'BK107WS',
+            'default',
+            ['short_description' => str_replace('idenitfy', 'identify', $origHtml)],
+            'Allowed pinned proposal',
+        );
+        $proposal1 = $svc->approve(McpContentProposal::where('uuid', $res1['proposal_uuid'])->firstOrFail(), $this->approver);
+
+        $res2 = $svc->propose(
+            $this->transpart,
+            $this->proposer,
+            'BK107WS',
+            'default',
+            ['short_description' => '<p>Rebuild Kit. Please identify what you have! Second edit.</p>'],
+            'Non-pinned proposal must be blocked',
+        );
+        $proposal2 = $svc->approve(McpContentProposal::where('uuid', $res2['proposal_uuid'])->firstOrFail(), $this->approver);
+
+        // Turn static config('mcp.writes_enabled') OFF and enable operational write window pinned strictly to proposal1.
+        config(['mcp.writes_enabled' => false]);
+        $auth = app(McpAuthorizationService::class);
+        $auth->setGlobalMcpWriteWindow(
+            enabled: true,
+            allowedClient: $this->transpart,
+            allowedProposalUuid: $proposal1->uuid,
+            ttlMinutes: 10,
+            actor: $this->publisher,
+            reason: 'Unit test pinned write lease',
+        );
+
+        // Proposal 2 MUST be rejected because the write lease is pinned strictly to proposal1->uuid!
+        $blockedOther = false;
+        try {
+            $svc->publish($proposal2, $this->publisher);
+        } catch (\Illuminate\Auth\Access\AuthorizationException $e) {
+            $blockedOther = str_contains($e->getMessage(), $proposal1->uuid);
+        }
+        $this->assertTrue($blockedOther);
+
+        // Publishing pinned proposal1 via CLI --publish succeeds.
+        $pubCode = \Illuminate\Support\Facades\Artisan::call('mcp:pilot-proposal', [
+            'client' => 'transpart',
+            '--publish' => true,
+            '--proposal-uuid' => $proposal1->uuid,
+            '--publisher-id' => $this->publisher->id,
+            '--json' => true,
+        ]);
+        $pubOut = \Illuminate\Support\Facades\Artisan::output();
+        $this->assertSame(0, $pubCode, $pubOut);
+        $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $proposal1->fresh()->status);
+
+        // Disable operational write window again and confirm writes are immediately blocked.
+        $auth->setGlobalMcpWriteWindow(false, actor: $this->publisher, reason: 'Re-lock after test');
+        $this->assertFalse($auth->isGlobalWritesEnabled($this->transpart));
+
+        $reLocked = false;
+        try {
+            $svc->publish($proposal2->fresh(), $this->publisher);
+        } catch (\Illuminate\Auth\Access\AuthorizationException) {
+            $reLocked = true;
+        }
+        $this->assertTrue($reLocked);
+
+        // Prepare rollback via CLI --prepare-rollback while writes are OFF; stays pending_approval and flags Use Default Value followup.
+        $rbCode = \Illuminate\Support\Facades\Artisan::call('mcp:pilot-proposal', [
+            'client' => 'transpart',
+            '--prepare-rollback' => true,
+            '--proposal-uuid' => $proposal1->uuid,
+            '--proposer-id' => $this->proposer->id,
+            '--rationale' => 'Prepare rollback with Use Default Value accounting',
+            '--json' => true,
+        ]);
+        $rbOut = \Illuminate\Support\Facades\Artisan::output();
+        $this->assertSame(0, $rbCode, $rbOut);
+
+        $rbJson = json_decode($rbOut, true);
+        $rbProposal = McpContentProposal::where('uuid', $rbJson['rollback_proposal_uuid'] ?? '')->firstOrFail();
+        $this->assertSame(McpContentProposal::TYPE_ROLLBACK, $rbProposal->proposal_type);
+        $this->assertSame(McpContentProposal::STATUS_PENDING_APPROVAL, $rbProposal->status);
+        $this->assertSame(['short_description'], $rbProposal->validation_result_json['manual_use_default_restoration_fields'] ?? []);
+        $this->assertSame('rollback.magento_use_default_manual_followup', $rbProposal->validation_result_json['warnings'][0]['rule'] ?? null);
     }
 
     /**

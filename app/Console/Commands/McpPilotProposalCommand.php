@@ -25,7 +25,11 @@ class McpPilotProposalCommand extends Command
                             {--store=default : Target Magento store view code}
                             {--inspect : Read-only inspection of live product, store views, and attribute scopes}
                             {--propose : Create a validated McpContentProposal without executing any Magento write}
-                            {--proposer-id= : User ID of authorized proposer for --propose}
+                            {--publish : Publish a single approved proposal via McpContentProposalService::publish()}
+                            {--prepare-rollback : Prepare a pending_approval rollback proposal for a published proposal}
+                            {--proposal-uuid= : Target McpContentProposal UUID for --publish or --prepare-rollback}
+                            {--proposer-id= : User ID of authorized proposer for --propose or --prepare-rollback}
+                            {--publisher-id= : User ID of authorized publisher for --publish}
                             {--fields-json= : JSON object of proposed content fields for --propose}
                             {--rationale= : Proposal rationale for --propose}
                             {--dry-run : Validate proposal without persisting}
@@ -62,22 +66,30 @@ class McpPilotProposalCommand extends Command
 
         $inspect = (bool) $this->option('inspect');
         $propose = (bool) $this->option('propose');
-        if ($inspect === $propose) {
-            $this->error('Specify exactly one of --inspect or --propose (or use --status).');
+        $publish = (bool) $this->option('publish');
+        $prepareRollback = (bool) $this->option('prepare-rollback');
+        $selectedCount = ($inspect ? 1 : 0) + ($propose ? 1 : 0) + ($publish ? 1 : 0) + ($prepareRollback ? 1 : 0);
+
+        if ($selectedCount !== 1) {
+            $this->error('Specify exactly one of --inspect, --propose, --publish, or --prepare-rollback (or use --status).');
 
             return self::FAILURE;
         }
 
         $sku = trim((string) ($this->option('sku') ?? ''));
         $storeCode = trim((string) ($this->option('store') ?? 'default')) ?: 'default';
-        if ($sku === '') {
-            $this->error('--sku is required.');
+        if (($inspect || $propose) && $sku === '') {
+            $this->error('--sku is required for --inspect and --propose.');
 
             return self::FAILURE;
         }
 
         $proposerId = $this->option('proposer-id') ? (int) $this->option('proposer-id') : null;
+        $publisherId = $this->option('publisher-id') ? (int) $this->option('publisher-id') : null;
+        $proposalUuid = $this->option('proposal-uuid') ? trim((string) $this->option('proposal-uuid')) : null;
         $proposedFields = [];
+        $actorUserId = $proposerId;
+
         if ($propose) {
             if (! $proposerId || ! User::query()->whereKey($proposerId)->exists()) {
                 $this->error('A valid --proposer-id is required with --propose.');
@@ -92,10 +104,38 @@ class McpPilotProposalCommand extends Command
                 return self::FAILURE;
             }
             $proposedFields = $decoded;
+        } elseif ($publish) {
+            if (! $proposalUuid) {
+                $this->error('--proposal-uuid is required with --publish.');
+
+                return self::FAILURE;
+            }
+            if (! $publisherId || ! User::query()->whereKey($publisherId)->exists()) {
+                $this->error('A valid --publisher-id is required with --publish.');
+
+                return self::FAILURE;
+            }
+            $actorUserId = $publisherId;
+        } elseif ($prepareRollback) {
+            if (! $proposalUuid) {
+                $this->error('--proposal-uuid is required with --prepare-rollback.');
+
+                return self::FAILURE;
+            }
+            if (! $proposerId || ! User::query()->whereKey($proposerId)->exists()) {
+                $this->error('A valid --proposer-id is required with --prepare-rollback.');
+
+                return self::FAILURE;
+            }
         }
 
         $auditId = (string) Str::uuid();
-        $operation = $inspect ? 'inspect' : 'propose';
+        $operation = match (true) {
+            $inspect => 'inspect',
+            $propose => 'propose',
+            $publish => 'publish',
+            default => 'prepare_rollback',
+        };
 
         $job = new RunMcpPilotProposalOperationJob(
             clientId: (int) $client->id,
@@ -108,6 +148,8 @@ class McpPilotProposalCommand extends Command
             rationale: $this->option('rationale') ? (string) $this->option('rationale') : null,
             dryRun: (bool) $this->option('dry-run'),
             idempotencyKey: $this->option('idempotency-key') ? (string) $this->option('idempotency-key') : null,
+            proposalUuid: $proposalUuid,
+            actorUserId: $actorUserId,
         );
 
         if ((bool) $this->option('dispatch')) {
@@ -133,13 +175,20 @@ class McpPilotProposalCommand extends Command
 
         $job->handle($catalogReader, $proposalService, $proposalValidator, $pageBuilderGuard, $tracker, $writeExecutor);
 
-        return $this->emitAuditRecord($client, $auditId, $inspect ? 'mcp_pilot_product_inspection' : 'mcp_pilot_proposal_result');
+        $expectedEventType = match ($operation) {
+            'inspect' => 'mcp_pilot_product_inspection',
+            'publish' => 'mcp_pilot_publish_result',
+            'prepare_rollback' => 'mcp_pilot_rollback_prepared',
+            default => 'mcp_pilot_proposal_result',
+        };
+
+        return $this->emitAuditRecord($client, $auditId, $expectedEventType);
     }
 
     private function handleStatus(Client $client): int
     {
         $auditId = $this->option('audit-id') ? (string) $this->option('audit-id') : null;
-        $eventTypes = ['mcp_pilot_product_inspection', 'mcp_pilot_proposal_result'];
+        $eventTypes = ['mcp_pilot_product_inspection', 'mcp_pilot_proposal_result', 'mcp_pilot_publish_result', 'mcp_pilot_rollback_prepared'];
 
         $log = McpAuditLog::query()
             ->where('client_id', $client->id)

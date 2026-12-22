@@ -150,7 +150,7 @@ class Client extends Model
             return false;
         }
 
-        if (! (bool) config('mcp.writes_enabled', false)) {
+        if (! app(\App\Services\Mcp\McpAuthorizationService::class)->isGlobalWritesEnabled($this)) {
             return false;
         }
 

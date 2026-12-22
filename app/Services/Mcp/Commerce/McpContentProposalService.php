@@ -432,6 +432,7 @@ class McpContentProposalService
         $client = $proposal->client ?? Client::query()->findOrFail($proposal->client_id);
 
         $this->assertWriteExecutionGates($client, $publisher);
+        $this->authorization->assertGlobalWritePermittedForProposal($proposal);
 
         if ($proposal->status !== McpContentProposal::STATUS_APPROVED || $proposal->approved_by_user_id === null || $proposal->approved_at === null) {
             throw new AuthorizationException(
@@ -665,6 +666,40 @@ class McpContentProposalService
         $ttlHours = max(1, (int) ($ctx['policy']['proposal_ttl_hours'] ?? config('mcp.proposals.default_ttl_hours', 72)));
         $liveFp = $this->writeExecutor->computeBaselineFingerprint($liveStore, $liveGlobal, $publishedProposal->store_code);
 
+        $attributeScopeSnapshot = ClientScopeContext::forClient(
+            $client,
+            fn (): array => (new MagentoAttributeScopeVerifier())->inspectForProposal(
+                $client,
+                $integration,
+                $publishedProposal->store_code,
+                $changedFields,
+                array_values(array_map('strval', (array) ($ctx['policy']['writable_store_views'] ?? []))),
+            ),
+        );
+
+        // Magento 2 REST GET returns store_id=0 defaults inside custom_attributes when "Use Default Value" is checked.
+        // Whenever origBefore matched globalBefore, REST PUT can restore the exact pre-change text on the storefront,
+        // while re-checking "Use Default Value" (deleting the store_id override row) requires a quick Magento Admin save.
+        $manualUseDefaultFields = array_values(array_filter(
+            $changedFields,
+            static fn (string $f): bool => ($origBefore[$f] ?? null) !== null
+                && ($origBefore[$f] ?? null) === ($globalBefore[$f] ?? null),
+        ));
+        $manualUseDefaultInstructions = $manualUseDefaultFields !== []
+            ? "Magento 2 REST PUT restores the exact pre-change storefront content on [{$publishedProposal->store_code}] as an explicit store-view value. To fully restore original 'Use Default Value' inheritance from All Store Views (store_id=0), open Magento Admin > Catalog > Products > {$publishedProposal->sku}, switch Store View to [{$publishedProposal->store_code}], check 'Use Default Value' for [" . implode(', ', $manualUseDefaultFields) . '], and Save.'
+            : null;
+
+        $rollbackWarnings = is_array($attributeScopeSnapshot['scope_warnings'] ?? null)
+            ? $attributeScopeSnapshot['scope_warnings']
+            : [];
+        foreach ($manualUseDefaultFields as $f) {
+            $rollbackWarnings[] = [
+                'rule' => 'rollback.magento_use_default_manual_followup',
+                'field' => $f,
+                'message' => "Field [{$f}] originally matched All Store Views default on [{$publishedProposal->store_code}]. Publishing this rollback restores the exact original content via API; additionally check 'Use Default Value' in Magento Admin if you want to remove the store-level EAV override row and restore inheritance.",
+            ];
+        }
+
         $rollback = new McpContentProposal([
             'client_id' => $client->id,
             'integration_id' => $integration->id,
@@ -689,9 +724,12 @@ class McpContentProposalService
                     $changedFields,
                     static fn (string $f): bool => $f !== 'name' && ! in_array($f, $origCustomKeys, true),
                 )),
+                'manual_use_default_restoration_fields' => $manualUseDefaultFields,
+                'manual_use_default_instructions' => $manualUseDefaultInstructions,
                 'blocking_errors' => [],
-                'warnings' => [],
+                'warnings' => $rollbackWarnings,
             ],
+            'attribute_scope_snapshot_json' => $attributeScopeSnapshot,
             'rationale' => $rationale ?: "Rollback of proposal {$publishedProposal->uuid} restoring original storefront state.",
             'proposed_by_user_id' => $actor->id,
             'expires_at' => now()->addHours($ttlHours),
@@ -797,7 +835,7 @@ class McpContentProposalService
             throw new AuthorizationException('MCP access is currently disabled for this customer.');
         }
 
-        if (! (bool) config('mcp.writes_enabled', false) || ! $client->isMcpWritesEnabled()) {
+        if (! $this->authorization->isGlobalWritesEnabled($client) || ! $client->isMcpWritesEnabled()) {
             throw new AuthorizationException('MCP write execution is currently disabled.');
         }
 

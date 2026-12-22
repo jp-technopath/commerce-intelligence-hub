@@ -199,7 +199,14 @@ class MagentoCredentialCapabilityVerifier
             }
         }
 
-        $runProbe('attributes', '/rest/all/V1/products/attribute-sets/sets/list?searchCriteria[pageSize]=1&searchCriteria[currentPage]=1');
+        if ($normalizedMode === 'write') {
+            $attrResp = $runProbe('attributes', '/rest/all/V1/products/attributes?searchCriteria[pageSize]=1&searchCriteria[currentPage]=1');
+            if ($attrResp !== null && $attrResp->status() === 404) {
+                $runProbe('attributes', '/rest/all/V1/products/attribute-sets/sets/list?searchCriteria[pageSize]=1&searchCriteria[currentPage]=1');
+            }
+        } else {
+            $runProbe('attributes', '/rest/all/V1/products/attribute-sets/sets/list?searchCriteria[pageSize]=1&searchCriteria[currentPage]=1');
+        }
         $runProbe('categories', '/rest/all/V1/categories?depth=1');
 
         $invResp = $runProbe('inventory', '/rest/all/V1/inventory/source-items?searchCriteria[pageSize]=1&searchCriteria[currentPage]=1');

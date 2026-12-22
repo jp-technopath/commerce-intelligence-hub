@@ -107,7 +107,7 @@ class MagentoPlatformRuleProvider implements PlatformRuleProviderInterface
         $defaultTtl = max(1, (int) config('mcp.proposals.default_ttl_hours', 72));
         $maxTtl = max($defaultTtl, (int) config('mcp.proposals.max_ttl_hours', 168));
 
-        $writesEnabled = (bool) config('mcp.writes_enabled', false)
+        $writesEnabled = app(\App\Services\Mcp\McpAuthorizationService::class)->isGlobalWritesEnabled()
             && (bool) ($rawPolicy['writes_enabled'] ?? false);
         $proposalsEnabled = $writesEnabled || (
             (bool) config('mcp.proposals_enabled', true)

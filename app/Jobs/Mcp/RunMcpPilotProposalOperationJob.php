@@ -8,6 +8,7 @@ use App\Enums\IntegrationStatus;
 use App\Enums\IntegrationType;
 use App\Models\Client;
 use App\Models\Integration;
+use App\Models\McpContentProposal;
 use App\Models\User;
 use App\Services\Connectors\Magento\MagentoApiTransport;
 use App\Services\Connectors\Magento\MagentoMcpHttpClient;
@@ -51,6 +52,8 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         public readonly ?string $rationale = null,
         public readonly bool $dryRun = false,
         public readonly ?string $idempotencyKey = null,
+        public readonly ?string $proposalUuid = null,
+        public readonly ?int $actorUserId = null,
     ) {
         $this->onQueue('default');
     }
@@ -136,10 +139,87 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
                 return;
             }
 
+            if ($this->operation === 'publish') {
+                $publisher = $this->actorUserId ? User::query()->find($this->actorUserId) : null;
+                if (! $publisher instanceof User) {
+                    throw new \RuntimeException('Valid publisher user_id is required for --publish.');
+                }
+
+                $proposal = McpContentProposal::query()
+                    ->forClient($client->id)
+                    ->where('uuid', (string) $this->proposalUuid)
+                    ->firstOrFail();
+
+                $updated = $proposalService->publish($proposal, $publisher);
+
+                $tracker->recordAuditEvent(
+                    eventType: 'mcp_pilot_publish_result',
+                    status: $updated->status === McpContentProposal::STATUS_PUBLISHED ? 'success' : 'failed',
+                    httpStatus: $updated->status === McpContentProposal::STATUS_PUBLISHED ? 200 : 422,
+                    client: $client,
+                    user: $publisher,
+                    params: [
+                        'operation' => 'publish',
+                        'proposal_uuid' => $updated->uuid,
+                        'proposal_status' => $updated->status,
+                        'sku' => $updated->sku,
+                        'store_code' => $updated->store_code,
+                        'verified_at' => $updated->verified_at?->toIso8601String(),
+                        'failure_reason' => $updated->failure_reason,
+                        'verification_result' => $updated->verification_result_json,
+                    ],
+                    errorCode: $updated->status === McpContentProposal::STATUS_PUBLISHED ? null : $updated->status,
+                    correlationId: $this->auditId,
+                );
+
+                return;
+            }
+
+            if ($this->operation === 'prepare_rollback') {
+                $proposer = $this->actorUserId ? User::query()->find($this->actorUserId) : null;
+                if (! $proposer instanceof User) {
+                    throw new \RuntimeException('Valid proposer user_id is required for --prepare-rollback.');
+                }
+
+                $published = McpContentProposal::query()
+                    ->forClient($client->id)
+                    ->where('uuid', (string) $this->proposalUuid)
+                    ->firstOrFail();
+
+                $rollback = $proposalService->createRollbackProposal($published, $proposer, $this->rationale);
+
+                $tracker->recordAuditEvent(
+                    eventType: 'mcp_pilot_rollback_prepared',
+                    status: 'success',
+                    httpStatus: 200,
+                    client: $client,
+                    user: $proposer,
+                    params: [
+                        'operation' => 'prepare_rollback',
+                        'rollback_proposal_uuid' => $rollback->uuid,
+                        'rollback_of_uuid' => $published->uuid,
+                        'proposal_status' => $rollback->status,
+                        'review_url' => url("/admin/mcp-content-proposals/{$rollback->uuid}"),
+                        'sku' => $rollback->sku,
+                        'store_code' => $rollback->store_code,
+                        'manual_use_default_restoration_fields' => $rollback->validation_result_json['manual_use_default_restoration_fields'] ?? [],
+                    ],
+                    correlationId: $this->auditId,
+                );
+
+                return;
+            }
+
             throw new \InvalidArgumentException("Unsupported pilot operation [{$this->operation}].");
         } catch (\Throwable $e) {
+            $errorEventType = match ($this->operation) {
+                'inspect' => 'mcp_pilot_product_inspection',
+                'publish' => 'mcp_pilot_publish_result',
+                'prepare_rollback' => 'mcp_pilot_rollback_prepared',
+                default => 'mcp_pilot_proposal_result',
+            };
             $tracker->recordAuditEvent(
-                eventType: $this->operation === 'inspect' ? 'mcp_pilot_product_inspection' : 'mcp_pilot_proposal_result',
+                eventType: $errorEventType,
                 status: 'failed',
                 httpStatus: 500,
                 client: $client,

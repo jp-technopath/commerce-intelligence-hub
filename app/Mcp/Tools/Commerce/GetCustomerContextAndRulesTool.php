@@ -37,7 +37,7 @@ class GetCustomerContextAndRulesTool extends AbstractCommerceReadTool
             $ctx = $contextService->resolveForClient($client);
             $proposalWorkflowActive = $client->isMcpProposalsEnabled()
                 && ((bool) ($ctx['policy']['proposals_enabled'] ?? false) || (bool) ($ctx['policy']['writes_enabled'] ?? false));
-            $writeExecutionActive = (bool) config('mcp.writes_enabled', false)
+            $writeExecutionActive = app(\App\Services\Mcp\McpAuthorizationService::class)->isGlobalWritesEnabled($client)
                 && $client->isMcpWritesEnabled()
                 && (bool) ($ctx['policy']['writes_enabled'] ?? false);
 

@@ -5,10 +5,13 @@ namespace App\Services\Mcp;
 use App\Enums\ClientStatus;
 use App\Models\Client;
 use App\Models\McpAuditLog;
+use App\Models\McpContentProposal;
 use App\Models\Project;
 use App\Models\Role;
 use App\Models\User;
 use App\Models\UserRoleAssignment;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -347,6 +350,118 @@ class McpAuthorizationService
                 'http_status' => 200,
                 'redacted_params_json' => [
                     'mcp_proposals_enabled' => $enabled,
+                    'reason' => $reason,
+                ],
+                'ip_address' => request()?->ip(),
+            ]);
+        }
+    }
+
+    public function isGlobalWritesEnabled(?Client $client = null): bool
+    {
+        if (! (bool) config('mcp.enabled', true) || (bool) env('MCP_WRITES_KILL_SWITCH', false)) {
+            return false;
+        }
+
+        if ((bool) config('mcp.writes_enabled', false)) {
+            return true;
+        }
+
+        if (! Schema::hasTable('mcp_operational_controls')) {
+            return false;
+        }
+
+        $row = DB::table('mcp_operational_controls')
+            ->where('control_key', 'global_writes')
+            ->first();
+
+        if (! $row || ! (bool) $row->is_enabled) {
+            return false;
+        }
+
+        if ($row->expires_at !== null && Carbon::parse($row->expires_at)->isPast()) {
+            return false;
+        }
+
+        if ($client !== null && $row->allowed_client_id !== null && (int) $row->allowed_client_id !== (int) $client->id) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Enforce any proposal-specific operational lease when config('mcp.writes_enabled') is false.
+     *
+     * @throws AuthorizationException
+     */
+    public function assertGlobalWritePermittedForProposal(McpContentProposal $proposal): void
+    {
+        $client = $proposal->client ?? Client::query()->find($proposal->client_id);
+        if (! $this->isGlobalWritesEnabled($client)) {
+            throw new AuthorizationException('MCP write execution is currently disabled.');
+        }
+
+        if ((bool) config('mcp.writes_enabled', false) || ! Schema::hasTable('mcp_operational_controls')) {
+            return;
+        }
+
+        $row = DB::table('mcp_operational_controls')
+            ->where('control_key', 'global_writes')
+            ->first();
+
+        if (! $row || ! (bool) $row->is_enabled) {
+            throw new AuthorizationException('MCP write execution is currently disabled.');
+        }
+
+        if ($row->allowed_client_id !== null && (int) $row->allowed_client_id !== (int) $proposal->client_id) {
+            throw new AuthorizationException('Active operational write window is restricted to a different customer.');
+        }
+
+        $pinnedUuid = is_string($row->allowed_proposal_uuid) ? trim($row->allowed_proposal_uuid) : '';
+        if ($pinnedUuid !== '' && ! hash_equals($pinnedUuid, (string) $proposal->uuid)) {
+            throw new AuthorizationException("Active operational write window permits only proposal [{$pinnedUuid}].");
+        }
+    }
+
+    public function setGlobalMcpWriteWindow(
+        bool $enabled,
+        ?Client $allowedClient = null,
+        ?string $allowedProposalUuid = null,
+        int $ttlMinutes = 10,
+        ?User $actor = null,
+        ?string $reason = null,
+    ): void {
+        if (Schema::hasTable('mcp_operational_controls')) {
+            $now = now();
+            DB::table('mcp_operational_controls')->updateOrInsert(
+                ['control_key' => 'global_writes'],
+                [
+                    'is_enabled' => $enabled,
+                    'allowed_client_id' => $enabled ? $allowedClient?->id : null,
+                    'allowed_proposal_uuid' => $enabled && $allowedProposalUuid ? trim($allowedProposalUuid) : null,
+                    'expires_at' => $enabled ? $now->copy()->addMinutes(max(1, min($ttlMinutes, 60))) : null,
+                    'updated_by_user_id' => $actor?->id,
+                    'reason' => $reason ? mb_substr($reason, 0, 255) : null,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ],
+            );
+        }
+
+        if (Schema::hasTable('mcp_audit_logs')) {
+            McpAuditLog::create([
+                'correlation_id' => (string) Str::uuid(),
+                'client_id' => $allowedClient?->id,
+                'user_id' => $actor?->id,
+                'event_type' => $enabled ? 'mcp_global_writes_enabled' : 'mcp_global_writes_disabled',
+                'status' => 'success',
+                'http_status' => 200,
+                'redacted_params_json' => [
+                    'is_enabled' => $enabled,
+                    'allowed_client_id' => $enabled ? $allowedClient?->id : null,
+                    'allowed_proposal_uuid' => $enabled ? $allowedProposalUuid : null,
+                    'ttl_minutes' => $enabled ? max(1, min($ttlMinutes, 60)) : null,
                     'reason' => $reason,
                 ],
                 'ip_address' => request()?->ip(),
