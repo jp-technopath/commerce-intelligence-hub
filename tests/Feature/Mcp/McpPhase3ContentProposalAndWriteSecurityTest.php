@@ -425,7 +425,7 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
         $this->assertSame(McpContentProposal::STATUS_APPROVED, $approved->status);
 
         $published = $svc->publish($approved, $this->publisher);
-        $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $published->status);
+        $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $published->status, (string) $published->failure_reason);
         $this->assertNotNull($published->verified_at);
         $this->assertSame(1, $putCount);
 
@@ -794,6 +794,7 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
         $inspectJson = json_decode($inspectOut, true);
         $this->assertSame(0, $inspectCode, $inspectOut);
         $this->assertSame('success', $inspectJson['audit_status'] ?? null, $inspectOut);
+        $this->assertNotEmpty($inspectJson['live_baseline_fingerprint'] ?? null, $inspectOut);
 
         $proposeCode = \Illuminate\Support\Facades\Artisan::call('mcp:pilot-proposal', [
             'client' => 'transpart',
@@ -815,6 +816,106 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
             'store_code' => 'default',
             'status' => McpContentProposal::STATUS_PENDING_APPROVAL,
         ]);
+    }
+
+    public function test_html_crlf_nbsp_normalization_preserves_verification_and_exact_raw_rollback(): void
+    {
+        $executor = app(\App\Services\Mcp\Commerce\Magento\MagentoProductContentWriteExecutor::class);
+
+        $origRaw = "<p>Rebuild Kit. Please idenitfy what you have!</p>\r\n<p>&nbsp;</p>";
+        $propNormalized = "<p>Rebuild Kit. Please identify what you have!</p>\n<p>\u{00A0}</p>";
+        $magentoReEncoded = "<p>Rebuild Kit. Please identify what you have!</p>\r\n<p>&nbsp;</p>";
+
+        $htmlCmp = $executor->compareFieldValues('short_description', $magentoReEncoded, $propNormalized);
+        $this->assertTrue($htmlCmp['matches']);
+        $this->assertFalse($htmlCmp['exact_byte_match']);
+
+        $textDiffCmp = $executor->compareFieldValues('short_description', '<p>Rebuild Kit. Modified text</p>', $propNormalized);
+        $this->assertFalse($textDiffCmp['matches']);
+
+        $plainCmp = $executor->compareFieldValues('meta_description', "Line1\r\nLine2", "Line1\nLine2");
+        $this->assertFalse($plainCmp['matches']);
+
+        // End-to-end publish + rollback where Magento normalizes NBSP/CRLF on read-back, then restores exact raw 681-byte style baseline.
+        $storeState = [
+            'id' => 5,
+            'sku' => 'BK107WS',
+            'name' => 'BK107WS - GM Chevy Ford T5 5 Speed Transmission Rebuild Kit',
+            'type_id' => 'simple',
+            'attribute_set_id' => 4,
+            'price' => 171.67,
+            'status' => 1,
+            'visibility' => 4,
+            'updated_at' => '2026-12-07 17:18:47',
+            'custom_attributes' => [
+                ['attribute_code' => 'short_description', 'value' => $origRaw],
+            ],
+        ];
+        $globalState = $storeState;
+        $siblingState = $storeState;
+        $capturedPutValues = [];
+
+        Http::fake(function (HttpClientRequest $req) use (&$storeState, &$globalState, &$siblingState, &$capturedPutValues) {
+            $url = $req->url();
+            if ($req->method() === 'GET' && str_contains($url, '/V1/store/storeViews')) {
+                return Http::response([
+                    ['id' => 1, 'code' => 'default', 'website_id' => 1, 'is_active' => true],
+                    ['id' => 2, 'code' => 'trans_es', 'website_id' => 2, 'is_active' => true],
+                ], 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/V1/products/attributes/')) {
+                return Http::response(['attribute_code' => 'short_description', 'scope' => 'store'], 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/default/V1/products/BK107WS')) {
+                return Http::response($storeState, 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/all/V1/products/BK107WS')) {
+                return Http::response($globalState, 200);
+            }
+            if ($req->method() === 'GET' && str_contains($url, '/rest/trans_es/V1/products/BK107WS')) {
+                return Http::response($siblingState, 200);
+            }
+            if ($req->method() === 'PUT' && str_contains($url, '/rest/default/V1/products/BK107WS')) {
+                $body = $req->data();
+                $newVal = (string) ($body['product']['custom_attributes'][0]['value'] ?? '');
+                $capturedPutValues[] = $newVal;
+                // Simulate Magento WYSIWYG/DB re-encoding \u{00A0} -> &nbsp; and LF -> CRLF on read-back!
+                $withCrLf = (string) preg_replace('/\r\n|\r|\n/', "\r\n", $newVal);
+                $storeState['custom_attributes'][0]['value'] = str_replace("\u{00A0}", '&nbsp;', $withCrLf);
+                $storeState['updated_at'] = '2026-12-22 15:50:00';
+
+                return Http::response($storeState, 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        $svc = app(McpContentProposalService::class);
+        $res = $svc->propose(
+            $this->transpart,
+            $this->proposer,
+            'BK107WS',
+            'default',
+            ['short_description' => str_replace('idenitfy', 'identify', $origRaw)],
+            'Verify HTML CRLF/NBSP round-trip',
+        );
+        $proposal = McpContentProposal::where('uuid', $res['proposal_uuid'])->firstOrFail();
+        $approved = $svc->approve($proposal, $this->approver, 'Approved');
+        $published = $svc->publish($approved, $this->publisher);
+
+        $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $published->status, (string) $published->failure_reason);
+        $this->assertTrue((bool) ($published->verification_result_json['verified'] ?? false));
+        $this->assertFalse((bool) ($published->verification_result_json['exact_byte_match_by_field']['short_description'] ?? true));
+
+        // Rollback sends exact raw pre-write string ($origRaw including \r\n and &nbsp;) and verifies cleanly.
+        $rollback = $svc->createRollbackProposal($published, $this->proposer, 'Restore exact raw HTML');
+        $this->assertSame($origRaw, $rollback->proposed_values_json['short_description']);
+
+        $approvedRb = $svc->approve($rollback, $this->approver, 'Approve rollback');
+        $publishedRb = $svc->publish($approvedRb, $this->publisher);
+        $this->assertSame(McpContentProposal::STATUS_PUBLISHED, $publishedRb->status);
+        $this->assertSame($origRaw, $capturedPutValues[1]);
+        $this->assertSame(McpContentProposal::STATUS_ROLLED_BACK, $published->fresh()->status);
     }
 
     /**

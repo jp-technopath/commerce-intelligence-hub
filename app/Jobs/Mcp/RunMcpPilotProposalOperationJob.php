@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Services\Connectors\Magento\MagentoApiTransport;
 use App\Services\Connectors\Magento\MagentoMcpHttpClient;
 use App\Services\Mcp\Commerce\Magento\MagentoCatalogReadService;
+use App\Services\Mcp\Commerce\Magento\MagentoProductContentWriteExecutor;
 use App\Services\Mcp\Commerce\McpContentProposalService;
 use App\Services\Mcp\McpUsageTracker;
 use App\Services\Mcp\Rules\McpContentProposalValidator;
@@ -60,7 +61,9 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         McpContentProposalValidator $proposalValidator,
         PageBuilderProtectionGuard $pageBuilderGuard,
         McpUsageTracker $tracker,
+        ?MagentoProductContentWriteExecutor $writeExecutor = null,
     ): void {
+        $writeExecutor ??= app(MagentoProductContentWriteExecutor::class);
         $client = Client::query()->find($this->clientId);
         if (! $client instanceof Client) {
             return;
@@ -68,7 +71,7 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
 
         try {
             if ($this->operation === 'inspect') {
-                $payload = $this->runReadOnlyInspect($client, $catalogReader, $proposalValidator, $pageBuilderGuard);
+                $payload = $this->runReadOnlyInspect($client, $catalogReader, $proposalValidator, $pageBuilderGuard, $writeExecutor);
 
                 $tracker->recordAuditEvent(
                     eventType: 'mcp_pilot_product_inspection',
@@ -160,6 +163,7 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         MagentoCatalogReadService $catalogReader,
         McpContentProposalValidator $proposalValidator,
         PageBuilderProtectionGuard $pageBuilderGuard,
+        MagentoProductContentWriteExecutor $writeExecutor,
     ): array {
         $integration = Integration::query()
             ->where('client_id', $client->id)
@@ -172,7 +176,7 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         $transport = new MagentoApiTransport($integration, MagentoApiTransport::MODE_MCP_READ);
         $http = new MagentoMcpHttpClient($transport);
 
-        return ClientScopeContext::forClient($client, function () use ($client, $reader, $http, $proposalValidator, $pageBuilderGuard): array {
+        return ClientScopeContext::forClient($client, function () use ($client, $reader, $http, $proposalValidator, $pageBuilderGuard, $writeExecutor): array {
             $storeViewsRaw = $http->getJson('/rest/all/V1/store/storeViews', [], $client, false, 'pilot_inspect_store_views');
             $storeViews = [];
             $activeNonAdminCodes = [];
@@ -249,6 +253,7 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
                 'visibility' => $rawStore['visibility'] ?? null,
                 'price' => $rawStore['price'] ?? null,
                 'updated_at' => $rawStore['updated_at'] ?? null,
+                'live_baseline_fingerprint' => $writeExecutor->computeBaselineFingerprint($rawStore, $rawGlobal, $this->storeCode),
                 'store_views' => $storeViews,
                 'active_non_admin_store_views' => $activeNonAdminCodes,
                 'attribute_scopes' => $attributeScopes,

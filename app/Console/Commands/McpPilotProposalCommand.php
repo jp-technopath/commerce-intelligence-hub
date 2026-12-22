@@ -9,6 +9,7 @@ use App\Models\Client;
 use App\Models\McpAuditLog;
 use App\Models\User;
 use App\Services\Mcp\Commerce\Magento\MagentoCatalogReadService;
+use App\Services\Mcp\Commerce\Magento\MagentoProductContentWriteExecutor;
 use App\Services\Mcp\Commerce\McpContentProposalService;
 use App\Services\Mcp\McpUsageTracker;
 use App\Services\Mcp\Rules\McpContentProposalValidator;
@@ -42,6 +43,7 @@ class McpPilotProposalCommand extends Command
         McpContentProposalValidator $proposalValidator,
         PageBuilderProtectionGuard $pageBuilderGuard,
         McpUsageTracker $tracker,
+        MagentoProductContentWriteExecutor $writeExecutor,
     ): int {
         $identifier = (string) $this->argument('client');
         $client = ctype_digit($identifier)
@@ -129,7 +131,7 @@ class McpPilotProposalCommand extends Command
             return self::SUCCESS;
         }
 
-        $job->handle($catalogReader, $proposalService, $proposalValidator, $pageBuilderGuard, $tracker);
+        $job->handle($catalogReader, $proposalService, $proposalValidator, $pageBuilderGuard, $tracker, $writeExecutor);
 
         return $this->emitAuditRecord($client, $auditId, $inspect ? 'mcp_pilot_product_inspection' : 'mcp_pilot_proposal_result');
     }

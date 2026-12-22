@@ -329,7 +329,8 @@ class MagentoProductContentWriteExecutor
 
         $matchesProposed = true;
         foreach ($proposedValues as $field => $expected) {
-            if (($afterFields[$field] ?? null) !== $expected) {
+            $actualVal = isset($afterFields[$field]) ? (string) $afterFields[$field] : null;
+            if (! $this->compareFieldValues((string) $field, $actualVal, $expected)['matches']) {
                 $matchesProposed = false;
                 break;
             }
@@ -391,9 +392,13 @@ class MagentoProductContentWriteExecutor
         $afterInvariants = $this->extractProtectedInvariants($afterStoreRaw, $afterGlobalRaw);
 
         $mismatches = [];
+        $exactMatches = [];
 
         foreach ($expectedValues as $field => $expected) {
-            if (($afterStoreFields[$field] ?? null) !== $expected) {
+            $actualVal = isset($afterStoreFields[$field]) ? (string) $afterStoreFields[$field] : null;
+            $cmp = $this->compareFieldValues((string) $field, $actualVal, $expected);
+            $exactMatches[(string) $field] = $cmp['exact_byte_match'];
+            if (! $cmp['matches']) {
                 $mismatches[] = "Updated field [{$field}] did not match expected value on store [{$storeCode}]";
             }
         }
@@ -428,8 +433,44 @@ class MagentoProductContentWriteExecutor
             'verified_at' => now()->toIso8601String(),
             'store_code' => $storeCode,
             'sibling_store_checked' => $siblingStore,
+            'exact_byte_match_by_field' => $exactMatches,
             'after_store_fields' => $afterStoreFields,
             'invariants_preserved' => true,
+        ];
+    }
+
+    /**
+     * Compare read-back Magento field value against expected value.
+     *
+     * Plain-text fields require strict byte-for-byte equality. HTML fields tolerate
+     * only CRLF/LF and NBSP (&nbsp; / &#160; / UTF-8 U+00A0) serialization differences
+     * introduced by Magento's WYSIWYG/DB layer or DOMDocument normalization.
+     *
+     * @return array{matches: bool, exact_byte_match: bool}
+     */
+    public function compareFieldValues(string $field, ?string $actual, ?string $expected): array
+    {
+        if ($actual === $expected) {
+            return ['matches' => true, 'exact_byte_match' => true];
+        }
+
+        if ($actual === null || $expected === null) {
+            return ['matches' => false, 'exact_byte_match' => false];
+        }
+
+        if (! in_array($field, ['short_description', 'description'], true)) {
+            return ['matches' => false, 'exact_byte_match' => false];
+        }
+
+        $normalize = static function (string $html): string {
+            $lf = str_replace(["\r\n", "\r"], "\n", trim($html));
+
+            return str_replace(['&nbsp;', '&#160;', '&#xa0;', '&#xA0;'], "\u{00A0}", $lf);
+        };
+
+        return [
+            'matches' => $normalize($actual) === $normalize($expected),
+            'exact_byte_match' => false,
         ];
     }
 }

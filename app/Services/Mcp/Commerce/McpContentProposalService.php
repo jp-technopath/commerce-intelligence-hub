@@ -631,7 +631,12 @@ class McpContentProposalService
 
         // Abort rollback if another edit happened after this proposal was published.
         foreach ($changedFields as $field) {
-            if (($liveFields[$field] ?? null) !== ($publishedAfter[$field] ?? null)) {
+            $cmp = $this->writeExecutor->compareFieldValues(
+                $field,
+                isset($liveFields[$field]) ? (string) $liveFields[$field] : null,
+                isset($publishedAfter[$field]) ? (string) $publishedAfter[$field] : null,
+            );
+            if (! $cmp['matches']) {
                 throw new MagentoPolicyViolationException(
                     "Cannot create rollback proposal: field [{$field}] on SKU [{$publishedProposal->sku}] changed externally after publication."
                 );
