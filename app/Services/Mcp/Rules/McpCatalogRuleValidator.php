@@ -166,7 +166,7 @@ class McpCatalogRuleValidator
                 'catalog_inconsistency_rules' => [
                     'enabled' => true,
                     'variation_price_spread_ratio_threshold' => 2.0,
-                    'check_variation_year_range_mismatch' => true,
+                    'check_variation_year_range_mismatch' => false,
                     'resolve_configurable_option_labels' => false,
                     'check_brand_title_description_conflict' => true,
                 ],
@@ -708,7 +708,7 @@ class McpCatalogRuleValidator
                         ])));
                         $childCopyYears = $childCopy !== '' ? $this->extractAutomotiveYearRanges($childCopy) : [];
 
-                        if ($childCopyYears !== [] && ! $this->yearRangesOverlap($optYears, $childCopyYears)) {
+                        if ($childCopyYears !== [] && ! $this->optionYearRangesMatchChildCopy($optYears, $childCopyYears)) {
                             $optionMismatches[] = [
                                 'child_sku' => (string) ($child['sku'] ?? ''),
                                 'option_labels' => $optionLabels,
@@ -840,59 +840,225 @@ class McpCatalogRuleValidator
     }
 
     /**
-     * Extract automotive model-year intervals [startYear, endYear] while avoiding
-     * casting numbers such as 13-52 or 4-5.
+     * Extract normalized automotive model-year intervals across abbreviated (`70-72`, `'73-'76`),
+     * mixed (`1970-72`, `1973-76`, `1974-86`), full (`1970-1972`, `1994 to 2004`), and
+     * open-ended (`1974-up`, `74-on`, `1974+`) formats while conservatively excluding mechanical
+     * casting numbers (such as `13-52`), ambiguous dates (`MM-DD`), and hardware specs (`10-24`).
      *
-     * @return list<array{start: int, end: int, raw: string}>
+     * @return list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>
      */
     private function extractAutomotiveYearRanges(string $text): array
     {
-        $ranges = [];
+        $decoded = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $max4k = ((int) date('Y')) + 2;
+        $max2k = ((int) date('y')) + 2;
+        $spans = [];
+        $rangesByNormalized = [];
 
-        // Full 4-digit year ranges, e.g. 1981-1986, 1994-2004
-        if (preg_match_all('/\b(19[5-9]\d|20[0-2]\d)\s*[-–]\s*(19[5-9]\d|20[0-2]\d)\b/', $text, $fourMatches, PREG_SET_ORDER) > 0) {
-            foreach ($fourMatches as $m) {
-                $s = (int) $m[1];
-                $e = (int) $m[2];
-                if ($e >= $s && ($e - $s) <= 45) {
-                    $ranges[] = ['start' => $s, 'end' => $e, 'raw' => $m[0]];
+        $recordRange = function (
+            int $start,
+            ?int $end,
+            bool $openEnded,
+            string $raw,
+            int $offset,
+            int $length,
+        ) use (&$spans, &$rangesByNormalized): void {
+            $normalized = $openEnded ? "{$start}-up" : "{$start}-{$end}";
+            $spans[] = [$offset, $offset + $length];
+
+            if (! isset($rangesByNormalized[$normalized])) {
+                $rangesByNormalized[$normalized] = [
+                    'start' => $start,
+                    'end' => $end,
+                    'open_ended' => $openEnded,
+                    'normalized' => $normalized,
+                    'raw' => trim($raw),
+                ];
+            }
+        };
+
+        $overlapsExistingSpan = static function (int $offset, int $length) use (&$spans): bool {
+            $endOffset = $offset + $length;
+            foreach ($spans as [$s, $e]) {
+                if ($offset < $e && $endOffset > $s) {
+                    return true;
                 }
             }
-        }
 
-        // 2-digit automotive year ranges, e.g. 81-86, 94-95, 96-04 (explicitly rejects casting codes like 13-52)
-        if (preg_match_all('/(?<![\d.])(\d{2})\s*[-–]\s*(\d{2})(?!\s*(?:on|up|\d|[.]))/i', $text, $twoMatches, PREG_SET_ORDER) > 0) {
-            $max2k = ((int) date('y')) + 2;
-            foreach ($twoMatches as $m) {
-                $a = (int) $m[1];
-                $b = (int) $m[2];
+            return false;
+        };
 
-                $aValid = ($a >= 55 && $a <= 99) || ($a >= 0 && $a <= $max2k);
-                $bValid = ($b >= 55 && $b <= 99) || ($b >= 0 && $b <= $max2k);
-                if (! $aValid || ! $bValid) {
+        $resolveTwoDigitYear = static function (int $twoDigit) use ($max2k): ?int {
+            if ($twoDigit >= 55 && $twoDigit <= 99) {
+                return 1900 + $twoDigit;
+            }
+            if ($twoDigit >= 0 && $twoDigit <= $max2k) {
+                return 2000 + $twoDigit;
+            }
+
+            return null;
+        };
+
+        // 1a. Open-ended automotive year ranges: 1974-up, 1974-on, 1974-present, 1974+, 74-up, '74-on
+        if (preg_match_all(
+            '/(?<![#\d\/.\-])(\'?)(19[5-9]\d|20[0-2]\d|\d{2})\s*(?:[-–—]\s*(?:up|on|present|later|current)|\+)(?![a-z0-9\/.\-])/iu',
+            $decoded,
+            $openMatches,
+            PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
+        ) > 0) {
+            foreach ($openMatches as $m) {
+                $full = (string) $m[0][0];
+                $offset = (int) $m[0][1];
+                $len = strlen($full);
+                if ($overlapsExistingSpan($offset, $len)) {
                     continue;
                 }
 
-                $start = $a >= 55 ? 1900 + $a : 2000 + $a;
-                $end = $b >= 55 ? 1900 + $b : 2000 + $b;
-                if ($end >= $start && ($end - $start) <= 35) {
-                    $ranges[] = ['start' => $start, 'end' => $end, 'raw' => $m[0]];
+                $yearToken = (string) $m[2][0];
+                if (strlen($yearToken) === 4) {
+                    $start = (int) $yearToken;
+                    if ($start < 1950 || $start > $max4k) {
+                        continue;
+                    }
+                } else {
+                    $start = $resolveTwoDigitYear((int) $yearToken);
+                    if ($start === null) {
+                        continue;
+                    }
+                }
+
+                $recordRange($start, null, true, $full, $offset, $len);
+            }
+        }
+
+        // 1b. Full 4-digit to 4-digit year ranges: 1970-1972, 1973-1981, 1994 to 2004
+        if (preg_match_all(
+            '/(?<![#\d\/.\-])(19[5-9]\d|20[0-2]\d)\s*(?:[-–—]|\bto\b)\s*(19[5-9]\d|20[0-2]\d)(?![\d\/.\-])/iu',
+            $decoded,
+            $fourMatches,
+            PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
+        ) > 0) {
+            foreach ($fourMatches as $m) {
+                $full = (string) $m[0][0];
+                $offset = (int) $m[0][1];
+                $len = strlen($full);
+                if ($overlapsExistingSpan($offset, $len)) {
+                    continue;
+                }
+
+                $start = (int) $m[1][0];
+                $end = (int) $m[2][0];
+                if ($end >= $start && $end <= $max4k && ($end - $start) <= 50) {
+                    $recordRange($start, $end, false, $full, $offset, $len);
                 }
             }
         }
 
-        return $ranges;
+        // 1c. Mixed 4-digit start to 2-digit end: 1970-72, 1973-76, 1974-86, 1998-02
+        if (preg_match_all(
+            '/(?<![#\d\/.\-])(19[5-9]\d|20[0-2]\d)\s*[-–—]\s*\'?(\d{2})(?!\s*(?:up|on|present|later|current|\d|[\/.\-]))/iu',
+            $decoded,
+            $mixedMatches,
+            PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
+        ) > 0) {
+            foreach ($mixedMatches as $m) {
+                $full = (string) $m[0][0];
+                $offset = (int) $m[0][1];
+                $len = strlen($full);
+                if ($overlapsExistingSpan($offset, $len)) {
+                    continue;
+                }
+
+                $start = (int) $m[1][0];
+                $endTwo = (int) $m[2][0];
+                $century = intdiv($start, 100) * 100;
+                $startTwo = $start % 100;
+
+                if ($endTwo >= $startTwo) {
+                    $end = $century + $endTwo;
+                } elseif ($century === 1900 && $endTwo <= $max2k) {
+                    $end = 2000 + $endTwo;
+                } else {
+                    continue;
+                }
+
+                if ($end >= $start && $end <= $max4k && ($end - $start) <= 45) {
+                    $recordRange($start, $end, false, $full, $offset, $len);
+                }
+            }
+        }
+
+        // 1d. Abbreviated 2-digit to 2-digit ranges: 70-72, '73-'76, 81-86, 98-02 (excludes casting 13-52 & MM-DD dates)
+        if (preg_match_all(
+            '/(?<![#\d\/.\-])(\'?)(\d{2})\s*[-–—]\s*\'?(\d{2})(?!\s*(?:up|on|present|later|current|\d|[\/.\-]|bolt|thread|unc|unf|spline|speed|tooth|teeth|pin|inch|in\b|mm|cm|lb|oz|qt|pk|pack|pc|piece))/iu',
+            $decoded,
+            $twoMatches,
+            PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
+        ) > 0) {
+            foreach ($twoMatches as $m) {
+                $full = (string) $m[0][0];
+                $offset = (int) $m[0][1];
+                $len = strlen($full);
+                if ($overlapsExistingSpan($offset, $len)) {
+                    continue;
+                }
+
+                $quote = (string) $m[1][0];
+                $a = (int) $m[2][0];
+                $b = (int) $m[3][0];
+
+                $start = $resolveTwoDigitYear($a);
+                $end = $resolveTwoDigitYear($b);
+                if ($start === null || $end === null || $end < $start || ($end - $start) > 35) {
+                    continue;
+                }
+
+                // Ambiguity guard: reject unquoted 2000s pairs resembling MM-DD or generic fastener sizes.
+                if ($quote === '' && $a <= $max2k && $b <= $max2k) {
+                    if (($a >= 1 && $a <= 12 && $b >= 13 && $b <= 31) || ($end - $start) > 15) {
+                        continue;
+                    }
+                }
+
+                $recordRange($start, $end, false, $full, $offset, $len);
+            }
+        }
+
+        return array_values($rangesByNormalized);
     }
 
     /**
-     * @param  list<array{start: int, end: int, raw: string}>  $a
-     * @param  list<array{start: int, end: int, raw: string}>  $b
+     * Exact interval agreement for configurable dropdown option vs. child description fitment checks.
+     * Supports equivalent abbreviated/full/open-ended notations and multiple fitment ranges in copy,
+     * while catching overlapping-but-different bounds (e.g. 1973-76 vs 1973-1981 -> MISMATCH).
+     *
+     * @param  list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>  $optionRanges
+     * @param  list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>  $childCopyRanges
+     */
+    private function optionYearRangesMatchChildCopy(array $optionRanges, array $childCopyRanges): bool
+    {
+        $childNormalized = array_column($childCopyRanges, 'normalized');
+
+        foreach ($optionRanges as $optRange) {
+            if (! in_array($optRange['normalized'], $childNormalized, true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param  list<array{start: int, end: int|null, open_ended?: bool, normalized?: string, raw: string}>  $a
+     * @param  list<array{start: int, end: int|null, open_ended?: bool, normalized?: string, raw: string}>  $b
      */
     private function yearRangesOverlap(array $a, array $b): bool
     {
         foreach ($a as $ra) {
             foreach ($b as $rb) {
-                if (max($ra['start'], $rb['start']) <= min($ra['end'], $rb['end'])) {
+                $endA = $ra['end'] ?? 9999;
+                $endB = $rb['end'] ?? 9999;
+                if (max($ra['start'], $rb['start']) <= min($endA, $endB)) {
                     return true;
                 }
             }
@@ -1182,7 +1348,7 @@ class McpCatalogRuleValidator
                 'variation_price_spread_ratio_threshold' => max(1.1, min($ratio, 100.0)),
                 'check_variation_year_range_mismatch' => array_key_exists('check_variation_year_range_mismatch', $cir)
                     ? (bool) $cir['check_variation_year_range_mismatch']
-                    : true,
+                    : false,
                 'resolve_configurable_option_labels' => (bool) ($cir['resolve_configurable_option_labels'] ?? false),
                 'check_brand_title_description_conflict' => array_key_exists('check_brand_title_description_conflict', $cir)
                     ? (bool) $cir['check_brand_title_description_conflict']

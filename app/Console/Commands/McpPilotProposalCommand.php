@@ -24,6 +24,7 @@ class McpPilotProposalCommand extends Command
                             {--sku= : Target Magento SKU}
                             {--store=default : Target Magento store view code}
                             {--inspect : Read-only inspection of live product, store views, and attribute scopes}
+                            {--phase4a-acceptance : Read-only Phase 4A production acceptance check across 5 target SKUs, 20-SKU batch, category paging, and role matrix}
                             {--propose : Create a validated McpContentProposal without executing any Magento write}
                             {--publish : Publish a single approved proposal via McpContentProposalService::publish()}
                             {--prepare-rollback : Prepare a pending_approval rollback proposal for a published proposal}
@@ -65,13 +66,14 @@ class McpPilotProposalCommand extends Command
         }
 
         $inspect = (bool) $this->option('inspect');
+        $phase4aAcceptance = (bool) $this->option('phase4a-acceptance');
         $propose = (bool) $this->option('propose');
         $publish = (bool) $this->option('publish');
         $prepareRollback = (bool) $this->option('prepare-rollback');
-        $selectedCount = ($inspect ? 1 : 0) + ($propose ? 1 : 0) + ($publish ? 1 : 0) + ($prepareRollback ? 1 : 0);
+        $selectedCount = ($inspect ? 1 : 0) + ($phase4aAcceptance ? 1 : 0) + ($propose ? 1 : 0) + ($publish ? 1 : 0) + ($prepareRollback ? 1 : 0);
 
         if ($selectedCount !== 1) {
-            $this->error('Specify exactly one of --inspect, --propose, --publish, or --prepare-rollback (or use --status).');
+            $this->error('Specify exactly one of --inspect, --phase4a-acceptance, --propose, --publish, or --prepare-rollback (or use --status).');
 
             return self::FAILURE;
         }
@@ -132,6 +134,7 @@ class McpPilotProposalCommand extends Command
         $auditId = (string) Str::uuid();
         $operation = match (true) {
             $inspect => 'inspect',
+            $phase4aAcceptance => 'phase4a_acceptance',
             $propose => 'propose',
             $publish => 'publish',
             default => 'prepare_rollback',
@@ -177,6 +180,7 @@ class McpPilotProposalCommand extends Command
 
         $expectedEventType = match ($operation) {
             'inspect' => 'mcp_pilot_product_inspection',
+            'phase4a_acceptance' => 'mcp_phase4a_acceptance',
             'publish' => 'mcp_pilot_publish_result',
             'prepare_rollback' => 'mcp_pilot_rollback_prepared',
             default => 'mcp_pilot_proposal_result',
@@ -188,7 +192,7 @@ class McpPilotProposalCommand extends Command
     private function handleStatus(Client $client): int
     {
         $auditId = $this->option('audit-id') ? (string) $this->option('audit-id') : null;
-        $eventTypes = ['mcp_pilot_product_inspection', 'mcp_pilot_proposal_result', 'mcp_pilot_publish_result', 'mcp_pilot_rollback_prepared'];
+        $eventTypes = ['mcp_pilot_product_inspection', 'mcp_phase4a_acceptance', 'mcp_pilot_proposal_result', 'mcp_pilot_publish_result', 'mcp_pilot_rollback_prepared'];
 
         $log = McpAuditLog::query()
             ->where('client_id', $client->id)

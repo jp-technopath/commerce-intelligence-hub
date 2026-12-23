@@ -669,12 +669,14 @@ class McpPhase4aUsabilitySecurityAndPerformanceTest extends TestCase
                 ['id' => 1, 'attribute_id' => '150', 'label' => 'Piston Style', 'values' => [['value_index' => 50], ['value_index' => 51]]],
             ], 200),
             'https://transparts.example.test/rest/transparts/V1/configurable-products/025903HP_DLX/children' => Http::response([
-                $this->makeMagentoProduct(21, '025903HP_DLX (26160Y)', '025903HP_DLX 1994-2004 Transmission Kit', 299.0, '<p>Fits 1994-2004 models.</p>', [['attribute_code' => 'fitment_option', 'value' => '91']]),
+                $this->makeMagentoProduct(21, '025903HP_DLX-145', '025903HP_DLX (1970-1972) Master Kit', 299.0, '<p>Fits 1970-1972 models.</p>', [['attribute_code' => 'fitment_option', 'value' => '145']]),
+                $this->makeMagentoProduct(22, '025903HP_DLX-146', '025903HP_DLX (1973-1981) Master Kit', 299.0, '<p>Fits 1973-1981 transmissions.</p>', [['attribute_code' => 'fitment_option', 'value' => '146']]),
+                $this->makeMagentoProduct(23, '025903HP_DLX-147', '025903HP_DLX (1974-1981) Deluxe Kit', 299.0, '<p>Fits 1974-1981 transmissions.</p>', [['attribute_code' => 'fitment_option', 'value' => '147']]),
             ], 200),
             'https://transparts.example.test/rest/transparts/V1/configurable-products/025903HP_DLX/options/all' => Http::response([
-                ['id' => 2, 'attribute_id' => '151', 'label' => 'Year Fitment', 'values' => [['value_index' => 91]]],
+                ['id' => 2, 'attribute_id' => '151', 'label' => 'Year Fitment', 'values' => [['value_index' => 145], ['value_index' => 146], ['value_index' => 147]]],
             ], 200),
-            'https://transparts.example.test/rest/all/V1/products/attributes?*' => Http::response([
+            'https://transparts.example.test/rest/*/V1/products/attributes?*' => Http::response([
                 'items' => [
                     [
                         'attribute_id' => 150,
@@ -684,7 +686,11 @@ class McpPhase4aUsabilitySecurityAndPerformanceTest extends TestCase
                     [
                         'attribute_id' => 151,
                         'attribute_code' => 'fitment_option',
-                        'options' => [['value' => '91', 'label' => '1987-1993 4L60']],
+                        'options' => [
+                            ['value' => '145', 'label' => '1970-72'],
+                            ['value' => '146', 'label' => '1973-76'],
+                            ['value' => '147', 'label' => '1974-86'],
+                        ],
                     ],
                 ],
             ], 200),
@@ -706,11 +712,83 @@ class McpPhase4aUsabilitySecurityAndPerformanceTest extends TestCase
             'sku' => '025903HP_DLX',
             'store_code' => 'transparts',
         ])->assertStatus(200);
-        $this->assertSame('1987-1993 4L60', $dlxResp->json('result.structuredContent.children.0.variation_option_labels.fitment_option'));
-        $this->assertContains(
-            'catalog_inconsistency.fitment_year_conflict',
-            collect($dlxResp->json('result.structuredContent.rule_compliance.catalog_inconsistencies'))->pluck('rule')->all()
+        $this->assertSame('1970-72', $dlxResp->json('result.structuredContent.children.0.variation_option_labels.fitment_option'));
+        $dlxInconsistencies = collect($dlxResp->json('result.structuredContent.rule_compliance.catalog_inconsistencies'))
+            ->firstWhere('rule', 'catalog_inconsistency.fitment_year_conflict');
+        $this->assertNotNull($dlxInconsistencies);
+
+        // Option 145 (1970-72 vs 1970-1972) MUST match; Options 146 & 147 MUST be detected as mismatches.
+        $mismatchedSkus = collect($dlxInconsistencies['evidence']['mismatched_children'] ?? [])->pluck('child_sku')->all();
+        $this->assertCount(2, $mismatchedSkus);
+        $this->assertNotContains('025903HP_DLX-145', $mismatchedSkus);
+        $this->assertContains('025903HP_DLX-146', $mismatchedSkus);
+        $this->assertContains('025903HP_DLX-147', $mismatchedSkus);
+
+        // Edge-case coverage: open-ended ranges, multi-fitment ranges, casting 13-52 & ambiguous numbers, and customer configurability.
+        $edgeRes = $validator->evaluateProductCompliance(
+            [
+                'sku' => '025903HP_EDGE',
+                'name' => '025903HP_EDGE Kit',
+                'type_id' => 'configurable',
+                'status' => 1,
+                'visibility' => 4,
+                'custom_attributes' => [],
+            ],
+            $v7->rules_json,
+            'transparts',
+            [
+                // Abbreviated/open-ended match ('74-on vs 1974-up) + multiple ranges in copy matching option 1970-72 -> ZERO mismatch
+                [
+                    'sku' => 'EDGE-OK-OPEN',
+                    'name' => 'Kit 1974-up',
+                    'status' => 1,
+                    'custom_attributes' => ['description' => '<p>Fits 74-on models; casting 13-52; Updated 2026-12-23; #10-24 screw.</p>'],
+                    'variation_option_labels' => ['fitment_option' => "'74-on"],
+                ],
+                [
+                    'sku' => 'EDGE-OK-MULTI',
+                    'name' => 'Kit 1968-1969 & 1970-1972',
+                    'status' => 1,
+                    'custom_attributes' => ['description' => '<p>Fits 1968-1969 and 1970-1972.</p>'],
+                    'variation_option_labels' => ['fitment_option' => '70-72'],
+                ],
+                // Open-ended vs bounded must flag mismatch
+                [
+                    'sku' => 'EDGE-OPEN-MISMATCH',
+                    'name' => 'Kit 1974-1981',
+                    'status' => 1,
+                    'custom_attributes' => ['description' => '<p>Fits 1974-1981 only.</p>'],
+                    'variation_option_labels' => ['fitment_option' => '1974-up'],
+                ],
+            ],
         );
+        $edgeMismatches = collect($edgeRes['catalog_inconsistencies'])
+            ->firstWhere('rule', 'catalog_inconsistency.fitment_year_conflict')['evidence']['mismatched_children'] ?? [];
+        $this->assertSame(['EDGE-OPEN-MISMATCH'], array_column($edgeMismatches, 'child_sku'));
+
+        // Neutral template leaves automotive year checking disabled by default for non-automotive customers (e.g. Cambro).
+        $neutral = $validator->neutralTemplate();
+        $this->assertFalse($neutral['rules']['catalog_inconsistency_rules']['check_variation_year_range_mismatch']);
+        $nonAuto = $validator->evaluateProductCompliance(
+            [
+                'sku' => 'CAM-500',
+                'name' => 'CAM-500 1973-1981 Tray',
+                'type_id' => 'configurable',
+                'status' => 1,
+                'visibility' => 4,
+                'custom_attributes' => ['description' => '<p>Commercial tray.</p>'],
+            ],
+            $neutral['rules'],
+            'en_us',
+            [[
+                'sku' => 'CAM-500-A',
+                'name' => 'CAM-500-A 1973-1981',
+                'status' => 1,
+                'custom_attributes' => ['description' => '<p>Fits 1973-1981 tray.</p>'],
+                'variation_option_labels' => ['opt' => '1973-76'],
+            ]],
+        );
+        $this->assertNull(collect($nonAuto['catalog_inconsistencies'])->firstWhere('rule', 'catalog_inconsistency.fitment_year_conflict'));
     }
 
     public function test_filament_integration_three_section_ui_redacts_secrets_and_preserves_encrypted_tokens_on_blank_edit(): void

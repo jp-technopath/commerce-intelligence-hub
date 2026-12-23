@@ -36,7 +36,7 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
 
     public int $tries = 1;
 
-    public int $timeout = 90;
+    public int $timeout = 180;
 
     /**
      * @param  array<string, mixed>  $proposedFields
@@ -78,6 +78,21 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
 
                 $tracker->recordAuditEvent(
                     eventType: 'mcp_pilot_product_inspection',
+                    status: 'success',
+                    httpStatus: 200,
+                    client: $client,
+                    params: $payload,
+                    correlationId: $this->auditId,
+                );
+
+                return;
+            }
+
+            if ($this->operation === 'phase4a_acceptance') {
+                $payload = $this->runPhase4aAcceptance($client, $catalogReader);
+
+                $tracker->recordAuditEvent(
+                    eventType: 'mcp_phase4a_acceptance',
                     status: 'success',
                     httpStatus: 200,
                     client: $client,
@@ -214,6 +229,7 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         } catch (\Throwable $e) {
             $errorEventType = match ($this->operation) {
                 'inspect' => 'mcp_pilot_product_inspection',
+                'phase4a_acceptance' => 'mcp_phase4a_acceptance',
                 'publish' => 'mcp_pilot_publish_result',
                 'prepare_rollback' => 'mcp_pilot_rollback_prepared',
                 default => 'mcp_pilot_proposal_result',
@@ -401,5 +417,240 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         }
 
         return $out;
+    }
+
+    /**
+     * Strictly read-only Cloud Phase 4A acceptance run covering config v7,
+     * server-side role/tool matrix, cold & warm benchmarks, category pagination,
+     * and live SKU validation (BK107WS, BK149WS, R26008CS1, 025903HP_DLX, R36008EF(4WD)).
+     *
+     * @return array<string, mixed>
+     */
+    private function runPhase4aAcceptance(
+        Client $client,
+        MagentoCatalogReadService $catalogReader,
+    ): array {
+        $integration = Integration::query()
+            ->where('client_id', $client->id)
+            ->where('integration_type', IntegrationType::AdobeCommerce->value)
+            ->where('status', IntegrationStatus::Active->value)
+            ->orderBy('id')
+            ->firstOrFail();
+
+        $reader = $catalogReader->forIntegration($integration);
+        $contextService = app(\App\Services\Mcp\McpCustomerContextService::class);
+        $authService = app(\App\Services\Mcp\McpAuthorizationService::class);
+
+        $resolvedContext = $contextService->resolveForClient($client);
+        $targetUserIds = [2, 4, 907, 6];
+        $roleMatrix = [];
+
+        $server = new \App\Mcp\Servers\ForgeDiagnosticServer();
+        $toolClasses = (new \ReflectionProperty($server, 'tools'))->getValue($server);
+        $prevClientAttr = request()->attributes->get('mcp_client');
+        $prevUserAttr = request()->attributes->get('mcp_user');
+
+        foreach ($targetUserIds as $uid) {
+            $u = User::query()->find($uid);
+            if (! $u instanceof User) {
+                $roleMatrix[(string) $uid] = ['found' => false];
+
+                continue;
+            }
+
+            request()->attributes->set('mcp_client', $client);
+            request()->attributes->set('mcp_user', $u);
+
+            $registeredTools = [];
+            if ($authService->isUserAuthorizedForClient($u, $client)) {
+                foreach ($toolClasses as $toolClass) {
+                    $tool = app($toolClass);
+                    if (method_exists($tool, 'shouldRegister') ? $tool->shouldRegister() : true) {
+                        $registeredTools[] = $tool->name();
+                    }
+                }
+            }
+
+            $roleMatrix[(string) $uid] = [
+                'found' => true,
+                'name' => $u->name,
+                'is_internal_staff' => $u->isInternalStaff(),
+                'is_client_only' => $u->isClientOnly(),
+                'client_access' => $authService->isUserAuthorizedForClient($u, $client),
+                'permissions' => [
+                    'mcp.catalog_read' => $authService->userHasMcpPermission($u, $client, 'mcp.catalog_read'),
+                    'mcp.content_propose' => $authService->userHasMcpPermission($u, $client, 'mcp.content_propose'),
+                    'mcp.content_review' => $authService->userHasMcpPermission($u, $client, 'mcp.content_review'),
+                    'mcp.content_approve' => $authService->userHasMcpPermission($u, $client, 'mcp.content_approve'),
+                    'mcp.content_publish' => $authService->userHasMcpPermission($u, $client, 'mcp.content_publish'),
+                    'mcp.config_publish' => $authService->userHasMcpPermission($u, $client, 'mcp.config_publish'),
+                ],
+                'registered_tool_count' => count($registeredTools),
+                'registered_tools' => $registeredTools,
+            ];
+        }
+
+        request()->attributes->set('mcp_client', $prevClientAttr);
+        request()->attributes->set('mcp_user', $prevUserAttr);
+
+        return ClientScopeContext::forClient($client, function () use ($client, $reader, $resolvedContext, $roleMatrix): array {
+            $cacheVerKey = "mcp_cat_ver:c{$client->id}";
+            $currentVer = (int) \Illuminate\Support\Facades\Cache::get($cacheVerKey, 1);
+            \Illuminate\Support\Facades\Cache::put($cacheVerKey, $currentVer + 1, now()->addHours(12));
+
+            // 1. Single-SKU cold vs warm latency (BK107WS)
+            $t0 = hrtime(true);
+            $singleCold = $reader->getProductDetails($client, 'BK107WS', $this->storeCode);
+            $singleColdMs = round((hrtime(true) - $t0) / 1e6, 2);
+
+            $t0 = hrtime(true);
+            $singleWarm = $reader->getProductDetails($client, 'BK107WS', $this->storeCode);
+            $singleWarmMs = round((hrtime(true) - $t0) / 1e6, 2);
+
+            // 2. Discover 20 real distinct SKUs (5 named SKUs + 15 from live catalog) and measure cold vs warm 20-SKU batch
+            $searchSample = $reader->searchProducts($client, ['store_code' => $this->storeCode, 'page_size' => 25, 'page' => 1]);
+            $targetFive = ['BK107WS', 'BK149WS', 'R26008CS1', '025903HP_DLX', 'R36008EF(4WD)'];
+            $batchSkus = $targetFive;
+            foreach ((array) ($searchSample['items'] ?? []) as $searchItem) {
+                $candidateSku = trim((string) ($searchItem['sku'] ?? ''));
+                if ($candidateSku !== '' && ! in_array($candidateSku, $batchSkus, true)) {
+                    $batchSkus[] = $candidateSku;
+                }
+                if (count($batchSkus) >= 20) {
+                    break;
+                }
+            }
+
+            // Advance epoch so all 20 batch SKUs start cold
+            $currentVer = (int) \Illuminate\Support\Facades\Cache::get($cacheVerKey, 2);
+            \Illuminate\Support\Facades\Cache::put($cacheVerKey, $currentVer + 1, now()->addHours(12));
+
+            $t0 = hrtime(true);
+            $batchCold = $reader->getProductsDetailsBatch($client, $batchSkus, $this->storeCode);
+            $batchColdMs = round((hrtime(true) - $t0) / 1e6, 2);
+
+            $t0 = hrtime(true);
+            $batchWarm = $reader->getProductsDetailsBatch($client, $batchSkus, $this->storeCode);
+            $batchWarmMs = round((hrtime(true) - $t0) / 1e6, 2);
+
+            // 3. Full category hierarchy cold full-tree fetch + page 2 pagination + duplicate candidate detection
+            $t0 = hrtime(true);
+            $catP1 = $reader->getCategories($client, ['store_code' => $this->storeCode, 'view_mode' => 'flat', 'page' => 1, 'page_size' => 200]);
+            $catColdMs = round((hrtime(true) - $t0) / 1e6, 2);
+
+            $t0 = hrtime(true);
+            $catP2 = $reader->getCategories($client, ['store_code' => $this->storeCode, 'view_mode' => 'flat', 'page' => 2, 'page_size' => 200]);
+            $catWarmP2Ms = round((hrtime(true) - $t0) / 1e6, 2);
+
+            $t0 = hrtime(true);
+            $catDups = $reader->getCategories($client, ['store_code' => $this->storeCode, 'include_duplicate_candidates' => true]);
+            $catDupsMs = round((hrtime(true) - $t0) / 1e6, 2);
+
+            // 4. Deep validation on the 5 named SKUs + configurable children for R26008CS1 & 025903HP_DLX
+            $batchBySku = [];
+            foreach ((array) ($batchCold['items'] ?? []) as $entry) {
+                $batchBySku[(string) ($entry['sku'] ?? '')] = $entry;
+            }
+
+            $fiveSkusReport = [];
+            foreach ($targetFive as $sku) {
+                $entry = $batchBySku[$sku] ?? $reader->getProductDetails($client, $sku, $this->storeCode);
+                $p = (array) ($entry['product'] ?? []);
+                $rc = (array) ($entry['rule_compliance'] ?? []);
+                $fiveSkusReport[$sku] = [
+                    'found' => $p !== [],
+                    'name' => $p['name'] ?? null,
+                    'type_id' => $p['type_id'] ?? null,
+                    'price' => $p['price'] ?? null,
+                    'status' => $p['status'] ?? null,
+                    'visibility' => $p['visibility'] ?? null,
+                    'compliant' => $rc['compliant'] ?? null,
+                    'pagebuilder_detected' => $rc['pagebuilder_detected'] ?? false,
+                    'mandatory_failures' => $rc['mandatory_failures'] ?? [],
+                    'advisory_recommendations' => $rc['advisory_recommendations'] ?? [],
+                    'catalog_inconsistencies' => $rc['catalog_inconsistencies'] ?? [],
+                ];
+            }
+
+            $r26Children = $reader->getConfigurableProductChildren($client, 'R26008CS1', $this->storeCode, includeOptionLabels: true);
+            $hpChildren = $reader->getConfigurableProductChildren($client, '025903HP_DLX', $this->storeCode, includeOptionLabels: true);
+
+            return [
+                'operation' => 'phase4a_acceptance',
+                'store_code' => $this->storeCode,
+                'active_config' => [
+                    'version' => $resolvedContext['configuration_version'],
+                    'config_hash' => $resolvedContext['config_hash'],
+                    't5_terminology' => $resolvedContext['knowledge']['mcp_catalog_knowledge']['terminology']['Non-World Class vs. World Class (T5)'] ?? null,
+                    'locked_content_fields' => $resolvedContext['rules']['write_protection_rules']['locked_content_fields'] ?? [],
+                    'policy' => [
+                        'require_distinct_approver' => $resolvedContext['policy']['require_distinct_approver'] ?? null,
+                        'self_approval_exception_user_ids' => $resolvedContext['policy']['self_approval_exception_user_ids'] ?? null,
+                        'read_only_mode' => $resolvedContext['policy']['read_only_mode'] ?? null,
+                        'writes_enabled' => $resolvedContext['policy']['writes_enabled'] ?? null,
+                        'proposals_enabled' => $resolvedContext['policy']['proposals_enabled'] ?? null,
+                        'internal_staff_only' => $resolvedContext['policy']['internal_staff_only'] ?? null,
+                        'allowed_user_ids' => $resolvedContext['policy']['allowed_user_ids'] ?? null,
+                        'max_bulk_product_skus' => $resolvedContext['policy']['max_bulk_product_skus'] ?? null,
+                        'allowed_store_views' => $resolvedContext['policy']['allowed_store_views'] ?? null,
+                        'writable_store_views' => $resolvedContext['policy']['writable_store_views'] ?? null,
+                        'allowed_tools_count' => count((array) ($resolvedContext['policy']['allowed_tools'] ?? [])),
+                    ],
+                ],
+                'role_matrix' => $roleMatrix,
+                'benchmarks' => [
+                    'single_sku_bk107ws' => [
+                        'cold_ms' => $singleColdMs,
+                        'warm_ms' => $singleWarmMs,
+                        'cache_hit_warm' => $singleWarm['product']['sku'] === 'BK107WS',
+                    ],
+                    'batch_20_skus' => [
+                        'skus_requested' => count($batchSkus),
+                        'skus_list' => $batchSkus,
+                        'cold_ms' => $batchColdMs,
+                        'warm_ms' => $batchWarmMs,
+                        'cold_found_count' => $batchCold['found_count'] ?? 0,
+                        'cold_error_count' => $batchCold['error_count'] ?? 0,
+                        'warm_found_count' => $batchWarm['found_count'] ?? 0,
+                    ],
+                    'categories_pagination' => [
+                        'cold_page1_ms' => $catColdMs,
+                        'warm_page2_ms' => $catWarmP2Ms,
+                        'warm_duplicates_ms' => $catDupsMs,
+                        'total_nodes' => $catP1['pagination']['total_nodes'] ?? 0,
+                        'total_pages' => $catP1['pagination']['total_pages'] ?? 0,
+                        'page1_returned' => count((array) ($catP1['nodes'] ?? [])),
+                        'page2_returned' => count((array) ($catP2['nodes'] ?? [])),
+                        'page2_sample_breadcrumbs' => array_values(array_map(
+                            static fn (array $n): string => (string) ($n['breadcrumb'] ?? ''),
+                            array_slice((array) ($catP2['nodes'] ?? []), 0, 5),
+                        )),
+                        'duplicate_candidate_count' => $catDups['advisory_duplicate_candidates']['candidate_count'] ?? 0,
+                    ],
+                ],
+                'five_skus_validation' => $fiveSkusReport,
+                'r26008cs1_configurable' => [
+                    'total_children' => $r26Children['pagination']['total_children'] ?? 0,
+                    'children' => array_map(static fn (array $c): array => [
+                        'sku' => $c['sku'] ?? null,
+                        'name' => $c['name'] ?? null,
+                        'price' => $c['price'] ?? null,
+                        'variation_option_labels' => $c['variation_option_labels'] ?? null,
+                    ], (array) ($r26Children['children'] ?? [])),
+                    'inconsistencies' => $r26Children['rule_compliance']['catalog_inconsistencies'] ?? [],
+                ],
+                '025903hp_dlx_configurable' => [
+                    'total_children' => $hpChildren['pagination']['total_children'] ?? 0,
+                    'variation_options' => $hpChildren['variation_options'] ?? [],
+                    'children' => array_map(static fn (array $c): array => [
+                        'sku' => $c['sku'] ?? null,
+                        'name' => $c['name'] ?? null,
+                        'price' => $c['price'] ?? null,
+                        'variation_option_labels' => $c['variation_option_labels'] ?? null,
+                    ], (array) ($hpChildren['children'] ?? [])),
+                    'inconsistencies' => $hpChildren['rule_compliance']['catalog_inconsistencies'] ?? [],
+                ],
+            ];
+        });
     }
 }

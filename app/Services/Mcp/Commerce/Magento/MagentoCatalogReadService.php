@@ -437,11 +437,11 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
                 sort($attrIds);
                 $attrsRaw = $this->rememberScoped(
                     $client,
-                    'all',
+                    $effectiveStore,
                     'configurable_attr_defs',
                     ['attribute_ids' => $attrIds],
                     $metaTtl,
-                    function () use ($client, $attrIds, $allowShared): array {
+                    function () use ($client, $effectiveStore, $attrIds, $allowShared): array {
                         $query = [
                             'searchCriteria[currentPage]' => 1,
                             'searchCriteria[pageSize]' => count($attrIds),
@@ -453,7 +453,7 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
                         }
 
                         return $this->httpClient($client)->getJson(
-                            '/rest/all/V1/products/attributes',
+                            "/rest/{$effectiveStore}/V1/products/attributes",
                             $query,
                             $client,
                             $allowShared,
