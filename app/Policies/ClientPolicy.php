@@ -9,14 +9,22 @@ class ClientPolicy
 {
     public function viewAny(User $user): bool
     {
+        if (! $user->isInternalStaff()) {
+            return false;
+        }
+
         return $user->hasPermission('clients.view_any')
-            || count($user->getAssignedClientIds()) > 0;
+            || $user->hasPermission('clients.view');
     }
 
     public function view(User $user, Client $client): bool
     {
         if ($user->isSuperAdmin()) {
             return true;
+        }
+
+        if (! $user->isInternalStaff()) {
+            return false;
         }
 
         $assignedIds = $user->getAssignedClientIds();
@@ -26,6 +34,10 @@ class ClientPolicy
 
     public function create(User $user): bool
     {
+        if (! $user->isInternalStaff()) {
+            return false;
+        }
+
         return $user->hasPermission('clients.create');
     }
 
@@ -33,6 +45,10 @@ class ClientPolicy
     {
         if ($user->isSuperAdmin()) {
             return true;
+        }
+
+        if (! $user->isInternalStaff()) {
+            return false;
         }
 
         $assignedIds = $user->getAssignedClientIds();
@@ -45,6 +61,10 @@ class ClientPolicy
     {
         if ($user->isSuperAdmin()) {
             return true;
+        }
+
+        if (! $user->isInternalStaff()) {
+            return false;
         }
 
         $assignedIds = $user->getAssignedClientIds();

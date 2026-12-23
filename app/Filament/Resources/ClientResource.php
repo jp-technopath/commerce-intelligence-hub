@@ -42,12 +42,40 @@ class ClientResource extends Resource
             return true;
         }
 
-        // Hide Clients management resource from client portal users
-        if ($user->isClientOnly()) {
+        // Hide Clients management resource from external users
+        if (! $user->isInternalStaff()) {
             return false;
         }
 
         return $user->hasPermission('clients.view_any') || $user->hasPermission('clients.view');
+    }
+
+    public static function canCreate(): bool
+    {
+        /** @var User|null $user */
+        $user = auth()->user();
+
+        return $user instanceof User && $user->isInternalStaff() && $user->hasPermission('clients.create');
+    }
+
+    public static function canEdit(\Illuminate\Database\Eloquent\Model $record): bool
+    {
+        /** @var User|null $user */
+        $user = auth()->user();
+
+        return $user instanceof User
+            && $user->isInternalStaff()
+            && $user->can('update', $record);
+    }
+
+    public static function canDelete(\Illuminate\Database\Eloquent\Model $record): bool
+    {
+        /** @var User|null $user */
+        $user = auth()->user();
+
+        return $user instanceof User
+            && $user->isInternalStaff()
+            && $user->can('delete', $record);
     }
 
     public static function getEloquentQuery(): Builder

@@ -9,8 +9,13 @@ class IntegrationPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->hasPermission('integrations.view_any')
-            || count($user->getAssignedClientIds()) > 0;
+        if (! $user->isInternalStaff()) {
+            return false;
+        }
+
+        return $user->isSuperAdmin()
+            || $user->hasPermission('integrations.view_any')
+            || $user->hasPermission('integrations.view');
     }
 
     public function view(User $user, Integration $integration): bool
@@ -19,13 +24,22 @@ class IntegrationPolicy
             return true;
         }
 
-        $assignedClientIds = $user->getAssignedClientIds();
+        if (! $user->isInternalStaff()) {
+            return false;
+        }
 
-        return in_array('*', $assignedClientIds) || in_array($integration->client_id, $assignedClientIds);
+        $assignedClientIds = $user->getAssignedClientIds();
+        $isAssigned = in_array('*', $assignedClientIds) || in_array($integration->client_id, $assignedClientIds);
+
+        return $isAssigned && ($user->hasPermission('integrations.view', $integration->client_id) || $user->hasPermission('integrations.view_any', $integration->client_id));
     }
 
     public function create(User $user): bool
     {
+        if (! $user->isInternalStaff()) {
+            return false;
+        }
+
         return $user->hasPermission('integrations.create');
     }
 
@@ -33,6 +47,10 @@ class IntegrationPolicy
     {
         if ($user->isSuperAdmin()) {
             return true;
+        }
+
+        if (! $user->isInternalStaff()) {
+            return false;
         }
 
         $assignedClientIds = $user->getAssignedClientIds();
@@ -45,6 +63,10 @@ class IntegrationPolicy
     {
         if ($user->isSuperAdmin()) {
             return true;
+        }
+
+        if (! $user->isInternalStaff()) {
+            return false;
         }
 
         $assignedClientIds = $user->getAssignedClientIds();

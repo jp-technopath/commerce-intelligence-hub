@@ -29,8 +29,8 @@ class PmConnectionResource extends Resource
 
         if ($user->isSuperAdmin()) return true;
 
-        // Hide PM Integrations from client portal users
-        if ($user->isClientOnly()) {
+        // Hide PM Integrations from non-internal users
+        if (! $user->isInternalStaff()) {
             return false;
         }
 

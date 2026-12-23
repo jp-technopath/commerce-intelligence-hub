@@ -9,12 +9,15 @@ use App\Services\Connectors\GA4Connector;
 use App\Filament\Resources\IntegrationResource\Pages;
 use App\Filament\Resources\IntegrationResource\RelationManagers;
 use App\Models\Integration;
+use App\Models\McpAuditLog;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\HtmlString;
 
 class IntegrationResource extends Resource
 {
@@ -27,16 +30,39 @@ class IntegrationResource extends Resource
     {
         /** @var \App\Models\User|null $user */
         $user = auth()->user();
-        if (! $user) return false;
-
-        if ($user->isSuperAdmin()) return true;
-
-        // Hide Integrations from client portal users
-        if ($user->isClientOnly()) {
+        if (! $user || ! $user->isInternalStaff()) {
             return false;
         }
 
-        return $user->hasPermission('integrations.view_any') || count($user->getAssignedClientIds()) > 0;
+        if ($user->isSuperAdmin()) {
+            return true;
+        }
+
+        return $user->hasPermission('integrations.view_any') || $user->hasPermission('integrations.view');
+    }
+
+    public static function canCreate(): bool
+    {
+        /** @var \App\Models\User|null $user */
+        $user = auth()->user();
+
+        return $user !== null && $user->isInternalStaff() && $user->hasPermission('integrations.create');
+    }
+
+    public static function canEdit(\Illuminate\Database\Eloquent\Model $record): bool
+    {
+        /** @var \App\Models\User|null $user */
+        $user = auth()->user();
+
+        return $user !== null && $user->isInternalStaff() && $user->can('update', $record);
+    }
+
+    public static function canDelete(\Illuminate\Database\Eloquent\Model $record): bool
+    {
+        /** @var \App\Models\User|null $user */
+        $user = auth()->user();
+
+        return $user !== null && $user->isInternalStaff() && $user->can('delete', $record);
     }
 
     public static function getEloquentQuery(): \Illuminate\Database\Eloquent\Builder
@@ -45,8 +71,16 @@ class IntegrationResource extends Resource
         /** @var \App\Models\User|null $currentUser */
         $currentUser = \Illuminate\Support\Facades\Auth::user();
 
-        if (! $currentUser || $currentUser->isSuperAdmin()) {
+        if (! $currentUser) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        if ($currentUser->isSuperAdmin()) {
             return $query;
+        }
+
+        if (! $currentUser->isInternalStaff()) {
+            return $query->whereRaw('1 = 0');
         }
 
         $assignedClientIds = $currentUser->getAssignedClientIds();
@@ -82,6 +116,10 @@ class IntegrationResource extends Resource
                 ->columns(2),
 
             static::getCredentialsFormSchema(),
+
+            static::getAdobeCommerceReadMcpSection(),
+
+            static::getAdobeCommerceWriteMcpSection(),
 
             Forms\Components\Section::make('Settings')
                 ->schema([
@@ -275,14 +313,14 @@ class IntegrationResource extends Resource
 
     public static function getCredentialsFormSchema(): Forms\Components\Section
     {
-        return Forms\Components\Section::make('Credentials')
-            ->description('All credentials are stored encrypted at rest and never appear in logs or sync output.')
+        return Forms\Components\Section::make('Credentials & Existing Data Synchronization')
+            ->description('All credentials are stored encrypted at rest. Secret values are never sent back to the browser after saving; leave blank to keep existing secrets.')
             ->schema([
                 Forms\Components\TextInput::make('shopify_access_token')
                     ->label('Access Token')
                     ->helperText('Custom App Access Token from your Shopify Partner dashboard.')
                     ->password()
-                    ->revealable()
+                    ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['access_token']) ? 'Saved (encrypted) — enter new token to replace' : '')
                     ->visible(fn (Forms\Get $get) => $get('integration_type') === 'shopify'),
 
                 Forms\Components\TextInput::make('shopify_shop_domain')
@@ -290,80 +328,38 @@ class IntegrationResource extends Resource
                     ->helperText('e.g. your-store.myshopify.com')
                     ->visible(fn (Forms\Get $get) => $get('integration_type') === 'shopify'),
 
-                // ── Adobe Commerce (Admin REST API or Integration Token) ──
+                // ── Adobe Commerce: Existing Data Synchronization ──
+                Forms\Components\Placeholder::make('adobe_sync_status_badge')
+                    ->label('Existing Data Synchronization Status')
+                    ->content(fn (?Integration $record): HtmlString => static::renderSyncStatusBadge($record))
+                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce')
+                    ->columnSpanFull(),
+
                 Forms\Components\TextInput::make('adobe_base_url')
                     ->label('Store Base URL')
                     ->helperText('e.g. https://your-store.com (no trailing slash)')
                     ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
 
                 Forms\Components\TextInput::make('adobe_access_token')
-                    ->label('Integration Access Token (Optional)')
-                    ->helperText('Generated in Magento Admin → System → Integrations → Add New Integration. Bypasses 2FA & password locks.')
+                    ->label('Sync Integration Access Token')
+                    ->helperText('Used by background commerce syncs only. Leave blank when editing to preserve the existing encrypted token.')
                     ->password()
-                    ->revealable()
+                    ->placeholder(fn (?Integration $record): string => (! empty($record?->credentials_json['access_token']) || ! empty($record?->credentials_json['bearer_token'])) ? 'Saved (encrypted) — enter new token to replace' : 'Paste Magento sync integration token')
                     ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
 
-                Forms\Components\TextInput::make('adobe_mcp_access_token')
-                    ->label('Dedicated MCP Read-Only Integration Token (Optional)')
-                    ->helperText('Least-privilege read-only Magento Integration token scoped strictly to Catalog, Inventory, Attributes, Categories, and Store Views (no Orders/Customers).')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
+                Forms\Components\Fieldset::make('Legacy Admin Authentication (Fallback Only)')
+                    ->schema([
+                        Forms\Components\TextInput::make('adobe_admin_username')
+                            ->label('Admin Username')
+                            ->helperText('Magento admin user with REST API access (only if not using an Integration Access Token).'),
 
-                Forms\Components\TextInput::make('adobe_mcp_consumer_key')
-                    ->label('MCP OAuth 1.0a Consumer Key (Optional)')
-                    ->helperText('Required only when Magento disables standalone integration Bearer tokens (OAuth 1.0a HMAC-SHA256).')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
-
-                Forms\Components\TextInput::make('adobe_mcp_consumer_secret')
-                    ->label('MCP OAuth 1.0a Consumer Secret (Optional)')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
-
-                Forms\Components\TextInput::make('adobe_mcp_access_token_secret')
-                    ->label('MCP OAuth 1.0a Access Token Secret (Optional)')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
-
-                Forms\Components\TextInput::make('adobe_mcp_write_access_token')
-                    ->label('Dedicated MCP Content Write Token (Optional, Phase 3)')
-                    ->helperText('Separate Magento Integration token strictly scoped to Product Content PUT writes (no Orders, Customers PII, Pricing, or Delete ACLs). Must differ from sync and read-only tokens.')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
-
-                Forms\Components\TextInput::make('adobe_mcp_write_consumer_key')
-                    ->label('MCP Write OAuth 1.0a Consumer Key (Optional)')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
-
-                Forms\Components\TextInput::make('adobe_mcp_write_consumer_secret')
-                    ->label('MCP Write OAuth 1.0a Consumer Secret (Optional)')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
-
-                Forms\Components\TextInput::make('adobe_mcp_write_access_token_secret')
-                    ->label('MCP Write OAuth 1.0a Access Token Secret (Optional)')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
-
-                Forms\Components\TextInput::make('adobe_admin_username')
-                    ->label('Admin Username')
-                    ->helperText('Magento admin user with REST API access (if not using Integration Access Token above)')
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
-
-                Forms\Components\TextInput::make('adobe_admin_password')
-                    ->label('Admin Password')
-                    ->password()
-                    ->revealable()
-                    ->visible(fn (Forms\Get $get) => $get('integration_type') === 'adobe_commerce'),
+                        Forms\Components\TextInput::make('adobe_admin_password')
+                            ->label('Admin Password')
+                            ->password()
+                            ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['admin_password']) ? 'Saved (encrypted) — leave blank to keep existing' : ''),
+                    ])
+                    ->visible(fn (Forms\Get $get): bool => $get('integration_type') === 'adobe_commerce')
+                    ->columnSpanFull(),
 
                 // Step 1: Property ID (always needed)
                 Forms\Components\TextInput::make('ga4_property_id')
@@ -524,13 +520,13 @@ class IntegrationResource extends Resource
                     ->revealable()
                     ->visible(fn (Forms\Get $get) => $get('integration_type') === 'klaviyo'),
 
-                // ── Raw JSON (hidden for GA4 — OAuth handles it) ──────────
+                // ── Raw JSON (hidden for GA4, New Relic, Klaviyo & Adobe Commerce — secrets redacted from browser) ──
                 Forms\Components\Textarea::make('credentials_json')
                     ->label('Raw Credentials JSON (Advanced)')
                     ->helperText('Stored encrypted at rest. For GA4 use the Authorize button above.')
                     ->rows(3)
                     ->columnSpanFull()
-                    ->hidden(fn (Forms\Get $get) => in_array($get('integration_type'), ['ga4', 'new_relic', 'klaviyo']))
+                    ->hidden(fn (Forms\Get $get) => in_array($get('integration_type'), ['ga4', 'new_relic', 'klaviyo', 'adobe_commerce']))
                     ->dehydrateStateUsing(function ($state) {
                         if (is_array($state)) {
                             return $state;
@@ -542,6 +538,184 @@ class IntegrationResource extends Resource
                         return null;
                     }),
             ]);
+    }
+
+    public static function getAdobeCommerceReadMcpSection(): Forms\Components\Section
+    {
+        return Forms\Components\Section::make('Adobe Commerce — MCP Read-Only Access')
+            ->description('Least-privilege Magento credentials used solely for GET catalog, attribute, category, store-view, and stock reads via MCP.')
+            ->schema([
+                Forms\Components\Placeholder::make('adobe_mcp_read_status_badge')
+                    ->label('MCP Read Credential Verification')
+                    ->content(fn (?Integration $record): HtmlString => static::renderMcpVerificationBadge($record, 'read'))
+                    ->columnSpanFull(),
+
+                Forms\Components\Select::make('adobe_mcp_auth_mode')
+                    ->label('Read Authentication Method')
+                    ->options([
+                        'bearer' => 'Bearer Integration Token (Default)',
+                        'oauth1' => 'Advanced: OAuth 1.0a (HMAC-SHA256)',
+                    ])
+                    ->default('bearer')
+                    ->live()
+                    ->helperText('Use OAuth 1.0a only if Magento disables standalone Integration Bearer tokens.'),
+
+                Forms\Components\TextInput::make('adobe_mcp_access_token')
+                    ->label('Dedicated MCP Read Access Token')
+                    ->password()
+                    ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['mcp_access_token']) ? 'Saved (encrypted) — leave blank to keep existing' : 'Paste Magento MCP read-only token')
+                    ->helperText('Must exclude Orders, Customers PII, and write ACLs.'),
+
+                Forms\Components\Fieldset::make('Advanced OAuth 1.0a Credentials (MCP Read)')
+                    ->schema([
+                        Forms\Components\TextInput::make('adobe_mcp_consumer_key')
+                            ->label('Consumer Key')
+                            ->password()
+                            ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['mcp_consumer_key']) ? 'Saved (encrypted) — leave blank to keep' : ''),
+
+                        Forms\Components\TextInput::make('adobe_mcp_consumer_secret')
+                            ->label('Consumer Secret')
+                            ->password()
+                            ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['mcp_consumer_secret']) ? 'Saved (encrypted) — leave blank to keep' : ''),
+
+                        Forms\Components\TextInput::make('adobe_mcp_access_token_secret')
+                            ->label('Access Token Secret')
+                            ->password()
+                            ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['mcp_access_token_secret']) ? 'Saved (encrypted) — leave blank to keep' : ''),
+                    ])
+                    ->visible(fn (Forms\Get $get): bool => $get('adobe_mcp_auth_mode') === 'oauth1')
+                    ->columns(3)
+                    ->columnSpanFull(),
+            ])
+            ->visible(fn (Forms\Get $get): bool => $get('integration_type') === 'adobe_commerce')
+            ->collapsible();
+    }
+
+    public static function getAdobeCommerceWriteMcpSection(): Forms\Components\Section
+    {
+        return Forms\Components\Section::make('Adobe Commerce — MCP Controlled Write Access')
+            ->description('Dedicated write credentials kept strictly separate from Sync and Read tokens. Live writes remain blocked unless Forge write kill switches are enabled.')
+            ->schema([
+                Forms\Components\Placeholder::make('adobe_mcp_write_status_badge')
+                    ->label('MCP Write Credential & Governance Status')
+                    ->content(fn (?Integration $record): HtmlString => static::renderMcpVerificationBadge($record, 'write'))
+                    ->columnSpanFull(),
+
+                Forms\Components\Select::make('adobe_mcp_write_auth_mode')
+                    ->label('Write Authentication Method')
+                    ->options([
+                        'bearer' => 'Bearer Integration Token (Default)',
+                        'oauth1' => 'Advanced: OAuth 1.0a (HMAC-SHA256)',
+                    ])
+                    ->default('bearer')
+                    ->live(),
+
+                Forms\Components\TextInput::make('adobe_mcp_write_access_token')
+                    ->label('Dedicated MCP Content Write Token')
+                    ->password()
+                    ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['mcp_write_access_token']) ? 'Saved (encrypted) — leave blank to keep existing' : 'Paste Magento MCP write token')
+                    ->helperText('Strictly scoped to Product Content PUT updates (no Orders, Customers PII, Pricing, or Delete ACLs).'),
+
+                Forms\Components\Fieldset::make('Advanced OAuth 1.0a Credentials (MCP Write)')
+                    ->schema([
+                        Forms\Components\TextInput::make('adobe_mcp_write_consumer_key')
+                            ->label('Write Consumer Key')
+                            ->password()
+                            ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['mcp_write_consumer_key']) ? 'Saved (encrypted) — leave blank to keep' : ''),
+
+                        Forms\Components\TextInput::make('adobe_mcp_write_consumer_secret')
+                            ->label('Write Consumer Secret')
+                            ->password()
+                            ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['mcp_write_consumer_secret']) ? 'Saved (encrypted) — leave blank to keep' : ''),
+
+                        Forms\Components\TextInput::make('adobe_mcp_write_access_token_secret')
+                            ->label('Write Access Token Secret')
+                            ->password()
+                            ->placeholder(fn (?Integration $record): string => ! empty($record?->credentials_json['mcp_write_access_token_secret']) ? 'Saved (encrypted) — leave blank to keep' : ''),
+                    ])
+                    ->visible(fn (Forms\Get $get): bool => $get('adobe_mcp_write_auth_mode') === 'oauth1')
+                    ->columns(3)
+                    ->columnSpanFull(),
+            ])
+            ->visible(fn (Forms\Get $get): bool => $get('integration_type') === 'adobe_commerce')
+            ->collapsible()
+            ->collapsed();
+    }
+
+    public static function renderSyncStatusBadge(?Integration $record): HtmlString
+    {
+        if (! $record) {
+            return new HtmlString('<span class="text-xs text-gray-500">Save the integration to verify connectivity and sync health.</span>');
+        }
+
+        $creds = is_array($record->credentials_json) ? $record->credentials_json : [];
+        $hasSyncToken = ! empty($creds['access_token']) || ! empty($creds['bearer_token']) || (! empty($creds['admin_username']) && ! empty($creds['admin_password']));
+        $statusLabel = $record->status instanceof IntegrationStatus ? $record->status->label() : (string) $record->status;
+        $lastSync = $record->last_sync_at ? $record->last_sync_at->diffForHumans() . ' (' . $record->last_sync_at->toDateTimeString() . ')' : 'Never';
+        $badgeClass = $hasSyncToken ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800';
+        $tokenText = $hasSyncToken ? 'Configured (Encrypted)' : 'Not Configured';
+
+        return new HtmlString(
+            '<div class="flex flex-wrap items-center gap-3 rounded-lg border border-gray-200 bg-gray-50 p-3 text-xs dark:border-gray-700 dark:bg-gray-800">'
+            . '<span class="inline-flex items-center rounded-full px-2.5 py-0.5 font-semibold ' . $badgeClass . '">' . e($tokenText) . '</span>'
+            . '<span><strong>Integration Status:</strong> ' . e($statusLabel) . '</span>'
+            . '<span><strong>Last Sync:</strong> ' . e($lastSync) . '</span>'
+            . '</div>'
+        );
+    }
+
+    public static function renderMcpVerificationBadge(?Integration $record, string $mode): HtmlString
+    {
+        if (! $record) {
+            return new HtmlString('<span class="text-xs text-gray-500">Not configured yet.</span>');
+        }
+
+        $creds = is_array($record->credentials_json) ? $record->credentials_json : [];
+        $hasCreds = $mode === 'write'
+            ? ! empty($creds['mcp_write_access_token'])
+            : ! empty($creds['mcp_access_token']);
+        $hasOAuth = $mode === 'write'
+            ? (! empty($creds['mcp_write_consumer_key']) && ! empty($creds['mcp_write_consumer_secret']) && ! empty($creds['mcp_write_access_token_secret']))
+            : (! empty($creds['mcp_consumer_key']) && ! empty($creds['mcp_consumer_secret']) && ! empty($creds['mcp_access_token_secret']));
+
+        $latestAudit = null;
+        if (Schema::hasTable('mcp_audit_logs')) {
+            $latestAudit = McpAuditLog::query()
+                ->where('client_id', $record->client_id)
+                ->where('event_type', 'mcp_credential_verification')
+                ->orderByDesc('id')
+                ->limit(15)
+                ->get(['status', 'redacted_params_json', 'created_at'])
+                ->first(static fn (McpAuditLog $log): bool => ($log->redacted_params_json['mode'] ?? 'read') === $mode);
+        }
+
+        $configuredBadge = $hasCreds
+            ? '<span class="inline-flex items-center rounded-full bg-green-100 px-2.5 py-0.5 font-semibold text-green-800">Configured (' . ($hasOAuth ? 'OAuth 1.0a' : 'Bearer') . ')</span>'
+            : '<span class="inline-flex items-center rounded-full bg-gray-100 px-2.5 py-0.5 font-semibold text-gray-700">Not Configured</span>';
+
+        $verifyHtml = '<span class="text-gray-500">No verification run recorded yet.</span>';
+        if ($latestAudit instanceof McpAuditLog) {
+            $p = is_array($latestAudit->redacted_params_json) ? $latestAudit->redacted_params_json : [];
+            $compliant = (bool) ($p['least_privilege_compliant'] ?? false);
+            $verifiedAt = $latestAudit->created_at?->toDateTimeString() ?? '';
+            $verifyHtml = $compliant
+                ? '<span class="text-green-700 font-medium">Least-Privilege Verified (' . e($verifiedAt) . ')</span>'
+                : '<span class="text-amber-700 font-medium">Check Warning / Non-Compliant (' . e($verifiedAt) . ')</span>';
+        }
+
+        $writeNote = '';
+        if ($mode === 'write') {
+            $writesOn = $record->client?->isMcpWritesEnabled() ?? false;
+            $writeNote = '<span><strong>Write Switch:</strong> ' . ($writesOn ? '<span class="text-amber-700 font-semibold">Enabled</span>' : '<span class="text-gray-700">Disabled (Safe Default)</span>') . '</span>';
+        }
+
+        return new HtmlString(
+            '<div class="flex flex-wrap items-center gap-3 rounded-lg border border-gray-200 bg-gray-50 p-3 text-xs dark:border-gray-700 dark:bg-gray-800">'
+            . $configuredBadge
+            . '<span><strong>Last Check:</strong> ' . $verifyHtml . '</span>'
+            . $writeNote
+            . '</div>'
+        );
     }
 
     public static function serializeCredentials(array $data, ?array $existing = []): array
@@ -579,22 +753,27 @@ class IntegrationResource extends Resource
             }
         }
 
+        $nonEmpty = static fn (array $fields): array => array_filter(
+            $fields,
+            static fn (mixed $v): bool => $v !== null && trim((string) $v) !== '',
+        );
+
         if ($integrationType === 'clarity') {
-            $data['credentials_json'] = array_merge($existing, array_filter([
+            $data['credentials_json'] = array_merge($existing, $nonEmpty([
                 'bearer_token' => $data['clarity_bearer_token'] ?? null,
                 'project_id'   => $data['clarity_project_id'] ?? null,
             ]));
         }
 
         if ($integrationType === 'shopify') {
-            $data['credentials_json'] = array_merge($existing, array_filter([
+            $data['credentials_json'] = array_merge($existing, $nonEmpty([
                 'access_token' => $data['shopify_access_token'] ?? null,
                 'shop_domain'  => $data['shopify_shop_domain'] ?? null,
             ]));
         }
 
         if ($integrationType === 'adobe_commerce') {
-            $data['credentials_json'] = array_merge($existing, array_filter([
+            $data['credentials_json'] = array_merge($existing, $nonEmpty([
                 'base_url'                      => $data['adobe_base_url'] ?? null,
                 'access_token'                  => $data['adobe_access_token'] ?? null,
                 'mcp_access_token'              => $data['adobe_mcp_access_token'] ?? null,
@@ -611,14 +790,14 @@ class IntegrationResource extends Resource
         }
 
         if ($integrationType === 'new_relic') {
-            $data['credentials_json'] = array_merge($existing, array_filter([
+            $data['credentials_json'] = array_merge($existing, $nonEmpty([
                 'api_key'        => $data['newrelic_api_key'] ?? null,
                 'application_id' => $data['newrelic_application_id'] ?? null,
             ]));
         }
 
         if ($integrationType === 'klaviyo') {
-            $data['credentials_json'] = array_merge($existing, array_filter([
+            $data['credentials_json'] = array_merge($existing, $nonEmpty([
                 'api_key' => $data['klaviyo_api_key'] ?? null,
             ]));
         }
@@ -630,10 +809,12 @@ class IntegrationResource extends Resource
             $data['shopify_access_token'],
             $data['shopify_shop_domain'],
             $data['adobe_access_token'],
+            $data['adobe_mcp_auth_mode'],
             $data['adobe_mcp_access_token'],
             $data['adobe_mcp_consumer_key'],
             $data['adobe_mcp_consumer_secret'],
             $data['adobe_mcp_access_token_secret'],
+            $data['adobe_mcp_write_auth_mode'],
             $data['adobe_mcp_write_access_token'],
             $data['adobe_mcp_write_consumer_key'],
             $data['adobe_mcp_write_consumer_secret'],
@@ -652,7 +833,7 @@ class IntegrationResource extends Resource
         return $data;
     }
 
-    public static function deserializeCredentials(array $data, ?array $credentials = []): array
+    public static function deserializeCredentials(array $data, ?array $credentials = [], bool $redactSecretsForBrowser = false): array
     {
         $credentials = $credentials ?? [];
         $type = $data['integration_type'] ?? null;
@@ -662,46 +843,71 @@ class IntegrationResource extends Resource
 
         if ($type === 'ga4') {
             $data['ga4_property_id'] = $credentials['property_id'] ?? null;
-            $data['ga4_service_account_json'] = is_array($credentials['service_account_json'] ?? null)
-                ? json_encode($credentials['service_account_json'])
-                : ($credentials['service_account_json'] ?? null);
+            $data['ga4_service_account_json'] = $redactSecretsForBrowser
+                ? null
+                : (is_array($credentials['service_account_json'] ?? null)
+                    ? json_encode($credentials['service_account_json'])
+                    : ($credentials['service_account_json'] ?? null));
         }
 
         if ($type === 'clarity') {
-            $data['clarity_bearer_token'] = $credentials['bearer_token'] ?? null;
+            $data['clarity_bearer_token'] = $redactSecretsForBrowser ? null : ($credentials['bearer_token'] ?? null);
             $data['clarity_project_id']   = $credentials['project_id'] ?? null;
         }
 
         if ($type === 'shopify') {
-            $data['shopify_access_token'] = $credentials['access_token'] ?? null;
+            $data['shopify_access_token'] = $redactSecretsForBrowser ? null : ($credentials['access_token'] ?? null);
             $data['shopify_shop_domain']  = $credentials['shop_domain'] ?? null;
         }
 
         if ($type === 'adobe_commerce') {
-            $data['adobe_base_url']                       = $credentials['base_url'] ?? null;
-            $data['adobe_access_token']                   = $credentials['access_token'] ?? $credentials['bearer_token'] ?? null;
-            $data['adobe_mcp_access_token']               = $credentials['mcp_access_token'] ?? null;
-            $data['adobe_mcp_consumer_key']               = $credentials['mcp_consumer_key'] ?? null;
-            $data['adobe_mcp_consumer_secret']            = $credentials['mcp_consumer_secret'] ?? null;
-            $data['adobe_mcp_access_token_secret']        = $credentials['mcp_access_token_secret'] ?? null;
-            $data['adobe_mcp_write_access_token']         = $credentials['mcp_write_access_token'] ?? null;
-            $data['adobe_mcp_write_consumer_key']         = $credentials['mcp_write_consumer_key'] ?? null;
-            $data['adobe_mcp_write_consumer_secret']      = $credentials['mcp_write_consumer_secret'] ?? null;
-            $data['adobe_mcp_write_access_token_secret']  = $credentials['mcp_write_access_token_secret'] ?? null;
-            $data['adobe_admin_username']                 = $credentials['admin_username'] ?? null;
-            $data['adobe_admin_password']                 = $credentials['admin_password'] ?? null;
+            $hasReadOAuth = ! empty($credentials['mcp_consumer_key'])
+                || ! empty($credentials['mcp_consumer_secret'])
+                || ! empty($credentials['mcp_access_token_secret']);
+            $hasWriteOAuth = ! empty($credentials['mcp_write_consumer_key'])
+                || ! empty($credentials['mcp_write_consumer_secret'])
+                || ! empty($credentials['mcp_write_access_token_secret']);
+
+            $data['adobe_base_url']                = $credentials['base_url'] ?? null;
+            $data['adobe_admin_username']          = $credentials['admin_username'] ?? null;
+            $data['adobe_mcp_auth_mode']           = $hasReadOAuth ? 'oauth1' : 'bearer';
+            $data['adobe_mcp_write_auth_mode']     = $hasWriteOAuth ? 'oauth1' : 'bearer';
+
+            if ($redactSecretsForBrowser) {
+                $data['adobe_access_token']                  = null;
+                $data['adobe_mcp_access_token']              = null;
+                $data['adobe_mcp_consumer_key']              = null;
+                $data['adobe_mcp_consumer_secret']           = null;
+                $data['adobe_mcp_access_token_secret']       = null;
+                $data['adobe_mcp_write_access_token']        = null;
+                $data['adobe_mcp_write_consumer_key']        = null;
+                $data['adobe_mcp_write_consumer_secret']     = null;
+                $data['adobe_mcp_write_access_token_secret'] = null;
+                $data['adobe_admin_password']                = null;
+            } else {
+                $data['adobe_access_token']                  = $credentials['access_token'] ?? $credentials['bearer_token'] ?? null;
+                $data['adobe_mcp_access_token']              = $credentials['mcp_access_token'] ?? null;
+                $data['adobe_mcp_consumer_key']              = $credentials['mcp_consumer_key'] ?? null;
+                $data['adobe_mcp_consumer_secret']           = $credentials['mcp_consumer_secret'] ?? null;
+                $data['adobe_mcp_access_token_secret']       = $credentials['mcp_access_token_secret'] ?? null;
+                $data['adobe_mcp_write_access_token']        = $credentials['mcp_write_access_token'] ?? null;
+                $data['adobe_mcp_write_consumer_key']        = $credentials['mcp_write_consumer_key'] ?? null;
+                $data['adobe_mcp_write_consumer_secret']     = $credentials['mcp_write_consumer_secret'] ?? null;
+                $data['adobe_mcp_write_access_token_secret'] = $credentials['mcp_write_access_token_secret'] ?? null;
+                $data['adobe_admin_password']                = $credentials['admin_password'] ?? null;
+            }
         }
 
         if ($type === 'new_relic') {
-            $data['newrelic_api_key']        = $credentials['api_key'] ?? null;
+            $data['newrelic_api_key']        = $redactSecretsForBrowser ? null : ($credentials['api_key'] ?? null);
             $data['newrelic_application_id'] = $credentials['application_id'] ?? null;
         }
 
         if ($type === 'klaviyo') {
-            $data['klaviyo_api_key'] = $credentials['api_key'] ?? null;
+            $data['klaviyo_api_key'] = $redactSecretsForBrowser ? null : ($credentials['api_key'] ?? null);
         }
 
-        $data['credentials_json'] = ! empty($credentials)
+        $data['credentials_json'] = (! $redactSecretsForBrowser && ! empty($credentials))
             ? json_encode($credentials, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)
             : null;
 

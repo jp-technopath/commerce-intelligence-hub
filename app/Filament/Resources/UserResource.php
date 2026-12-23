@@ -35,11 +35,11 @@ class UserResource extends Resource
 
         if ($user->isSuperAdmin()) return true;
 
-        if ($user->isClientOnly()) {
-            return false;
+        if (! $user->isInternalStaff()) {
+            return $user->hasRole(\App\Models\Role::ROLE_CUSTOMER_ADMIN);
         }
 
-        return $user->hasPermission('users.view_any') || $user->hasPermission('users.view') || $user->hasRole(\App\Models\Role::ROLE_CUSTOMER_ADMIN);
+        return $user->hasPermission('users.view_any') || $user->hasPermission('users.view');
     }
 
     public static function getEloquentQuery(): Builder

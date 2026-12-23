@@ -5,6 +5,7 @@ namespace App\Mcp\Tools\Commerce;
 use App\Models\Client;
 use App\Services\Mcp\Commerce\CommerceCatalogReaderResolver;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
+use Illuminate\Validation\ValidationException;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
 use Laravel\Mcp\ResponseFactory;
@@ -15,8 +16,8 @@ use Laravel\Mcp\Server\Tools\Annotations\IsIdempotent;
 use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 #[Name('get_product_details')]
-#[Title('Get Product Details')]
-#[Description('Fetch detailed normalized product attributes, store-view localized content, and deterministic customer rule-compliance results for a SKU.')]
+#[Title('Get Product Details (Single or Bounded Bulk)')]
+#[Description('Fetch detailed normalized product attributes, store-view localized content, and 3-tier customer rule validation for a single SKU (sku) or up to 20 SKUs in one batched request (skus). Never pass store_code="all" when customer policy restricts store views.')]
 #[IsReadOnly]
 #[IsIdempotent]
 class GetProductDetailsTool extends AbstractCommerceReadTool
@@ -27,22 +28,69 @@ class GetProductDetailsTool extends AbstractCommerceReadTool
     public function schema(JsonSchema $schema): array
     {
         return [
-            'sku' => $schema->string()->description('Exact product SKU to inspect.')->required(),
-            'store_code' => $schema->string()->description('Optional authorized store view code.'),
+            'sku' => $schema->string()->description('Single product SKU to inspect (provide sku or skus).'),
+            'skus' => $schema->array()
+                ->description('Bounded batch of 1 to 20 unique SKUs to inspect in a single call with per-SKU results and errors.')
+                ->items($schema->string()),
+            'store_code' => $schema->string()->description('Optional authorized storefront view code (do not pass "all" when policy restricts store views; call get_store_hierarchy if unsure).'),
         ];
     }
 
     public function handle(Request $request, CommerceCatalogReaderResolver $resolver): Response|ResponseFactory
     {
+        $maxBulk = max(1, min(20, (int) config('mcp.catalog_limits.max_bulk_product_skus', 20)));
+
         $validated = $request->validate([
-            'sku' => ['required', 'string', 'max:128'],
+            'sku' => ['nullable', 'string', 'max:128'],
+            'skus' => ['nullable', 'array', 'min:1', "max:{$maxBulk}"],
+            'skus.*' => ['required', 'string', 'max:128'],
             'store_code' => ['nullable', 'string', 'max:64', 'regex:/^[a-zA-Z0-9_]+$/'],
         ]);
 
-        return $this->runReadTool(function (Client $client) use ($resolver, $validated): array {
-            return $resolver->resolveForClient($client)->getProductDetails(
+        $hasSkusArray = array_key_exists('skus', $validated) && is_array($validated['skus']) && $validated['skus'] !== [];
+        $singleSku = is_string($validated['sku'] ?? null) ? trim($validated['sku']) : '';
+
+        if (! $hasSkusArray) {
+            if ($singleSku === '') {
+                throw ValidationException::withMessages([
+                    'sku' => ['Provide either sku or skus (1 to 20 SKUs).'],
+                ]);
+            }
+
+            return $this->runReadTool(function (Client $client) use ($resolver, $singleSku, $validated): array {
+                return $resolver->resolveForClient($client)->getProductDetails(
+                    $client,
+                    $singleSku,
+                    $validated['store_code'] ?? null,
+                );
+            });
+        }
+
+        $skuList = [];
+        if ($singleSku !== '') {
+            $skuList[] = $singleSku;
+        }
+        foreach ((array) $validated['skus'] as $candidate) {
+            $clean = is_string($candidate) ? trim($candidate) : '';
+            if ($clean === '') {
+                throw ValidationException::withMessages([
+                    'skus' => ['Each SKU in skus[] must be a non-empty string.'],
+                ]);
+            }
+            $skuList[] = $clean;
+        }
+        $uniqueSkus = array_values(array_unique($skuList));
+
+        if ($uniqueSkus === [] || count($uniqueSkus) > $maxBulk) {
+            throw ValidationException::withMessages([
+                'skus' => ["Provide between 1 and {$maxBulk} unique SKUs per bulk request."],
+            ]);
+        }
+
+        return $this->runReadTool(function (Client $client) use ($resolver, $uniqueSkus, $validated): array {
+            return $resolver->resolveForClient($client)->getProductsDetailsBatch(
                 $client,
-                (string) $validated['sku'],
+                $uniqueSkus,
                 $validated['store_code'] ?? null,
             );
         });

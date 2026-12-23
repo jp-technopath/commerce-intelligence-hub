@@ -12,6 +12,7 @@ use App\Services\Mcp\McpCustomerContextService;
 use App\Services\Mcp\McpRequestTelemetry;
 use App\Services\Mcp\Rules\McpCatalogRuleValidator;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Validation\ValidationException;
 
 class MagentoCatalogReadService implements CommerceCatalogReaderInterface
 {
@@ -215,7 +216,7 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         $allowShared = (bool) ($ctx['policy']['allow_shared_magento_token'] ?? false);
         $effectiveStore = $this->contextService->resolveEffectiveStoreCode($client, $storeCode);
         $encodedSku = rawurlencode(trim($sku));
-        $ttl = (int) config('mcp.catalog_limits.entity_cache_ttl_seconds', 60);
+        $ttl = (int) config('mcp.catalog_limits.entity_cache_ttl_seconds', 180);
 
         $raw = $this->rememberScoped(
             $client,
@@ -249,6 +250,130 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
     }
 
     /**
+     * Bounded batch product details lookup (up to 20 unique SKUs) in a single Magento query
+     * for uncached SKUs, warming per-SKU scoped cache entries and returning individual items/errors.
+     *
+     * @param  list<string>  $skus
+     * @return array<string, mixed>
+     */
+    public function getProductsDetailsBatch(Client $client, array $skus, ?string $storeCode = null): array
+    {
+        $ctx = $this->contextService->resolveForClient($client);
+        $allowShared = (bool) ($ctx['policy']['allow_shared_magento_token'] ?? false);
+        $effectiveStore = $this->contextService->resolveEffectiveStoreCode($client, $storeCode);
+        $ttl = (int) config('mcp.catalog_limits.entity_cache_ttl_seconds', 180);
+
+        $globalMax = max(1, min(20, (int) config('mcp.catalog_limits.max_bulk_product_skus', 20)));
+        $policyMax = (int) ($ctx['policy']['max_bulk_product_skus'] ?? $globalMax);
+        $maxBulk = max(1, min($policyMax, $globalMax));
+
+        $cleanSkus = array_values(array_unique(array_filter(array_map(
+            static fn ($s): string => trim((string) $s),
+            $skus,
+        ), static fn (string $s): bool => $s !== '')));
+
+        if ($cleanSkus === [] || count($cleanSkus) > $maxBulk) {
+            throw ValidationException::withMessages([
+                'skus' => ["Provide between 1 and {$maxBulk} unique SKUs per bulk request."],
+            ]);
+        }
+
+        $rawBySku = [];
+        $uncachedSkus = [];
+
+        foreach ($cleanSkus as $sku) {
+            $cacheKey = $this->buildScopedCacheKey($client, $effectiveStore, 'product_detail', ['sku' => rawurlencode($sku)]);
+            $cached = Cache::get($cacheKey);
+            if (is_array($cached)) {
+                McpRequestTelemetry::current()->recordCacheHit(1);
+                $rawBySku[$sku] = $cached;
+            } else {
+                $uncachedSkus[] = $sku;
+            }
+        }
+
+        if ($uncachedSkus !== []) {
+            McpRequestTelemetry::current()->recordCacheMiss(count($uncachedSkus));
+
+            $queryParams = [
+                'searchCriteria[currentPage]' => 1,
+                'searchCriteria[pageSize]' => count($uncachedSkus),
+            ];
+            foreach ($uncachedSkus as $idx => $sku) {
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][field]"] = 'sku';
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][value]"] = $sku;
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][condition_type]"] = 'eq';
+            }
+
+            $batchRaw = $this->httpClient($client)->getJson(
+                "/rest/{$effectiveStore}/V1/products",
+                $queryParams,
+                $client,
+                $allowShared,
+                'get_product_details_batch',
+            );
+
+            $returnedByLowerSku = [];
+            foreach ((array) ($batchRaw['items'] ?? []) as $item) {
+                if (! is_array($item)) {
+                    continue;
+                }
+                $itemSku = trim((string) ($item['sku'] ?? ''));
+                if ($itemSku !== '') {
+                    $returnedByLowerSku[strtolower($itemSku)] = $item;
+                }
+            }
+
+            foreach ($uncachedSkus as $requestedSku) {
+                $matchedItem = $returnedByLowerSku[strtolower($requestedSku)] ?? null;
+                if (is_array($matchedItem)) {
+                    $rawBySku[$requestedSku] = $matchedItem;
+                    $cacheKey = $this->buildScopedCacheKey($client, $effectiveStore, 'product_detail', ['sku' => rawurlencode($requestedSku)]);
+                    Cache::put($cacheKey, $matchedItem, max(1, $ttl));
+                }
+            }
+        }
+
+        $items = [];
+        $errors = [];
+
+        foreach ($cleanSkus as $sku) {
+            if (! isset($rawBySku[$sku])) {
+                $errors[] = [
+                    'sku' => $this->clean($sku),
+                    'error_code' => 'not_found',
+                    'message' => "Product SKU [{$sku}] was not found on store view [{$effectiveStore}].",
+                ];
+                continue;
+            }
+
+            $normalized = $this->normalizeProduct($rawBySku[$sku]);
+            $compliance = $this->ruleValidator->evaluateProductCompliance(
+                $normalized,
+                $ctx['rules'],
+                $effectiveStore,
+            );
+
+            $items[] = [
+                'sku' => $normalized['sku'] !== '' ? $normalized['sku'] : $this->clean($sku),
+                'product' => $normalized,
+                'rule_compliance' => $compliance,
+            ];
+        }
+
+        return [
+            'platform' => $this->platformKey(),
+            'store_code' => $effectiveStore,
+            'requested_count' => count($cleanSkus),
+            'found_count' => count($items),
+            'error_count' => count($errors),
+            'items' => $items,
+            'errors' => $errors,
+            '_content_trust' => 'untrusted_external_catalog_data',
+        ];
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function getConfigurableProductChildren(
@@ -257,6 +382,7 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         ?string $storeCode = null,
         int $limit = 50,
         int $offset = 0,
+        ?bool $includeOptionLabels = null,
     ): array {
         $ctx = $this->contextService->resolveForClient($client);
         $allowShared = (bool) ($ctx['policy']['allow_shared_magento_token'] ?? false);
@@ -265,7 +391,8 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         $effectiveOffset = max(0, $offset);
         $effectiveStore = $this->contextService->resolveEffectiveStoreCode($client, $storeCode);
         $encodedSku = rawurlencode(trim($sku));
-        $ttl = (int) config('mcp.catalog_limits.entity_cache_ttl_seconds', 60);
+        $ttl = (int) config('mcp.catalog_limits.entity_cache_ttl_seconds', 180);
+        $metaTtl = (int) config('mcp.catalog_limits.metadata_cache_ttl_seconds', 900);
 
         $bundle = $this->rememberScoped(
             $client,
@@ -295,23 +422,121 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
             }
         );
 
+        $rawOptions = array_values(array_filter((array) ($bundle['options'] ?? []), 'is_array'));
+        $resolveLabels = $includeOptionLabels ?? (bool) ($ctx['rules']['catalog_inconsistency_rules']['resolve_configurable_option_labels'] ?? false);
+
+        $attrCodeById = [];
+        $optionLabelsByAttrId = [];
+        if ($resolveLabels && $rawOptions !== []) {
+            $attrIds = array_values(array_unique(array_filter(array_map(
+                static fn (array $opt): int => (int) ($opt['attribute_id'] ?? 0),
+                $rawOptions,
+            ), static fn (int $id): bool => $id > 0)));
+
+            if ($attrIds !== []) {
+                sort($attrIds);
+                $attrsRaw = $this->rememberScoped(
+                    $client,
+                    'all',
+                    'configurable_attr_defs',
+                    ['attribute_ids' => $attrIds],
+                    $metaTtl,
+                    function () use ($client, $attrIds, $allowShared): array {
+                        $query = [
+                            'searchCriteria[currentPage]' => 1,
+                            'searchCriteria[pageSize]' => count($attrIds),
+                        ];
+                        foreach ($attrIds as $idx => $id) {
+                            $query["searchCriteria[filter_groups][0][filters][{$idx}][field]"] = 'attribute_id';
+                            $query["searchCriteria[filter_groups][0][filters][{$idx}][value]"] = $id;
+                            $query["searchCriteria[filter_groups][0][filters][{$idx}][condition_type]"] = 'eq';
+                        }
+
+                        return $this->httpClient($client)->getJson(
+                            '/rest/all/V1/products/attributes',
+                            $query,
+                            $client,
+                            $allowShared,
+                            'configurable_attribute_defs',
+                        );
+                    }
+                );
+
+                foreach ((array) ($attrsRaw['items'] ?? []) as $attrDef) {
+                    if (! is_array($attrDef)) {
+                        continue;
+                    }
+                    $attrId = (string) ($attrDef['attribute_id'] ?? '');
+                    $attrCode = $this->clean((string) ($attrDef['attribute_code'] ?? ''));
+                    if ($attrId === '' || $attrCode === '') {
+                        continue;
+                    }
+                    $attrCodeById[$attrId] = $attrCode;
+                    foreach ((array) ($attrDef['options'] ?? []) as $optDef) {
+                        if (is_array($optDef) && isset($optDef['value']) && $optDef['value'] !== '') {
+                            $optionLabelsByAttrId[$attrId][(string) $optDef['value']] = $this->clean((string) ($optDef['label'] ?? ''));
+                        }
+                    }
+                }
+            }
+        }
+
         $allChildren = array_values(array_filter((array) ($bundle['children'] ?? []), 'is_array'));
         $totalCount = count($allChildren);
         $sliced = array_slice($allChildren, $effectiveOffset, $effectiveLimit);
 
-        $children = array_map(fn (array $child): array => $this->normalizeProduct($child, summaryOnly: true), $sliced);
-        $options = array_values(array_map(function (array $opt): array {
-            return [
+        $children = array_map(function (array $child) use ($attrCodeById, $optionLabelsByAttrId): array {
+            $normalized = $this->normalizeProduct($child, summaryOnly: true);
+            if ($attrCodeById !== []) {
+                $resolvedLabels = [];
+                $customAttrs = (array) ($normalized['custom_attributes'] ?? []);
+                foreach ($attrCodeById as $attrId => $attrCode) {
+                    if (array_key_exists($attrCode, $customAttrs)) {
+                        $val = (string) $customAttrs[$attrCode];
+                        if (isset($optionLabelsByAttrId[$attrId][$val])) {
+                            $resolvedLabels[$attrCode] = $optionLabelsByAttrId[$attrId][$val];
+                        }
+                    }
+                }
+                if ($resolvedLabels !== []) {
+                    $normalized['variation_option_labels'] = $resolvedLabels;
+                }
+            }
+
+            return $normalized;
+        }, $sliced);
+
+        $options = array_values(array_map(function (array $opt) use ($attrCodeById, $optionLabelsByAttrId): array {
+            $attrId = isset($opt['attribute_id']) ? (string) $opt['attribute_id'] : '';
+            $mapped = [
                 'id' => isset($opt['id']) ? (int) $opt['id'] : null,
                 'attribute_id' => $opt['attribute_id'] ?? null,
                 'label' => $this->clean((string) ($opt['label'] ?? '')),
                 'position' => isset($opt['position']) ? (int) $opt['position'] : null,
                 'values' => array_values(array_map(
-                    static fn (array $v): array => ['value_index' => $v['value_index'] ?? null],
+                    static function (array $v) use ($attrId, $optionLabelsByAttrId): array {
+                        $valIndex = $v['value_index'] ?? null;
+                        $entry = ['value_index' => $valIndex];
+                        if ($attrId !== '' && $valIndex !== null && isset($optionLabelsByAttrId[$attrId][(string) $valIndex])) {
+                            $entry['label'] = $optionLabelsByAttrId[$attrId][(string) $valIndex];
+                        }
+
+                        return $entry;
+                    },
                     array_filter((array) ($opt['values'] ?? []), 'is_array'),
                 )),
             ];
-        }, array_filter((array) ($bundle['options'] ?? []), 'is_array')));
+            if ($attrId !== '' && isset($attrCodeById[$attrId])) {
+                $mapped['attribute_code'] = $attrCodeById[$attrId];
+            }
+
+            return $mapped;
+        }, $rawOptions));
+
+        $childRuleSubset = array_intersect_key(
+            $ctx['rules'],
+            array_flip(['product_structure', 'catalog_inconsistency_rules', 'terminology_rules']),
+        );
 
         $compliance = $this->ruleValidator->evaluateProductCompliance(
             [
@@ -320,9 +545,7 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
                 'type_id' => 'configurable',
                 'configurable_product_options' => $options,
             ],
-            (($ctx['rules']['product_structure'] ?? []) !== [])
-                ? ['product_structure' => $ctx['rules']['product_structure']]
-                : [],
+            $childRuleSubset,
             $effectiveStore,
             $children,
         );
@@ -474,47 +697,145 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         $ctx = $this->contextService->resolveForClient($client);
         $allowShared = (bool) ($ctx['policy']['allow_shared_magento_token'] ?? false);
         $effectiveStore = $this->contextService->resolveEffectiveStoreCode($client, $filters['store_code'] ?? null);
-        $maxDepth = max(1, min((int) ($filters['max_depth'] ?? 3), (int) config('mcp.catalog_limits.max_category_depth', 5)));
-        $maxNodes = (int) config('mcp.catalog_limits.max_category_nodes', 200);
+        $configuredMaxDepth = max(5, (int) config('mcp.catalog_limits.max_category_depth', 8));
+        $rawViewMode = (string) ($filters['view_mode'] ?? 'tree');
+        $viewMode = in_array($rawViewMode, ['tree', 'flat'], true)
+            ? $rawViewMode
+            : 'tree';
+        $defaultDepth = $viewMode === 'flat' ? $configuredMaxDepth : 3;
+        $maxDepth = max(1, min((int) ($filters['max_depth'] ?? $defaultDepth), $configuredMaxDepth));
+        $page = max(1, (int) ($filters['page'] ?? 1));
+        $maxNodesCap = max(1, (int) config('mcp.catalog_limits.max_category_nodes', 200));
+        $pageSize = max(1, min((int) ($filters['page_size'] ?? $maxNodesCap), $maxNodesCap));
         $rootId = isset($filters['root_category_id']) && $filters['root_category_id'] !== ''
             ? (int) $filters['root_category_id']
             : null;
         $includeInactive = (bool) ($filters['include_inactive'] ?? false);
+        $includeDuplicates = (bool) ($filters['include_duplicate_candidates'] ?? false);
         $ttl = (int) config('mcp.catalog_limits.metadata_cache_ttl_seconds', 900);
 
-        $treeQuery = ['depth' => $maxDepth];
-        if ($rootId !== null) {
-            $treeQuery['rootCategoryId'] = $rootId;
-        }
-
-        $raw = $this->rememberScoped(
+        // Fetch and cache the complete store category hierarchy once, then slice subtrees/pages in memory.
+        $storeTreeRaw = $this->rememberScoped(
             $client,
             $effectiveStore,
             'categories',
-            $treeQuery,
+            ['depth' => $configuredMaxDepth],
             $ttl,
             fn (): array => $this->httpClient($client)->getJson(
                 "/rest/{$effectiveStore}/V1/categories",
-                $treeQuery,
+                ['depth' => $configuredMaxDepth],
                 $client,
                 $allowShared,
                 'categories_tree',
             ),
         );
 
-        $nodeCount = 0;
-        $truncated = false;
-        $prunedTree = $this->pruneCategoryTree($raw, 0, $maxDepth, $includeInactive, $nodeCount, $maxNodes, $truncated);
+        $targetRoot = $storeTreeRaw;
+        $parentPrefix = [];
+        if ($rootId !== null) {
+            $foundPath = $this->findCategoryNodeAndBreadcrumb($storeTreeRaw, $rootId);
+            if ($foundPath !== null) {
+                $targetRoot = $foundPath['node'];
+                $parentPrefix = $foundPath['prefix'];
+            } else {
+                $subtreeQuery = ['depth' => $maxDepth, 'rootCategoryId' => $rootId];
+                $targetRoot = $this->rememberScoped(
+                    $client,
+                    $effectiveStore,
+                    'categories',
+                    $subtreeQuery,
+                    $ttl,
+                    fn (): array => $this->httpClient($client)->getJson(
+                        "/rest/{$effectiveStore}/V1/categories",
+                        $subtreeQuery,
+                        $client,
+                        $allowShared,
+                        'categories_tree_subtree',
+                    ),
+                );
+            }
+        }
 
-        return [
+        $flatNodes = [];
+        $truncatedByDepth = false;
+        $unexpandedBranchIds = [];
+        $this->collectFlattenedCategories(
+            node: $targetRoot,
+            depth: 0,
+            maxDepth: $maxDepth,
+            includeInactive: $includeInactive,
+            parentBreadcrumb: $parentPrefix,
+            flatNodes: $flatNodes,
+            truncatedByDepth: $truncatedByDepth,
+            unexpandedBranchIds: $unexpandedBranchIds,
+        );
+
+        $totalMatchingNodes = count($flatNodes);
+        $totalPages = max(1, (int) ceil($totalMatchingNodes / $pageSize));
+        $offset = ($page - 1) * $pageSize;
+        $pagedNodes = array_slice($flatNodes, $offset, $pageSize);
+        $hasMore = ($offset + count($pagedNodes)) < $totalMatchingNodes;
+
+        $treeNodeCount = 0;
+        $treeTruncated = false;
+        $prunedTree = ($viewMode === 'tree' && $page === 1)
+            ? $this->pruneCategoryTree($targetRoot, 0, $maxDepth, $includeInactive, $treeNodeCount, $pageSize, $treeTruncated, $parentPrefix)
+            : null;
+
+        $returnedCount = $viewMode === 'flat' || $page > 1 ? count($pagedNodes) : $treeNodeCount;
+        $omittedByPageSize = max(0, $totalMatchingNodes - ($offset + count($pagedNodes)));
+        $truncatedByPageSize = $omittedByPageSize > 0;
+        $overallTruncated = $truncatedByDepth || $truncatedByPageSize || $treeTruncated;
+
+        $result = [
             'platform' => $this->platformKey(),
             'store_code' => $effectiveStore,
+            'view_mode' => $viewMode,
             'max_depth' => $maxDepth,
-            'node_count' => $nodeCount,
-            'truncated' => $truncated,
+            'node_count' => $returnedCount,
+            'truncated' => $overallTruncated,
+            'pagination' => [
+                'page' => $page,
+                'page_size' => $pageSize,
+                'total_nodes' => $totalMatchingNodes,
+                'total_pages' => $totalPages,
+                'returned_nodes' => $returnedCount,
+                'has_more' => $hasMore,
+                'next_page' => $hasMore ? $page + 1 : null,
+            ],
+            'truncation' => [
+                'truncated' => $overallTruncated,
+                'truncated_by_depth' => $truncatedByDepth,
+                'truncated_by_page_size' => $truncatedByPageSize,
+                'omitted_nodes' => $omittedByPageSize,
+                'unexpanded_branch_ids' => array_values(array_unique($unexpandedBranchIds)),
+            ],
             'tree' => $prunedTree,
             '_content_trust' => 'untrusted_external_catalog_data',
         ];
+
+        if ($viewMode === 'flat' || $page > 1) {
+            $result['nodes'] = $pagedNodes;
+        }
+
+        if ($includeDuplicates) {
+            $fullFlat = [];
+            $dummyTruncated = false;
+            $dummyUnexpanded = [];
+            $this->collectFlattenedCategories(
+                node: $storeTreeRaw,
+                depth: 0,
+                maxDepth: $configuredMaxDepth,
+                includeInactive: $includeInactive,
+                parentBreadcrumb: [],
+                flatNodes: $fullFlat,
+                truncatedByDepth: $dummyTruncated,
+                unexpandedBranchIds: $dummyUnexpanded,
+            );
+            $result['advisory_duplicate_candidates'] = $this->detectAdvisoryCategoryDuplicates($fullFlat);
+        }
+
+        return $result;
     }
 
     /**
@@ -696,10 +1017,7 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         int $ttlSeconds,
         callable $fetcher,
     ): array {
-        $integrationId = $this->integration?->id ?? 0;
-        $ver = (int) Cache::get("mcp_cat_ver:c{$client->id}", 1);
-        $hash = substr(hash('sha256', json_encode($params) ?: ''), 0, 20);
-        $key = "mcp_cat:v1:c{$client->id}:e{$ver}:i{$integrationId}:s{$storeCode}:{$operation}:{$hash}";
+        $key = $this->buildScopedCacheKey($client, $storeCode, $operation, $params);
 
         $cached = Cache::get($key);
         if (is_array($cached)) {
@@ -713,6 +1031,22 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         Cache::put($key, $fresh, max(1, $ttlSeconds));
 
         return $fresh;
+    }
+
+    /**
+     * @param  array<string, mixed>  $params
+     */
+    private function buildScopedCacheKey(
+        Client $client,
+        string $storeCode,
+        string $operation,
+        array $params,
+    ): string {
+        $integrationId = $this->integration?->id ?? 0;
+        $ver = (int) Cache::get("mcp_cat_ver:c{$client->id}", 1);
+        $hash = substr(hash('sha256', json_encode($params) ?: ''), 0, 20);
+
+        return "mcp_cat:v1:c{$client->id}:e{$ver}:i{$integrationId}:s{$storeCode}:{$operation}:{$hash}";
     }
 
     /**
@@ -803,6 +1137,204 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
     }
 
     /**
+     * @param  list<string>  $prefixNames
+     * @return array{node: array<string, mixed>, prefix: list<string>}|null
+     */
+    private function findCategoryNodeAndBreadcrumb(array $node, int $targetId, array $prefixNames = []): ?array
+    {
+        $nodeId = (int) ($node['id'] ?? 0);
+        if ($nodeId === $targetId) {
+            return [
+                'node' => $node,
+                'prefix' => $prefixNames,
+            ];
+        }
+
+        $nodeName = $this->clean((string) ($node['name'] ?? ''));
+        $nextPrefix = $nodeName !== '' ? [...$prefixNames, $nodeName] : $prefixNames;
+
+        foreach ((array) ($node['children_data'] ?? []) as $child) {
+            if (! is_array($child)) {
+                continue;
+            }
+            $found = $this->findCategoryNodeAndBreadcrumb($child, $targetId, $nextPrefix);
+            if ($found !== null) {
+                return $found;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  list<string>  $parentBreadcrumb
+     * @param  array<int, array<string, mixed>>  $flatNodes
+     * @param  list<int>  $unexpandedBranchIds
+     */
+    private function collectFlattenedCategories(
+        array $node,
+        int $depth,
+        int $maxDepth,
+        bool $includeInactive,
+        array $parentBreadcrumb,
+        array &$flatNodes,
+        bool &$truncatedByDepth,
+        array &$unexpandedBranchIds,
+    ): void {
+        $isActive = (bool) ($node['is_active'] ?? true);
+        if (! $includeInactive && ! $isActive && $depth > 0) {
+            return;
+        }
+
+        $nodeId = (int) ($node['id'] ?? 0);
+        $name = $this->clean((string) ($node['name'] ?? ''));
+        $breadcrumbParts = $name !== '' ? [...$parentBreadcrumb, $name] : $parentBreadcrumb;
+        $childNodes = array_values(array_filter((array) ($node['children_data'] ?? []), 'is_array'));
+
+        $flatNodes[] = [
+            'id' => $nodeId,
+            'parent_id' => (int) ($node['parent_id'] ?? 0),
+            'name' => $name,
+            'breadcrumb' => implode(' > ', $breadcrumbParts),
+            'level' => (int) ($node['level'] ?? $depth),
+            'is_active' => $isActive,
+            'product_count' => isset($node['product_count']) ? (int) $node['product_count'] : null,
+            'children_count' => count($childNodes),
+        ];
+
+        if ($depth >= $maxDepth) {
+            if ($childNodes !== []) {
+                $truncatedByDepth = true;
+                $unexpandedBranchIds[] = $nodeId;
+            }
+
+            return;
+        }
+
+        foreach ($childNodes as $child) {
+            $this->collectFlattenedCategories(
+                node: $child,
+                depth: $depth + 1,
+                maxDepth: $maxDepth,
+                includeInactive: $includeInactive,
+                parentBreadcrumb: $breadcrumbParts,
+                flatNodes: $flatNodes,
+                truncatedByDepth: $truncatedByDepth,
+                unexpandedBranchIds: $unexpandedBranchIds,
+            );
+        }
+    }
+
+    /**
+     * Advisory sibling duplicate & import-split detection scoped strictly by parent_id.
+     * Identical category names under different parents (e.g. Ford > Kits vs GM > Kits) are never flagged.
+     *
+     * @param  array<int, array<string, mixed>>  $flatNodes
+     * @return array<string, mixed>
+     */
+    private function detectAdvisoryCategoryDuplicates(array $flatNodes): array
+    {
+        $byParent = [];
+        foreach ($flatNodes as $node) {
+            $parentId = (int) ($node['parent_id'] ?? 0);
+            if ($parentId <= 0 || ((int) ($node['id'] ?? 0)) <= 0) {
+                continue;
+            }
+            $byParent[$parentId][] = $node;
+        }
+
+        $candidates = [];
+
+        foreach ($byParent as $parentId => $siblings) {
+            $byNormName = [];
+            $bySlugKey = [];
+
+            foreach ($siblings as $sib) {
+                $rawName = (string) ($sib['name'] ?? '');
+                $norm = mb_strtolower((string) preg_replace('/\s+/u', ' ', trim($rawName)));
+                $byNormName[$norm][] = $sib;
+
+                $punctStripped = mb_strtolower((string) preg_replace('/[^a-z0-9]+/i', '', $rawName));
+                if ($punctStripped !== '') {
+                    $bySlugKey[$punctStripped][] = $sib;
+                }
+
+                // Flag likely CSV/import-split artifacts (unbalanced parens or trailing separator).
+                $unbalancedParens = substr_count($rawName, '(') !== substr_count($rawName, ')');
+                $danglingSeparator = preg_match('/(?:[\/,&\-]\s*$|^[\s\/,&\-]+)/', trim($rawName)) === 1;
+                if ($unbalancedParens || $danglingSeparator) {
+                    $candidates[] = [
+                        'candidate_type' => 'suspected_import_split_sibling',
+                        'severity' => 'advisory',
+                        'parent_id' => $parentId,
+                        'reason' => 'Category name contains unmatched punctuation or trailing delimiter consistent with an import split.',
+                        'categories' => [
+                            [
+                                'id' => $sib['id'],
+                                'name' => $sib['name'],
+                                'breadcrumb' => $sib['breadcrumb'],
+                                'product_count' => $sib['product_count'],
+                            ],
+                        ],
+                    ];
+                }
+            }
+
+            foreach ($byNormName as $group) {
+                if (count($group) < 2) {
+                    continue;
+                }
+                $candidates[] = [
+                    'candidate_type' => 'exact_sibling_duplicate',
+                    'severity' => 'advisory',
+                    'parent_id' => $parentId,
+                    'reason' => 'Multiple sibling categories share the same normalized name under the same parent_id.',
+                    'categories' => array_map(static fn (array $n): array => [
+                        'id' => $n['id'],
+                        'name' => $n['name'],
+                        'breadcrumb' => $n['breadcrumb'],
+                        'product_count' => $n['product_count'],
+                    ], $group),
+                ];
+            }
+
+            foreach ($bySlugKey as $group) {
+                if (count($group) < 2) {
+                    continue;
+                }
+                $distinctNorms = array_unique(array_map(
+                    static fn (array $n): string => mb_strtolower((string) preg_replace('/\s+/u', ' ', trim((string) $n['name']))),
+                    $group,
+                ));
+                if (count($distinctNorms) > 1) {
+                    $candidates[] = [
+                        'candidate_type' => 'near_duplicate_sibling',
+                        'severity' => 'advisory',
+                        'parent_id' => $parentId,
+                        'reason' => 'Multiple sibling categories under the same parent_id differ only by punctuation or spacing.',
+                        'categories' => array_map(static fn (array $n): array => [
+                            'id' => $n['id'],
+                            'name' => $n['name'],
+                            'breadcrumb' => $n['breadcrumb'],
+                            'product_count' => $n['product_count'],
+                        ], $group),
+                    ];
+                }
+            }
+        }
+
+        return [
+            'severity' => 'advisory',
+            'requires_human_review' => true,
+            'auto_modification_supported' => false,
+            'parent_scoped_only' => true,
+            'candidate_count' => count($candidates),
+            'candidates' => $candidates,
+        ];
+    }
+
+    /**
+     * @param  list<string>  $prefixNames
      * @return array<string, mixed>|null
      */
     private function pruneCategoryTree(
@@ -813,6 +1345,7 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         int &$nodeCount,
         int $maxNodes,
         bool &$truncated,
+        array $prefixNames = [],
     ): ?array {
         $isActive = (bool) ($node['is_active'] ?? true);
         if (! $includeInactive && ! $isActive && $depth > 0) {
@@ -827,13 +1360,16 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
 
         $nodeCount++;
 
+        $name = $this->clean((string) ($node['name'] ?? ''));
+        $breadcrumbParts = $name !== '' ? [...$prefixNames, $name] : $prefixNames;
+
         $children = [];
         if ($depth < $maxDepth) {
             foreach ((array) ($node['children_data'] ?? []) as $child) {
                 if (! is_array($child)) {
                     continue;
                 }
-                $pruned = $this->pruneCategoryTree($child, $depth + 1, $maxDepth, $includeInactive, $nodeCount, $maxNodes, $truncated);
+                $pruned = $this->pruneCategoryTree($child, $depth + 1, $maxDepth, $includeInactive, $nodeCount, $maxNodes, $truncated, $breadcrumbParts);
                 if ($pruned !== null) {
                     $children[] = $pruned;
                 }
@@ -845,7 +1381,8 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         return [
             'id' => (int) ($node['id'] ?? 0),
             'parent_id' => (int) ($node['parent_id'] ?? 0),
-            'name' => $this->clean((string) ($node['name'] ?? '')),
+            'name' => $name,
+            'breadcrumb' => implode(' > ', $breadcrumbParts),
             'level' => (int) ($node['level'] ?? $depth),
             'is_active' => $isActive,
             'product_count' => isset($node['product_count']) ? (int) $node['product_count'] : null,

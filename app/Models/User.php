@@ -151,9 +151,9 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
     }
 
     /**
-     * Check if user is a Super Admin (via is_admin flag or super_admin role assignment).
+     * Check direct super-admin privileges without invoking the empty-assignments bootstrap fallback.
      */
-    public function isSuperAdmin(): bool
+    private function hasDirectSuperAdminPrivilege(): bool
     {
         if ($this->is_admin) {
             return true;
@@ -162,7 +162,7 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
         $hasSuperAdminRole = $this->activeRoleAssignments()
             ->whereHas('role', function ($q) {
                 $q->where('name', Role::ROLE_SUPER_ADMIN)
-                  ->orWhere('name', 'Super Admin');
+                    ->orWhere('name', 'Super Admin');
             })
             ->exists();
 
@@ -171,15 +171,56 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
         }
 
         // Fallback for Technopath internal staff and unassigned users:
-        // Grant super admin access if user email is @technopath.co or if no explicit role assignments exist yet
+        // Grant super admin access if user email is @technopath.co and no explicit role assignments exist yet.
         if ($this->email && str_ends_with(strtolower($this->email), '@technopath.co')) {
             if (! $this->activeRoleAssignments()->exists() && ! $this->roles()->exists()) {
                 return true;
             }
         }
 
-        // Global fallback: If no role assignments exist across the system yet, default unassigned users to super admin
-        if (\App\Models\UserRoleAssignment::count() === 0 && ! $this->isClientOnly() && ! $this->roles()->exists()) {
+        return false;
+    }
+
+    /**
+     * Check internal staff privilege without invoking the empty-assignments bootstrap fallback.
+     */
+    private function hasDirectInternalStaffPrivilege(): bool
+    {
+        if ($this->hasDirectSuperAdminPrivilege()) {
+            return true;
+        }
+
+        if ($this->activeRoleAssignments()
+            ->whereHas('role', fn ($q) => $q->whereIn('name', Role::INTERNAL_STAFF_ROLES))
+            ->exists()
+            || $this->roles()->whereIn('name', Role::INTERNAL_STAFF_ROLES)->exists()
+        ) {
+            return true;
+        }
+
+        if ($this->hasInternalEmailDomain()) {
+            $nonClientRoles = [Role::ROLE_CLIENT_USER, 'Client'];
+
+            return $this->activeRoleAssignments()
+                ->whereHas('role', fn ($q) => $q->whereNotIn('name', $nonClientRoles))
+                ->exists()
+                || $this->roles()->whereNotIn('name', $nonClientRoles)->exists();
+        }
+
+        return false;
+    }
+
+    /**
+     * Check if user is a Super Admin (via is_admin flag or super_admin role assignment).
+     */
+    public function isSuperAdmin(): bool
+    {
+        if ($this->hasDirectSuperAdminPrivilege()) {
+            return true;
+        }
+
+        // Global fallback: If no role assignments exist across the system yet, default unassigned non-client users to super admin
+        if (\App\Models\UserRoleAssignment::count() === 0 && ! $this->roles()->exists() && ! $this->isClientOnly()) {
             return true;
         }
 
@@ -187,37 +228,68 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
     }
 
     /**
-     * Check if the user is strictly scoped as a Client role (and not internal staff or super admin).
+     * Check if the user's email belongs to an internal Technopath domain.
+     */
+    public function hasInternalEmailDomain(): bool
+    {
+        $email = strtolower(trim((string) ($this->email ?? '')));
+        $atPos = strrpos($email, '@');
+        if ($atPos === false) {
+            return false;
+        }
+
+        $domain = substr($email, $atPos + 1);
+        if ($domain === '') {
+            return false;
+        }
+
+        $allowedDomains = array_map(
+            static fn ($d): string => strtolower(trim((string) $d)),
+            (array) config('mcp.internal_staff_domains', ['technopath.co']),
+        );
+
+        return in_array($domain, $allowedDomains, true);
+    }
+
+    /**
+     * Explicit check for internal Technopath staff.
+     *
+     * Intentionally never treats product_owner, customer_admin, client_user, or
+     * additive mcp_* roles as implicit internal staff for external users.
+     */
+    public function isInternalStaff(): bool
+    {
+        return $this->isSuperAdmin() || $this->hasDirectInternalStaffPrivilege();
+    }
+
+    /**
+     * Check if the user is strictly scoped as a Customer/Client portal user (never internal staff).
      */
     public function isClientOnly(): bool
     {
-        if ($this->is_admin) {
+        if ($this->hasDirectInternalStaffPrivilege()) {
             return false;
         }
 
-        $hasSuperAdminRole = $this->activeRoleAssignments()
-            ->whereHas('role', function ($q) {
-                $q->where('name', Role::ROLE_SUPER_ADMIN)
-                  ->orWhere('name', 'Super Admin');
-            })
-            ->exists();
+        $clientFacingRoles = array_merge(
+            [Role::ROLE_CLIENT_USER, 'Client', Role::ROLE_CUSTOMER_ADMIN, Role::ROLE_PRODUCT_OWNER],
+            Role::MCP_ADDITIVE_ROLES,
+        );
 
-        if ($hasSuperAdminRole) {
-            return false;
-        }
-
-        $nonClientAssignments = $this->activeRoleAssignments()
-            ->whereHas('role', fn ($q) => $q->whereNotIn('name', [Role::ROLE_CLIENT_USER, 'Client']))
-            ->exists();
-
-        if ($nonClientAssignments) {
-            return false;
-        }
-
-        return $this->activeRoleAssignments()
-            ->whereHas('role', fn ($q) => $q->whereIn('name', [Role::ROLE_CLIENT_USER, 'Client']))
+        $hasCustomerScopedRole = $this->activeRoleAssignments()
+            ->whereHas('role', fn ($q) => $q->whereIn('name', $clientFacingRoles))
             ->exists()
-            || $this->roles()->whereIn('name', [Role::ROLE_CLIENT_USER, 'Client'])->exists();
+            || $this->roles()->whereIn('name', $clientFacingRoles)->exists();
+
+        if (! $hasCustomerScopedRole) {
+            return false;
+        }
+
+        $hasUnlistedNonInternalRole = $this->activeRoleAssignments()
+            ->whereHas('role', fn ($q) => $q->whereNotIn('name', $clientFacingRoles))
+            ->exists();
+
+        return ! $hasUnlistedNonInternalRole;
     }
 
     /**
@@ -430,14 +502,20 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
                 }
             }
 
-            $hasNonClientRole = $activeAssignments->contains(function ($assignment) {
+            $nonClientRoles = array_merge(
+                [Role::ROLE_CLIENT_USER, 'Client', Role::ROLE_CUSTOMER_ADMIN, Role::ROLE_PRODUCT_OWNER],
+                Role::MCP_ADDITIVE_ROLES,
+            );
+
+            $hasNonClientRole = $activeAssignments->contains(function ($assignment) use ($nonClientRoles) {
                 $name = $assignment->role?->name;
-                return $name !== null && ! in_array($name, [Role::ROLE_CLIENT_USER, 'Client'], true);
+
+                return $name !== null && ! in_array($name, $nonClientRoles, true);
             });
 
             $isClientOnly = ! $hasNonClientRole && (
-                $activeAssignments->contains(fn ($a) => in_array($a->role?->name, [Role::ROLE_CLIENT_USER, 'Client'], true))
-                || $legacyRoles->contains(fn ($r) => in_array($r->name, [Role::ROLE_CLIENT_USER, 'Client'], true))
+                $activeAssignments->contains(fn ($a) => in_array($a->role?->name, $nonClientRoles, true))
+                || $legacyRoles->contains(fn ($r) => in_array($r->name, $nonClientRoles, true))
             );
 
             if (! $hasAnyRoleAssignments && ! $isClientOnly && $legacyRoles->isEmpty()) {

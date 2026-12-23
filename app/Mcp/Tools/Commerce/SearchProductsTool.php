@@ -34,7 +34,7 @@ class SearchProductsTool extends AbstractCommerceReadTool
             'visibility' => $schema->integer()->description('Optional visibility filter (1-4).'),
             'attribute_set_id' => $schema->integer()->description('Optional attribute set ID.'),
             'category_id' => $schema->integer()->description('Optional category ID filter.'),
-            'store_code' => $schema->string()->description('Optional authorized store view code (defaults to customer default or all).'),
+            'store_code' => $schema->string()->description('Optional authorized storefront view code (omit for customer default; do not pass "all" when policy restricts store views).'),
             'page' => $schema->integer()->description('1-based page number.')->min(1),
             'page_size' => $schema->integer()->description('Items per page (bounded to customer max_page_size, ceiling 25).')->min(1)->max(25),
         ];

@@ -61,7 +61,7 @@ class ClientMeetingResource extends Resource
             return true;
         }
 
-        if ($user->isClientOnly()) {
+        if (! $user->isInternalStaff()) {
             return false;
         }
 

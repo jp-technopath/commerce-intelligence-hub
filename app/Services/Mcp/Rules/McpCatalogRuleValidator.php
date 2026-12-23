@@ -135,6 +135,7 @@ class McpCatalogRuleValidator
                     'name_max_length' => null,
                     'disallowed_terms' => [],
                     'must_preserve_sku_in_name' => false,
+                    'must_preserve_sku_in_name_advisory' => false,
                 ],
                 'description_formatting' => [
                     'allow_html' => true,
@@ -153,10 +154,21 @@ class McpCatalogRuleValidator
                     'meta_description_recommended_min' => 70,
                     'meta_description_recommended_max' => 160,
                     'disallowed_seo_terms' => [],
+                    'flag_missing_on_visible_products' => true,
+                    'require_seo_mandatory' => false,
                 ],
                 'terminology_rules' => [
                     'forbidden_terms' => [],
                     'preferred_terms' => [],
+                    'enforce_preferred_terms_mandatory' => false,
+                    'competing_brands' => [],
+                ],
+                'catalog_inconsistency_rules' => [
+                    'enabled' => true,
+                    'variation_price_spread_ratio_threshold' => 2.0,
+                    'check_variation_year_range_mismatch' => true,
+                    'resolve_configurable_option_labels' => false,
+                    'check_brand_title_description_conflict' => true,
                 ],
                 'technical_fact_rules' => [
                     'block_on_unverified_tokens' => true,
@@ -195,6 +207,7 @@ class McpCatalogRuleValidator
                 'require_distinct_approver' => true,
                 'self_approval_exception_user_ids' => [],
                 'max_page_size' => (int) config('mcp.catalog_limits.max_page_size', 25),
+                'max_bulk_product_skus' => (int) config('mcp.catalog_limits.max_bulk_product_skus', 20),
                 'max_configurable_children' => (int) config('mcp.catalog_limits.max_configurable_children', 100),
                 'max_inventory_skus' => (int) config('mcp.catalog_limits.max_inventory_skus', 10),
                 'allow_shared_magento_token' => false,
@@ -203,18 +216,15 @@ class McpCatalogRuleValidator
     }
 
     /**
-     * Evaluate deterministic catalog rules against a normalized product array during reads.
+     * Evaluate deterministic three-tier catalog rules against a normalized product array during reads:
+     *   1. Mandatory failures (populates legacy `violations` + `mandatory_failures`, determines `compliant`)
+     *   2. Advisory recommendations (`advisory_recommendations`)
+     *   3. Potential catalog inconsistencies (`catalog_inconsistencies`, evidence-only for human review)
      *
      * @param  array<string, mixed>  $product
      * @param  array<string, mixed>  $rules
      * @param  array<int, array<string, mixed>>|null  $configurableChildren
-     * @return array{
-     *     rules_configured: bool,
-     *     compliant: bool,
-     *     violation_count: int,
-     *     violations: array<int, array{rule: string, field: string, message: string}>,
-     *     mapped_attributes: array<string, mixed>
-     * }
+     * @return array<string, mixed>
      */
     public function evaluateProductCompliance(
         array $product,
@@ -230,22 +240,38 @@ class McpCatalogRuleValidator
                 'compliant' => true,
                 'violation_count' => 0,
                 'violations' => [],
+                'mandatory_failure_count' => 0,
+                'mandatory_failures' => [],
+                'advisory_count' => 0,
+                'advisory_recommendations' => [],
+                'inconsistency_count' => 0,
+                'catalog_inconsistencies' => [],
+                'pagebuilder_detected' => false,
                 'mapped_attributes' => $mapped,
             ];
         }
 
-        $violations = [];
+        $mandatory = [];
+        $advisories = [];
+        $inconsistencies = [];
+        $pagebuilderDetected = false;
+
         $sku = (string) ($product['sku'] ?? '');
         $name = (string) ($product['name'] ?? '');
         $typeId = (string) ($product['type_id'] ?? '');
         $attrSetId = (string) ($product['attribute_set_id'] ?? '');
+        $status = isset($product['status']) ? (int) $product['status'] : null;
+        $visibility = isset($product['visibility']) ? (int) $product['visibility'] : null;
         $attributes = is_array($product['custom_attributes'] ?? null) ? $product['custom_attributes'] : [];
         $description = (string) ($attributes['description'] ?? $product['description'] ?? '');
+        $shortDescription = (string) ($attributes['short_description'] ?? $product['short_description'] ?? '');
+        $metaTitle = trim((string) ($attributes['meta_title'] ?? $product['meta_title'] ?? ''));
+        $metaDescription = trim((string) ($attributes['meta_description'] ?? $product['meta_description'] ?? ''));
 
         $naming = is_array($rules['naming_conventions'] ?? null) ? $rules['naming_conventions'] : [];
         if (! empty($naming['sku_regex']) && is_string($naming['sku_regex']) && $sku !== '') {
             if (@preg_match($naming['sku_regex'], $sku) !== 1) {
-                $violations[] = [
+                $mandatory[] = [
                     'rule' => 'naming_conventions.sku_regex',
                     'field' => 'sku',
                     'message' => "SKU [{$sku}] does not match customer pattern {$naming['sku_regex']}.",
@@ -254,7 +280,7 @@ class McpCatalogRuleValidator
         }
         if (! empty($naming['name_regex']) && is_string($naming['name_regex']) && $name !== '') {
             if (@preg_match($naming['name_regex'], $name) !== 1) {
-                $violations[] = [
+                $mandatory[] = [
                     'rule' => 'naming_conventions.name_regex',
                     'field' => 'name',
                     'message' => "Product name does not match customer naming pattern {$naming['name_regex']}.",
@@ -262,14 +288,14 @@ class McpCatalogRuleValidator
             }
         }
         if (isset($naming['name_min_length']) && is_int($naming['name_min_length']) && mb_strlen($name) < $naming['name_min_length']) {
-            $violations[] = [
+            $mandatory[] = [
                 'rule' => 'naming_conventions.name_min_length',
                 'field' => 'name',
                 'message' => "Product name length is below minimum ({$naming['name_min_length']}).",
             ];
         }
         if (isset($naming['name_max_length']) && is_int($naming['name_max_length']) && mb_strlen($name) > $naming['name_max_length']) {
-            $violations[] = [
+            $mandatory[] = [
                 'rule' => 'naming_conventions.name_max_length',
                 'field' => 'name',
                 'message' => "Product name length exceeds maximum ({$naming['name_max_length']}).",
@@ -277,12 +303,19 @@ class McpCatalogRuleValidator
         }
         foreach ((array) ($naming['disallowed_terms'] ?? []) as $term) {
             if (is_string($term) && $term !== '' && stripos($name, $term) !== false) {
-                $violations[] = [
+                $mandatory[] = [
                     'rule' => 'naming_conventions.disallowed_terms',
                     'field' => 'name',
                     'message' => "Product name contains disallowed term [{$term}].",
                 ];
             }
+        }
+        if (! empty($naming['must_preserve_sku_in_name_advisory']) && $sku !== '' && $name !== '' && stripos($name, $sku) === false) {
+            $advisories[] = [
+                'rule' => 'naming_conventions.sku_prefix_convention',
+                'field' => 'name',
+                'message' => "Product name does not include SKU [{$sku}] (customer convention pending/advisory check).",
+            ];
         }
 
         // Required attributes (global, type, attribute set, store view).
@@ -305,7 +338,7 @@ class McpCatalogRuleValidator
         foreach ($requiredCodes as $attrCode) {
             $val = $attributes[$attrCode] ?? ($product[$attrCode] ?? null);
             if ($val === null || $val === '' || $val === []) {
-                $violations[] = [
+                $mandatory[] = [
                     'rule' => 'required_attributes',
                     'field' => $attrCode,
                     'message' => "Required attribute [{$attrCode}] is missing or empty.",
@@ -313,60 +346,223 @@ class McpCatalogRuleValidator
             }
         }
 
-        // Description & HTML formatting checks.
+        // Description & HTML formatting checks (recognizing legitimate PageBuilder containers).
         $descConfig = is_array($rules['description_formatting'] ?? null) ? $rules['description_formatting'] : [];
-        if ($description !== '') {
-            if (array_key_exists('allow_html', $descConfig) && $descConfig['allow_html'] === false && $description !== strip_tags($description)) {
-                $violations[] = [
-                    'rule' => 'description_formatting.allow_html',
-                    'field' => 'description',
-                    'message' => 'HTML markup found in description where plain text is required.',
-                ];
-            }
-
-            $allowedTags = array_values(array_filter(array_map(
-                static fn ($t): string => strtolower(trim((string) $t)),
-                (array) ($descConfig['allowed_html_tags'] ?? []),
-            )));
-
-            if ($allowedTags !== [] && preg_match_all('/<\/?\s*([a-zA-Z0-9]+)\b/', $description, $tagMatches) > 0) {
-                $foundTags = array_values(array_unique(array_map('strtolower', $tagMatches[1])));
-                $disallowedFound = array_values(array_diff($foundTags, $allowedTags));
-                if ($disallowedFound !== []) {
-                    $violations[] = [
-                        'rule' => 'description_formatting.allowed_html_tags',
-                        'field' => 'description',
-                        'message' => 'Description uses disallowed HTML tag(s): ' . implode(', ', $disallowedFound) . '.',
-                    ];
-                }
+        foreach (['description' => $description, 'short_description' => $shortDescription] as $htmlField => $htmlContent) {
+            if ($htmlContent === '') {
+                continue;
             }
 
             foreach ((array) ($descConfig['forbidden_html_patterns'] ?? []) as $pattern) {
-                if (is_string($pattern) && $pattern !== '' && stripos($description, $pattern) !== false) {
-                    $violations[] = [
+                if (is_string($pattern) && $pattern !== '' && stripos($htmlContent, $pattern) !== false) {
+                    $mandatory[] = [
                         'rule' => 'description_formatting.forbidden_html_patterns',
-                        'field' => 'description',
-                        'message' => "Description contains forbidden pattern [{$pattern}].",
+                        'field' => $htmlField,
+                        'message' => ucfirst(str_replace('_', ' ', $htmlField)) . " contains forbidden pattern [{$pattern}].",
                     ];
                 }
             }
 
-            foreach ((array) ($descConfig['required_sections'] ?? []) as $sectionText) {
-                if (is_string($sectionText) && $sectionText !== '' && stripos($description, $sectionText) === false) {
-                    $violations[] = [
-                        'rule' => 'description_formatting.required_sections',
-                        'field' => 'description',
-                        'message' => "Description is missing required section [{$sectionText}].",
-                    ];
-                }
-            }
-
-            if (isset($descConfig['max_description_length']) && is_int($descConfig['max_description_length']) && mb_strlen($description) > $descConfig['max_description_length']) {
-                $violations[] = [
-                    'rule' => 'description_formatting.max_description_length',
-                    'field' => 'description',
-                    'message' => "Description exceeds max length ({$descConfig['max_description_length']}).",
+            if (preg_match('/<\s*[a-zA-Z0-9]+[^>]*\bon[a-z]+\s*=/i', $htmlContent) === 1) {
+                $mandatory[] = [
+                    'rule' => 'description_formatting.unsafe_event_handler',
+                    'field' => $htmlField,
+                    'message' => ucfirst(str_replace('_', ' ', $htmlField)) . ' contains an unsafe inline event handler attribute.',
                 ];
+            }
+
+            if ($htmlField === 'description') {
+                if (array_key_exists('allow_html', $descConfig) && $descConfig['allow_html'] === false && $htmlContent !== strip_tags($htmlContent)) {
+                    $mandatory[] = [
+                        'rule' => 'description_formatting.allow_html',
+                        'field' => 'description',
+                        'message' => 'HTML markup found in description where plain text is required.',
+                    ];
+                }
+
+                $allowedTags = array_values(array_filter(array_map(
+                    static fn ($t): string => strtolower(trim((string) $t)),
+                    (array) ($descConfig['allowed_html_tags'] ?? []),
+                )));
+
+                if ($allowedTags !== []) {
+                    $htmlInspection = $this->inspectAllowedHtmlTags($htmlContent, $allowedTags);
+                    if ($htmlInspection['pagebuilder_detected']) {
+                        $pagebuilderDetected = true;
+                    }
+                    if ($htmlInspection['disallowed_tags'] !== []) {
+                        $mandatory[] = [
+                            'rule' => 'description_formatting.allowed_html_tags',
+                            'field' => 'description',
+                            'message' => 'Description uses disallowed HTML tag(s): ' . implode(', ', $htmlInspection['disallowed_tags']) . '.',
+                        ];
+                    }
+                }
+
+                foreach ((array) ($descConfig['required_sections'] ?? []) as $sectionText) {
+                    if (is_string($sectionText) && $sectionText !== '' && stripos($htmlContent, $sectionText) === false) {
+                        $mandatory[] = [
+                            'rule' => 'description_formatting.required_sections',
+                            'field' => 'description',
+                            'message' => "Description is missing required section [{$sectionText}].",
+                        ];
+                    }
+                }
+
+                if (isset($descConfig['max_description_length']) && is_int($descConfig['max_description_length']) && mb_strlen($htmlContent) > $descConfig['max_description_length']) {
+                    $mandatory[] = [
+                        'rule' => 'description_formatting.max_description_length',
+                        'field' => 'description',
+                        'message' => "Description exceeds max length ({$descConfig['max_description_length']}).",
+                    ];
+                }
+            } elseif (isset($descConfig['max_short_description_length']) && is_int($descConfig['max_short_description_length']) && mb_strlen($htmlContent) > $descConfig['max_short_description_length']) {
+                $mandatory[] = [
+                    'rule' => 'description_formatting.max_short_description_length',
+                    'field' => 'short_description',
+                    'message' => "Short description exceeds max length ({$descConfig['max_short_description_length']}).",
+                ];
+            }
+        }
+
+        // SEO metadata completeness (visible & indexable products only) and length rules.
+        $seoRules = is_array($rules['seo_rules'] ?? null) ? $rules['seo_rules'] : [];
+        if ($seoRules !== []) {
+            $isEnabled = $status === null || $status === 1;
+            $isVisibleIndexable = $visibility === null || in_array($visibility, [2, 3, 4], true);
+            $flagMissing = array_key_exists('flag_missing_on_visible_products', $seoRules)
+                ? (bool) $seoRules['flag_missing_on_visible_products']
+                : true;
+            $seoMandatory = ! empty($seoRules['require_seo_mandatory']);
+
+            if ($flagMissing && $isEnabled && $isVisibleIndexable) {
+                if ($metaTitle === '') {
+                    $entry = [
+                        'rule' => 'seo_rules.missing_meta_title',
+                        'field' => 'meta_title',
+                        'message' => 'Meta title is missing or empty on an enabled, visible product.',
+                    ];
+                    if ($seoMandatory) {
+                        $mandatory[] = $entry;
+                    } else {
+                        $advisories[] = $entry;
+                    }
+                }
+                if ($metaDescription === '') {
+                    $entry = [
+                        'rule' => 'seo_rules.missing_meta_description',
+                        'field' => 'meta_description',
+                        'message' => 'Meta description is missing or empty on an enabled, visible product.',
+                    ];
+                    if ($seoMandatory) {
+                        $mandatory[] = $entry;
+                    } else {
+                        $advisories[] = $entry;
+                    }
+                }
+            }
+
+            if ($metaTitle !== '') {
+                $len = mb_strlen($metaTitle);
+                $max = (int) ($seoRules['meta_title_max_length'] ?? 255);
+                $recMin = (int) ($seoRules['meta_title_recommended_min'] ?? 30);
+                $recMax = (int) ($seoRules['meta_title_recommended_max'] ?? 60);
+                if ($len > $max) {
+                    $mandatory[] = [
+                        'rule' => 'seo_rules.meta_title_max_length',
+                        'field' => 'meta_title',
+                        'message' => "Meta title exceeds maximum length ({$max} chars).",
+                    ];
+                } elseif ($len < $recMin || $len > $recMax) {
+                    $advisories[] = [
+                        'rule' => 'seo_rules.meta_title_recommended_range',
+                        'field' => 'meta_title',
+                        'message' => "Meta title length ({$len} chars) is outside recommended SEO target ({$recMin}–{$recMax} chars).",
+                    ];
+                }
+                foreach ((array) ($seoRules['disallowed_seo_terms'] ?? []) as $seoTerm) {
+                    if (is_string($seoTerm) && $seoTerm !== '' && stripos($metaTitle, $seoTerm) !== false) {
+                        $mandatory[] = [
+                            'rule' => 'seo_rules.disallowed_seo_terms',
+                            'field' => 'meta_title',
+                            'message' => "Meta title contains disallowed SEO term [{$seoTerm}].",
+                        ];
+                    }
+                }
+            }
+
+            if ($metaDescription !== '') {
+                $len = mb_strlen($metaDescription);
+                $max = (int) ($seoRules['meta_description_max_length'] ?? 500);
+                $recMin = (int) ($seoRules['meta_description_recommended_min'] ?? 70);
+                $recMax = (int) ($seoRules['meta_description_recommended_max'] ?? 160);
+                if ($len > $max) {
+                    $mandatory[] = [
+                        'rule' => 'seo_rules.meta_description_max_length',
+                        'field' => 'meta_description',
+                        'message' => "Meta description exceeds maximum length ({$max} chars).",
+                    ];
+                } elseif ($len < $recMin || $len > $recMax) {
+                    $advisories[] = [
+                        'rule' => 'seo_rules.meta_description_recommended_range',
+                        'field' => 'meta_description',
+                        'message' => "Meta description length ({$len} chars) is outside recommended SEO target ({$recMin}–{$recMax} chars).",
+                    ];
+                }
+                foreach ((array) ($seoRules['disallowed_seo_terms'] ?? []) as $seoTerm) {
+                    if (is_string($seoTerm) && $seoTerm !== '' && stripos($metaDescription, $seoTerm) !== false) {
+                        $mandatory[] = [
+                            'rule' => 'seo_rules.disallowed_seo_terms',
+                            'field' => 'meta_description',
+                            'message' => "Meta description contains disallowed SEO term [{$seoTerm}].",
+                        ];
+                    }
+                }
+            }
+        }
+
+        // Terminology & known-spelling checks across product text fields (advisory by default).
+        $termRules = is_array($rules['terminology_rules'] ?? null) ? $rules['terminology_rules'] : [];
+        if ($termRules !== []) {
+            $forbiddenTerms = array_values(array_filter(array_map('strval', (array) ($termRules['forbidden_terms'] ?? []))));
+            $preferredTerms = is_array($termRules['preferred_terms'] ?? null) ? $termRules['preferred_terms'] : [];
+            $enforcePreferred = ! empty($termRules['enforce_preferred_terms_mandatory']);
+
+            $textFields = [
+                'name' => $name,
+                'short_description' => trim(strip_tags($shortDescription)),
+                'description' => trim(strip_tags($description)),
+                'meta_title' => $metaTitle,
+                'meta_description' => $metaDescription,
+            ];
+
+            foreach ($textFields as $fName => $fText) {
+                if ($fText === '') {
+                    continue;
+                }
+                foreach ($forbiddenTerms as $term) {
+                    if ($term !== '' && stripos($fText, $term) !== false) {
+                        $mandatory[] = [
+                            'rule' => 'terminology_rules.forbidden_terms',
+                            'field' => $fName,
+                            'message' => "Field [{$fName}] contains forbidden term [{$term}].",
+                        ];
+                    }
+                }
+                foreach ($preferredTerms as $avoid => $prefer) {
+                    if (is_string($avoid) && $avoid !== '' && stripos($fText, $avoid) !== false) {
+                        $entry = [
+                            'rule' => 'terminology_rules.preferred_terms',
+                            'field' => $fName,
+                            'message' => "Text in [{$fName}] contains [{$avoid}]; suggested customer terminology/spelling is [{$prefer}].",
+                        ];
+                        if ($enforcePreferred) {
+                            $mandatory[] = $entry;
+                        } else {
+                            $advisories[] = $entry;
+                        }
+                    }
+                }
             }
         }
 
@@ -375,7 +571,7 @@ class McpCatalogRuleValidator
         if ($typeId !== '' && ! empty($structure['supported_product_types'])) {
             $supported = array_map('strval', (array) $structure['supported_product_types']);
             if (! in_array($typeId, $supported, true)) {
-                $violations[] = [
+                $mandatory[] = [
                     'rule' => 'product_structure.supported_product_types',
                     'field' => 'type_id',
                     'message' => "Product type [{$typeId}] is outside configured customer supported_product_types.",
@@ -386,7 +582,7 @@ class McpCatalogRuleValidator
         if ($typeId === 'configurable' && ! empty($structure['configurable_requires_variation_attributes'])) {
             $options = (array) ($product['configurable_product_options'] ?? []);
             if ($options === [] && $configurableChildren === null) {
-                $violations[] = [
+                $mandatory[] = [
                     'rule' => 'product_structure.configurable_requires_variation_attributes',
                     'field' => 'configurable_product_options',
                     'message' => 'Configurable product has no variation attribute options attached.',
@@ -398,7 +594,7 @@ class McpCatalogRuleValidator
             foreach ($configurableChildren as $child) {
                 $childSku = (string) ($child['sku'] ?? '');
                 if ($sku !== '' && $childSku !== '' && ! str_starts_with($childSku, $sku)) {
-                    $violations[] = [
+                    $mandatory[] = [
                         'rule' => 'product_structure.require_parent_child_sku_prefix_match',
                         'field' => 'children.sku',
                         'message' => "Child SKU [{$childSku}] does not share parent prefix [{$sku}].",
@@ -408,13 +604,301 @@ class McpCatalogRuleValidator
             }
         }
 
+        // Tier 3: Evidence-based catalog inconsistencies for human review (never alters data or assumes which side is right).
+        $inconsistencyCfg = is_array($rules['catalog_inconsistency_rules'] ?? null) ? $rules['catalog_inconsistency_rules'] : [];
+        $inconsistencyEnabled = $inconsistencyCfg !== [] ? (bool) ($inconsistencyCfg['enabled'] ?? true) : false;
+
+        if ($inconsistencyEnabled) {
+            // 3a. Brand keyword conflict between product name and descriptions.
+            $competingBrands = array_values(array_filter(array_map('strval', (array) ($termRules['competing_brands'] ?? []))));
+            if (! empty($inconsistencyCfg['check_brand_title_description_conflict']) && $competingBrands !== [] && $name !== '') {
+                $titleBrands = $this->extractCompetingBrands($name, $competingBrands);
+                $bodyText = trim(strip_tags($shortDescription . ' ' . $description));
+                $bodyBrands = $bodyText !== '' ? $this->extractCompetingBrands($bodyText, $competingBrands) : [];
+
+                if ($titleBrands !== [] && $bodyBrands !== [] && array_diff($titleBrands, $bodyBrands) !== [] && array_diff($bodyBrands, $titleBrands) !== []) {
+                    $inconsistencies[] = [
+                        'rule' => 'catalog_inconsistency.brand_conflict',
+                        'field' => 'name,description',
+                        'message' => 'Potential brand mismatch for human review: title references [' . implode(', ', $titleBrands) . '] while description references [' . implode(', ', $bodyBrands) . '].',
+                        'evidence' => [
+                            'title_brands' => $titleBrands,
+                            'description_brands' => $bodyBrands,
+                        ],
+                    ];
+                }
+            }
+
+            // 3b. Single-product title vs description model-year range mismatch.
+            if (! empty($inconsistencyCfg['check_variation_year_range_mismatch']) && $name !== '') {
+                $nameYears = $this->extractAutomotiveYearRanges($name);
+                $bodyText = trim(strip_tags($shortDescription . ' ' . $description));
+                $bodyYears = $bodyText !== '' ? $this->extractAutomotiveYearRanges($bodyText) : [];
+                if ($nameYears !== [] && $bodyYears !== [] && ! $this->yearRangesOverlap($nameYears, $bodyYears)) {
+                    $inconsistencies[] = [
+                        'rule' => 'catalog_inconsistency.fitment_year_conflict',
+                        'field' => 'name,description',
+                        'message' => 'Potential fitment year-range mismatch between product name and description requiring human review.',
+                        'evidence' => [
+                            'name_year_ranges' => $nameYears,
+                            'description_year_ranges' => $bodyYears,
+                        ],
+                    ];
+                }
+            }
+
+            // 3c. Configurable child pricing divergence and option-label vs description year mismatches.
+            if ($typeId === 'configurable' && is_array($configurableChildren) && $configurableChildren !== []) {
+                $threshold = (float) ($inconsistencyCfg['variation_price_spread_ratio_threshold'] ?? 2.0);
+                $priced = [];
+                foreach ($configurableChildren as $child) {
+                    $childStatus = isset($child['status']) ? (int) $child['status'] : 1;
+                    $childPrice = isset($child['price']) ? (float) $child['price'] : 0.0;
+                    if ($childStatus === 1 && $childPrice > 0.0) {
+                        $priced[] = [
+                            'sku' => (string) ($child['sku'] ?? ''),
+                            'price' => $childPrice,
+                        ];
+                    }
+                }
+                if (count($priced) >= 2) {
+                    $prices = array_column($priced, 'price');
+                    $minPrice = min($prices);
+                    $maxPrice = max($prices);
+                    if ($minPrice > 0.0 && ($maxPrice / $minPrice) >= $threshold) {
+                        $inconsistencies[] = [
+                            'rule' => 'catalog_inconsistency.variation_price_spread',
+                            'field' => 'children.price',
+                            'message' => sprintf(
+                                'Configurable variation price spread (min %.2f vs max %.2f, %.2fx) exceeds %.2fx threshold; flag for human pricing review.',
+                                $minPrice,
+                                $maxPrice,
+                                $maxPrice / $minPrice,
+                                $threshold,
+                            ),
+                            'evidence' => [
+                                'min_price' => $minPrice,
+                                'max_price' => $maxPrice,
+                                'spread_ratio' => round($maxPrice / $minPrice, 2),
+                                'threshold' => $threshold,
+                                'child_prices' => array_slice($priced, 0, 20),
+                            ],
+                        ];
+                    }
+                }
+
+                if (! empty($inconsistencyCfg['check_variation_year_range_mismatch'])) {
+                    $optionMismatches = [];
+                    foreach ($configurableChildren as $child) {
+                        $optionLabels = (array) ($child['variation_option_labels'] ?? []);
+                        if ($optionLabels === []) {
+                            continue;
+                        }
+                        $optText = implode(' ', array_map('strval', $optionLabels));
+                        $optYears = $this->extractAutomotiveYearRanges($optText);
+                        if ($optYears === []) {
+                            continue;
+                        }
+
+                        $childAttrs = is_array($child['custom_attributes'] ?? null) ? $child['custom_attributes'] : [];
+                        $childCopy = trim(implode(' ', array_filter([
+                            (string) ($child['name'] ?? ''),
+                            strip_tags((string) ($childAttrs['short_description'] ?? '')),
+                            strip_tags((string) ($childAttrs['description'] ?? '')),
+                        ])));
+                        $childCopyYears = $childCopy !== '' ? $this->extractAutomotiveYearRanges($childCopy) : [];
+
+                        if ($childCopyYears !== [] && ! $this->yearRangesOverlap($optYears, $childCopyYears)) {
+                            $optionMismatches[] = [
+                                'child_sku' => (string) ($child['sku'] ?? ''),
+                                'option_labels' => $optionLabels,
+                                'option_year_ranges' => $optYears,
+                                'child_copy_year_ranges' => $childCopyYears,
+                            ];
+                        }
+                    }
+
+                    if ($optionMismatches !== []) {
+                        $inconsistencies[] = [
+                            'rule' => 'catalog_inconsistency.fitment_year_conflict',
+                            'field' => 'children.variation_option_labels',
+                            'message' => 'Configurable dropdown option year ranges conflict with child product name/description year ranges on ' . count($optionMismatches) . ' variation(s); flag for human review.',
+                            'evidence' => [
+                                'mismatched_children' => array_slice($optionMismatches, 0, 15),
+                            ],
+                        ];
+                    }
+                }
+            }
+        }
+
         return [
             'rules_configured' => true,
-            'compliant' => $violations === [],
-            'violation_count' => count($violations),
-            'violations' => $violations,
+            'compliant' => $mandatory === [],
+            'violation_count' => count($mandatory),
+            'violations' => $mandatory,
+            'mandatory_failure_count' => count($mandatory),
+            'mandatory_failures' => $mandatory,
+            'advisory_count' => count($advisories),
+            'advisory_recommendations' => $advisories,
+            'inconsistency_count' => count($inconsistencies),
+            'catalog_inconsistencies' => $inconsistencies,
+            'pagebuilder_detected' => $pagebuilderDetected,
             'mapped_attributes' => $mapped,
         ];
+    }
+
+    /**
+     * Inspect HTML tags while recognizing legitimate Magento PageBuilder containers
+     * (`data-content-type=`, `data-pb-style=`, `data-appearance=`, `data-element=`)
+     * without permitting arbitrary non-PageBuilder <div> wrappers or dangerous styles.
+     *
+     * @param  list<string>  $allowedTags
+     * @return array{disallowed_tags: list<string>, pagebuilder_detected: bool}
+     */
+    private function inspectAllowedHtmlTags(string $html, array $allowedTags): array
+    {
+        $pagebuilderDetected = false;
+        $cleaned = preg_replace_callback(
+            '#<style\b[^>]*>(.*?)</style>#is',
+            static function (array $m) use (&$pagebuilderDetected): string {
+                $inner = (string) ($m[1] ?? '');
+                $lowerInner = strtolower($inner);
+                $isPurePbStyle = preg_match('/data-pb-style=/i', $inner) === 1
+                    && ! str_contains($lowerInner, 'javascript:')
+                    && ! str_contains($lowerInner, '@import')
+                    && ! str_contains($lowerInner, 'expression(')
+                    && ! str_contains($lowerInner, 'url(');
+                if ($isPurePbStyle) {
+                    $pagebuilderDetected = true;
+
+                    return '';
+                }
+
+                return (string) $m[0];
+            },
+            $html,
+        ) ?? $html;
+
+        $disallowed = [];
+        $divStack = [];
+        $allowDivExplicitly = in_array('div', $allowedTags, true);
+
+        if (preg_match_all('/<(\/?)\s*([a-zA-Z0-9]+)\b([^>]*)>/s', $cleaned, $matches, PREG_SET_ORDER) > 0) {
+            foreach ($matches as $tag) {
+                $isClosing = $tag[1] === '/';
+                $tagName = strtolower($tag[2]);
+                $attrs = (string) ($tag[3] ?? '');
+
+                if ($tagName === 'div') {
+                    if (! $isClosing) {
+                        $isPbDiv = preg_match('/\b(?:data-content-type|data-pb-style|data-appearance|data-element)\s*=/i', $attrs) === 1;
+                        if ($isPbDiv) {
+                            $pagebuilderDetected = true;
+                        }
+                        $divStack[] = $isPbDiv;
+                        if (! $isPbDiv && ! $allowDivExplicitly) {
+                            $disallowed[] = 'div';
+                        }
+                    } else {
+                        $popped = $divStack !== [] ? array_pop($divStack) : false;
+                        if (! $popped && ! $allowDivExplicitly) {
+                            $disallowed[] = 'div';
+                        }
+                    }
+
+                    continue;
+                }
+
+                if (! in_array($tagName, $allowedTags, true)) {
+                    $disallowed[] = $tagName;
+                }
+            }
+        }
+
+        return [
+            'disallowed_tags' => array_values(array_unique($disallowed)),
+            'pagebuilder_detected' => $pagebuilderDetected,
+        ];
+    }
+
+    /**
+     * @param  list<string>  $brandList
+     * @return list<string>
+     */
+    private function extractCompetingBrands(string $text, array $brandList): array
+    {
+        $found = [];
+        foreach ($brandList as $brand) {
+            $quoted = preg_quote(trim($brand), '/');
+            if ($quoted !== '' && preg_match('/(?<![a-z0-9])' . $quoted . '(?![a-z0-9])/i', $text) === 1) {
+                $found[] = trim($brand);
+            }
+        }
+
+        return array_values(array_unique($found));
+    }
+
+    /**
+     * Extract automotive model-year intervals [startYear, endYear] while avoiding
+     * casting numbers such as 13-52 or 4-5.
+     *
+     * @return list<array{start: int, end: int, raw: string}>
+     */
+    private function extractAutomotiveYearRanges(string $text): array
+    {
+        $ranges = [];
+
+        // Full 4-digit year ranges, e.g. 1981-1986, 1994-2004
+        if (preg_match_all('/\b(19[5-9]\d|20[0-2]\d)\s*[-–]\s*(19[5-9]\d|20[0-2]\d)\b/', $text, $fourMatches, PREG_SET_ORDER) > 0) {
+            foreach ($fourMatches as $m) {
+                $s = (int) $m[1];
+                $e = (int) $m[2];
+                if ($e >= $s && ($e - $s) <= 45) {
+                    $ranges[] = ['start' => $s, 'end' => $e, 'raw' => $m[0]];
+                }
+            }
+        }
+
+        // 2-digit automotive year ranges, e.g. 81-86, 94-95, 96-04 (explicitly rejects casting codes like 13-52)
+        if (preg_match_all('/(?<![\d.])(\d{2})\s*[-–]\s*(\d{2})(?!\s*(?:on|up|\d|[.]))/i', $text, $twoMatches, PREG_SET_ORDER) > 0) {
+            $max2k = ((int) date('y')) + 2;
+            foreach ($twoMatches as $m) {
+                $a = (int) $m[1];
+                $b = (int) $m[2];
+
+                $aValid = ($a >= 55 && $a <= 99) || ($a >= 0 && $a <= $max2k);
+                $bValid = ($b >= 55 && $b <= 99) || ($b >= 0 && $b <= $max2k);
+                if (! $aValid || ! $bValid) {
+                    continue;
+                }
+
+                $start = $a >= 55 ? 1900 + $a : 2000 + $a;
+                $end = $b >= 55 ? 1900 + $b : 2000 + $b;
+                if ($end >= $start && ($end - $start) <= 35) {
+                    $ranges[] = ['start' => $start, 'end' => $end, 'raw' => $m[0]];
+                }
+            }
+        }
+
+        return $ranges;
+    }
+
+    /**
+     * @param  list<array{start: int, end: int, raw: string}>  $a
+     * @param  list<array{start: int, end: int, raw: string}>  $b
+     */
+    private function yearRangesOverlap(array $a, array $b): bool
+    {
+        foreach ($a as $ra) {
+            foreach ($b as $rb) {
+                if (max($ra['start'], $rb['start']) <= min($ra['end'], $rb['end'])) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -534,6 +1018,7 @@ class McpCatalogRuleValidator
                 'name_max_length' => $maxLen,
                 'disallowed_terms' => $this->stringList($nc['disallowed_terms'] ?? []),
                 'must_preserve_sku_in_name' => (bool) ($nc['must_preserve_sku_in_name'] ?? false),
+                'must_preserve_sku_in_name_advisory' => (bool) ($nc['must_preserve_sku_in_name_advisory'] ?? false),
             ];
         }
 
@@ -660,6 +1145,10 @@ class McpCatalogRuleValidator
                 'meta_description_recommended_min' => max(0, min((int) ($seo['meta_description_recommended_min'] ?? 70), 2000)),
                 'meta_description_recommended_max' => max(20, min((int) ($seo['meta_description_recommended_max'] ?? 160), 2000)),
                 'disallowed_seo_terms' => $this->stringList($seo['disallowed_seo_terms'] ?? []),
+                'flag_missing_on_visible_products' => array_key_exists('flag_missing_on_visible_products', $seo)
+                    ? (bool) $seo['flag_missing_on_visible_products']
+                    : true,
+                'require_seo_mandatory' => (bool) ($seo['require_seo_mandatory'] ?? false),
             ];
         }
 
@@ -677,6 +1166,27 @@ class McpCatalogRuleValidator
             $normalized['terminology_rules'] = [
                 'forbidden_terms' => $this->stringList($tr['forbidden_terms'] ?? []),
                 'preferred_terms' => $preferred,
+                'enforce_preferred_terms_mandatory' => (bool) ($tr['enforce_preferred_terms_mandatory'] ?? false),
+                'competing_brands' => $this->stringList($tr['competing_brands'] ?? []),
+            ];
+        }
+
+        if (isset($rules['catalog_inconsistency_rules'])) {
+            if (! is_array($rules['catalog_inconsistency_rules'])) {
+                throw new InvalidArgumentException('rules.catalog_inconsistency_rules must be an array.');
+            }
+            $cir = $rules['catalog_inconsistency_rules'];
+            $ratio = isset($cir['variation_price_spread_ratio_threshold']) ? (float) $cir['variation_price_spread_ratio_threshold'] : 2.0;
+            $normalized['catalog_inconsistency_rules'] = [
+                'enabled' => array_key_exists('enabled', $cir) ? (bool) $cir['enabled'] : true,
+                'variation_price_spread_ratio_threshold' => max(1.1, min($ratio, 100.0)),
+                'check_variation_year_range_mismatch' => array_key_exists('check_variation_year_range_mismatch', $cir)
+                    ? (bool) $cir['check_variation_year_range_mismatch']
+                    : true,
+                'resolve_configurable_option_labels' => (bool) ($cir['resolve_configurable_option_labels'] ?? false),
+                'check_brand_title_description_conflict' => array_key_exists('check_brand_title_description_conflict', $cir)
+                    ? (bool) $cir['check_brand_title_description_conflict']
+                    : true,
             ];
         }
 
@@ -729,6 +1239,7 @@ class McpCatalogRuleValidator
         }
 
         $globalMaxPage = (int) config('mcp.catalog_limits.max_page_size', 25);
+        $globalMaxBulk = max(1, min(20, (int) config('mcp.catalog_limits.max_bulk_product_skus', 20)));
         $globalMaxChildren = (int) config('mcp.catalog_limits.max_configurable_children', 100);
         $globalMaxInventory = (int) config('mcp.catalog_limits.max_inventory_skus', 10);
         $defaultTtl = max(1, (int) config('mcp.proposals.default_ttl_hours', 72));
@@ -762,6 +1273,7 @@ class McpCatalogRuleValidator
         }
 
         $maxPage = isset($policy['max_page_size']) ? (int) $policy['max_page_size'] : $globalMaxPage;
+        $maxBulk = isset($policy['max_bulk_product_skus']) ? (int) $policy['max_bulk_product_skus'] : $globalMaxBulk;
         $maxChildren = isset($policy['max_configurable_children']) ? (int) $policy['max_configurable_children'] : $globalMaxChildren;
         $maxInventory = isset($policy['max_inventory_skus']) ? (int) $policy['max_inventory_skus'] : $globalMaxInventory;
 
@@ -798,6 +1310,7 @@ class McpCatalogRuleValidator
                 : true,
             'self_approval_exception_user_ids' => $selfApprovalExceptionIds,
             'max_page_size' => max(1, min($maxPage, $globalMaxPage)),
+            'max_bulk_product_skus' => max(1, min($maxBulk, $globalMaxBulk)),
             'max_configurable_children' => max(1, min($maxChildren, $globalMaxChildren)),
             'max_inventory_skus' => max(1, min($maxInventory, $globalMaxInventory)),
             'allow_shared_magento_token' => (bool) ($policy['allow_shared_magento_token'] ?? false),

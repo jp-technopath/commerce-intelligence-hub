@@ -24,7 +24,7 @@ class ManagerDashboard extends Page
     {
         /** @var \App\Models\User|null $user */
         $user = Auth::user();
-        if ($user && $user->isClientOnly()) {
+        if (! $user || ! $user->isInternalStaff()) {
             $this->redirect(CustomerDashboard::getUrl());
             return;
         }
@@ -45,21 +45,15 @@ class ManagerDashboard extends Page
     {
         /** @var \App\Models\User|null $user */
         $user = Auth::user();
-        if (! $user) {
-            return false;
-        }
 
-        return ! $user->isClientOnly();
+        return $user !== null && $user->isInternalStaff();
     }
 
     public static function canAccess(): bool
     {
         /** @var \App\Models\User|null $user */
         $user = Auth::user();
-        if (! $user) {
-            return false;
-        }
 
-        return ! $user->isClientOnly();
+        return $user !== null && $user->isInternalStaff();
     }
 }

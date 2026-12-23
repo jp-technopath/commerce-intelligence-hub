@@ -102,6 +102,7 @@ class MagentoPlatformRuleProvider implements PlatformRuleProviderInterface
     public function enforceGlobalPolicyFloor(array $rawPolicy, array $rules): array
     {
         $globalMaxPage = (int) config('mcp.catalog_limits.max_page_size', 25);
+        $globalMaxBulk = max(1, min(20, (int) config('mcp.catalog_limits.max_bulk_product_skus', 20)));
         $globalMaxChildren = (int) config('mcp.catalog_limits.max_configurable_children', 100);
         $globalMaxInventory = (int) config('mcp.catalog_limits.max_inventory_skus', 10);
         $defaultTtl = max(1, (int) config('mcp.proposals.default_ttl_hours', 72));
@@ -182,6 +183,7 @@ class MagentoPlatformRuleProvider implements PlatformRuleProviderInterface
                 : true,
             'self_approval_exception_user_ids' => $selfApprovalExceptionIds,
             'max_page_size' => max(1, min((int) ($rawPolicy['max_page_size'] ?? $globalMaxPage), $globalMaxPage)),
+            'max_bulk_product_skus' => max(1, min((int) ($rawPolicy['max_bulk_product_skus'] ?? $globalMaxBulk), $globalMaxBulk)),
             'max_configurable_children' => max(1, min((int) ($rawPolicy['max_configurable_children'] ?? $globalMaxChildren), $globalMaxChildren)),
             'max_inventory_skus' => max(1, min((int) ($rawPolicy['max_inventory_skus'] ?? $globalMaxInventory), $globalMaxInventory)),
             'allow_shared_magento_token' => (bool) ($rawPolicy['allow_shared_magento_token'] ?? config('mcp.magento.allow_shared_integration_token', false)),

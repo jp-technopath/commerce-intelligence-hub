@@ -21,6 +21,32 @@ class Role extends Model
     public const ROLE_MCP_CONTENT_APPROVER = 'mcp_content_approver';
     public const ROLE_MCP_CONTENT_PUBLISHER = 'mcp_content_publisher';
 
+    /**
+     * Roles that explicitly designate internal Technopath agency staff (never customer_admin,
+     * product_owner, client_user, or additive mcp_* roles on their own).
+     *
+     * @var list<string>
+     */
+    public const INTERNAL_STAFF_ROLES = [
+        self::ROLE_SUPER_ADMIN,
+        'Super Admin',
+        self::ROLE_ENGINEER,
+        self::ROLE_ANALYST,
+    ];
+
+    /**
+     * Tenant-scoped additive MCP governance roles that may be assigned to external
+     * customer users or internal operators without elevating portal visibility.
+     *
+     * @var list<string>
+     */
+    public const MCP_ADDITIVE_ROLES = [
+        self::ROLE_MCP_CONTENT_PROPOSER,
+        self::ROLE_MCP_CONTENT_REVIEWER,
+        self::ROLE_MCP_CONTENT_APPROVER,
+        self::ROLE_MCP_CONTENT_PUBLISHER,
+    ];
+
     protected $fillable = [
         'name',
         'description',

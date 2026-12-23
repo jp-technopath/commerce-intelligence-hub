@@ -314,7 +314,7 @@ class McpLaravelCloudReadinessTest extends TestCase
             'updated_at' => now(),
         ]);
 
-        $this->artisan('migrate:rollback', ['--step' => 12, '--no-interaction' => true])
+        $this->artisan('migrate:rollback', ['--step' => 13, '--no-interaction' => true])
             ->assertSuccessful();
 
         foreach ([

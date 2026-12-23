@@ -27,7 +27,7 @@ class DeploymentResource extends Resource
 
         if ($user->isSuperAdmin()) return true;
 
-        if ($user->isClientOnly()) {
+        if (! $user->isInternalStaff()) {
             return false;
         }
 

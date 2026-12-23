@@ -8,11 +8,14 @@ use App\Services\Connectors\AdobeCommerceConnector;
 use App\Services\Connectors\ClarityConnector;
 use App\Services\Connectors\GA4Connector;
 use App\Services\Connectors\KlaviyoConnector;
+use App\Services\Connectors\Magento\MagentoCredentialCapabilityVerifier;
 use App\Services\Connectors\NewRelicConnector;
 use App\Services\Connectors\ShopifyConnector;
+use App\Services\Mcp\McpUsageTracker;
 use Filament\Actions;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\EditRecord;
+use Illuminate\Support\Str;
 
 class EditIntegration extends EditRecord
 {
@@ -52,8 +55,68 @@ class EditIntegration extends EditRecord
                     }
                 }),
 
+            Actions\Action::make('verify_mcp_read_credentials')
+                ->label('Verify MCP Read')
+                ->icon('heroicon-o-shield-check')
+                ->color('info')
+                ->visible(fn (): bool => $this->record->integration_type === IntegrationType::AdobeCommerce && (auth()->user()?->isInternalStaff() ?? false))
+                ->action(fn () => $this->runMcpCredentialCheck('read')),
+
+            Actions\Action::make('verify_mcp_write_credentials')
+                ->label('Verify MCP Write')
+                ->icon('heroicon-o-lock-closed')
+                ->color('warning')
+                ->visible(fn (): bool => $this->record->integration_type === IntegrationType::AdobeCommerce && (auth()->user()?->isInternalStaff() ?? false))
+                ->action(fn () => $this->runMcpCredentialCheck('write')),
+
             Actions\DeleteAction::make(),
         ];
+    }
+
+    protected function runMcpCredentialCheck(string $mode): void
+    {
+        $this->save(shouldRedirect: false);
+        $client = $this->record->client;
+        if (! $client) {
+            Notification::make()->title('No customer bound')->danger()->send();
+
+            return;
+        }
+
+        try {
+            $res = (new MagentoCredentialCapabilityVerifier())->verify($this->record, $client, $mode);
+            app(McpUsageTracker::class)->recordAuditEvent(
+                eventType: 'mcp_credential_verification',
+                status: ($res['least_privilege_compliant'] ?? false) ? 'success' : 'error',
+                httpStatus: 200,
+                client: $client,
+                user: auth()->user(),
+                params: $res,
+                correlationId: (string) Str::uuid(),
+            );
+
+            if (! empty($res['least_privilege_compliant'])) {
+                Notification::make()
+                    ->title('MCP ' . ucfirst($mode) . ' Credentials Verified')
+                    ->body('Auth scheme: ' . ($res['auth_scheme_used'] ?? 'unknown') . ' | Least-privilege compliant.')
+                    ->success()
+                    ->send();
+            } else {
+                Notification::make()
+                    ->title('MCP ' . ucfirst($mode) . ' Check Warning')
+                    ->body('Compliance check reported blockers or overprivileged scopes; see MCP audit log.')
+                    ->warning()
+                    ->persistent()
+                    ->send();
+            }
+        } catch (\Throwable $e) {
+            Notification::make()
+                ->title('MCP ' . ucfirst($mode) . ' Verification Failed')
+                ->body($e->getMessage())
+                ->danger()
+                ->persistent()
+                ->send();
+        }
     }
 
     protected ?array $beforeMonitoringConfigSnapshot = null;
@@ -106,11 +169,12 @@ class EditIntegration extends EditRecord
     }
 
     /**
-     * Pre-fill all credential fields from credentials_json when loading the form.
+     * Pre-fill non-secret fields from credentials_json when loading the browser form.
+     * Raw tokens/passwords are redacted to null so secrets are never exposed in DOM/snapshots.
      */
     protected function mutateFormDataBeforeFill(array $data): array
     {
-        return IntegrationResource::deserializeCredentials($data, $this->record->credentials_json ?? []);
+        return IntegrationResource::deserializeCredentials($data, $this->record->credentials_json ?? [], redactSecretsForBrowser: true);
     }
 }
 

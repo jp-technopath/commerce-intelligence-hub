@@ -46,6 +46,11 @@ return Application::configure(basePath: dirname(__DIR__))
             \Illuminate\Contracts\Auth\Middleware\AuthenticatesRequests::class,
             \App\Http\Middleware\Mcp\EnsurePassportKeysConfiguredMiddleware::class,
         );
+
+        $middleware->prependToPriorityList(
+            \Illuminate\Routing\Middleware\ThrottleRequests::class,
+            \App\Http\Middleware\Mcp\TrackMcpUsageAndAuditMiddleware::class,
+        );
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         //

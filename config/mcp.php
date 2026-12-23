@@ -75,6 +75,7 @@ return [
 
     'rate_limits' => [
         'requests_per_minute' => (int) env('MCP_RATE_LIMIT_PER_MINUTE', 60),
+        'protocol_per_minute' => (int) env('MCP_PROTOCOL_RATE_LIMIT_PER_MINUTE', 120),
         'dcr_per_minute' => (int) env('MCP_DCR_RATE_LIMIT_PER_MINUTE', 10),
     ],
 
@@ -86,12 +87,13 @@ return [
     'catalog_limits' => [
         'max_page_size' => 25,
         'default_page_size' => 20,
+        'max_bulk_product_skus' => (int) env('MCP_MAX_BULK_PRODUCT_SKUS', 20),
         'max_configurable_children' => 100,
         'max_inventory_skus' => 10,
-        'max_category_depth' => 5,
+        'max_category_depth' => 8,
         'max_category_nodes' => 200,
         'metadata_cache_ttl_seconds' => 900,
-        'entity_cache_ttl_seconds' => 60,
+        'entity_cache_ttl_seconds' => (int) env('MCP_ENTITY_CACHE_TTL_SECONDS', 180),
     ],
 
     'magento' => [

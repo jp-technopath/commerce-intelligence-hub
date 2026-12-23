@@ -32,6 +32,10 @@ class SystemPromptResource extends Resource
             return false;
         }
 
+        if (! $user->isInternalStaff() && $user->activeRoleAssignments()->whereNotNull('client_id')->exists()) {
+            return false;
+        }
+
         return $user->isSuperAdmin()
             || $user->hasPermission('system_prompts.view_any')
             || $user->hasPermission('system_prompts.view');
@@ -47,6 +51,10 @@ class SystemPromptResource extends Resource
         /** @var \App\Models\User|null $user */
         $user = auth()->user();
         if (! $user) {
+            return false;
+        }
+
+        if (! $user->isInternalStaff() && $user->activeRoleAssignments()->whereNotNull('client_id')->exists()) {
             return false;
         }
 

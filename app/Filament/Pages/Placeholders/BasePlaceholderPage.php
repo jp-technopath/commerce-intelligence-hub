@@ -32,8 +32,8 @@ abstract class BasePlaceholderPage extends Page
             return true;
         }
 
-        // Hide internal placeholder pages from client portal users
-        if ($user->isClientOnly() && static::isInternalOnly()) {
+        // Hide internal pages from non-internal users
+        if (static::isInternalOnly() && ! $user->isInternalStaff()) {
             return false;
         }
 

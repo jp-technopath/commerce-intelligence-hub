@@ -71,11 +71,22 @@ class AppServiceProvider extends ServiceProvider
 
         \Illuminate\Support\Facades\RateLimiter::for('mcp-requests', function (\Illuminate\Http\Request $request) {
             $user = $request->user('api') ?? $request->user();
-            $client = $request->route('client');
+            $routeClient = $request->attributes->get('mcp_client') ?? $request->route('client');
+            $client = $routeClient instanceof Client
+                ? $routeClient
+                : (is_string($routeClient) && $routeClient !== '' ? Client::where('slug', $routeClient)->first() : null);
             $key = ($user?->id ?? $request->ip()) . '|' . ($client?->id ?? 'global');
 
-            return \Illuminate\Cache\RateLimiting\Limit::perMinute((int) config('mcp.rate_limits.requests_per_minute', 60))
-                ->by($key);
+            $body = json_decode((string) $request->getContent(), true);
+            $method = is_array($body) && is_string($body['method'] ?? null) ? $body['method'] : null;
+
+            if ($method === 'tools/call') {
+                return \Illuminate\Cache\RateLimiting\Limit::perMinute((int) config('mcp.rate_limits.requests_per_minute', 60))
+                    ->by("tools|{$key}");
+            }
+
+            return \Illuminate\Cache\RateLimiting\Limit::perMinute((int) config('mcp.rate_limits.protocol_per_minute', 120))
+                ->by("proto|{$key}");
         });
 
         \Illuminate\Support\Facades\RateLimiter::for('mcp-dcr', function (\Illuminate\Http\Request $request) {

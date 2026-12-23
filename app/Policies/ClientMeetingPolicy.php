@@ -43,7 +43,7 @@ class ClientMeetingPolicy
             return true;
         }
 
-        if ($user->isClientOnly()) {
+        if (! $user->isInternalStaff()) {
             return false;
         }
 
@@ -56,7 +56,7 @@ class ClientMeetingPolicy
             return true;
         }
 
-        if ($user->isClientOnly()) {
+        if (! $user->isInternalStaff()) {
             return false;
         }
 
@@ -80,7 +80,7 @@ class ClientMeetingPolicy
             return true;
         }
 
-        if ($user->isClientOnly()) {
+        if (! $user->isInternalStaff()) {
             return false;
         }
 

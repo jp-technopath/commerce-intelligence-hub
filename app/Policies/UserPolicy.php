@@ -112,8 +112,8 @@ class UserPolicy
                 return false;
             }
 
-            // Customer Admin can only assign customer roles for their assigned clients
-            if ($clientId && ! in_array($clientId, $actor->getAssignedClientIds())) {
+            // External customer admins must explicitly specify one of their assigned client IDs.
+            if ($clientId === null || ! in_array($clientId, $actor->getAssignedClientIds())) {
                 return false;
             }
 

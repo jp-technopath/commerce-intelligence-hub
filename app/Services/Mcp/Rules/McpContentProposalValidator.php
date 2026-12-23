@@ -201,11 +201,16 @@ class McpContentProposalValidator
             }
             foreach ($preferredTerms as $avoid => $prefer) {
                 if (is_string($avoid) && $avoid !== '' && stripos($clean, $avoid) !== false) {
-                    $warnings[] = [
+                    $entry = [
                         'rule' => 'terminology_rules.preferred_terms',
                         'field' => $field,
-                        'message' => "Field [{$field}] uses [{$avoid}]; preferred customer terminology is [{$prefer}].",
+                        'message' => "Field [{$field}] uses [{$avoid}]; suggested customer terminology is [{$prefer}].",
                     ];
+                    if (! empty($termRules['enforce_preferred_terms_mandatory'])) {
+                        $blocking[] = $entry;
+                    } else {
+                        $warnings[] = $entry;
+                    }
                 }
             }
 

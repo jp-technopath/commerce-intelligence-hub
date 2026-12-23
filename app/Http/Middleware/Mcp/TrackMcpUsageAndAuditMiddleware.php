@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Services\Mcp\McpRequestTelemetry;
 use App\Services\Mcp\McpUsageTracker;
 use Closure;
+use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\Response;
@@ -25,14 +26,41 @@ class TrackMcpUsageAndAuditMiddleware
         $request->attributes->set('mcp_telemetry', $telemetry);
         app()->instance(McpRequestTelemetry::class, $telemetry);
 
-        /** @var Response $response */
-        $response = $next($request);
+        try {
+            /** @var Response $response */
+            $response = $next($request);
+        } catch (ThrottleRequestsException $e) {
+            $this->recordOutcome($request, $telemetry, $startedAt, 429, null, 'rate_limited');
+            app()->forgetInstance(McpRequestTelemetry::class);
 
-        $client = $request->attributes->get('mcp_client') ?? $request->route('client');
+            throw $e;
+        }
+
+        $responseContent = $response->getContent();
+        $responseBody = is_string($responseContent) ? $responseContent : null;
+        $this->recordOutcome($request, $telemetry, $startedAt, $response->getStatusCode(), $responseBody);
+
+        app()->forgetInstance(McpRequestTelemetry::class);
+
+        return $response;
+    }
+
+    private function recordOutcome(
+        Request $request,
+        McpRequestTelemetry $telemetry,
+        int $startedAt,
+        int $httpStatus,
+        ?string $responseContent,
+        ?string $forcedErrorCode = null,
+    ): void {
+        $routeClient = $request->attributes->get('mcp_client') ?? $request->route('client');
+        $client = $routeClient instanceof Client
+            ? $routeClient
+            : (is_string($routeClient) && $routeClient !== '' ? Client::where('slug', $routeClient)->first() : null);
         $user = $request->attributes->get('mcp_user') ?? $request->user('api') ?? $request->user();
 
         if (! $client instanceof Client || ! $user instanceof User) {
-            return $response;
+            return;
         }
 
         $durationMs = (int) round((hrtime(true) - $startedAt) / 1_000_000);
@@ -44,7 +72,6 @@ class TrackMcpUsageAndAuditMiddleware
             : null;
         $params = is_array($body['params']['arguments'] ?? null) ? $body['params']['arguments'] : [];
 
-        $responseContent = $response->getContent();
         $responseBytes = is_string($responseContent) ? strlen($responseContent) : 0;
         $responseJson = is_string($responseContent) ? json_decode($responseContent, true) : null;
 
@@ -53,14 +80,18 @@ class TrackMcpUsageAndAuditMiddleware
             || (bool) ($responseJson['result']['isError'] ?? false)
         );
 
-        $succeeded = $response->getStatusCode() >= 200 && $response->getStatusCode() < 300 && ! $isJsonRpcError;
-        $errorCode = null;
-        if ($isJsonRpcError) {
-            $errorCode = isset($responseJson['error']['code'])
-                ? (string) $responseJson['error']['code']
-                : 'tool_error';
-        } elseif (! $succeeded) {
-            $errorCode = 'http_' . $response->getStatusCode();
+        $succeeded = $httpStatus >= 200 && $httpStatus < 300 && ! $isJsonRpcError;
+        $errorCode = $forcedErrorCode;
+        if ($errorCode === null) {
+            if ($httpStatus === 429) {
+                $errorCode = 'rate_limited';
+            } elseif ($isJsonRpcError) {
+                $errorCode = isset($responseJson['error']['code'])
+                    ? (string) $responseJson['error']['code']
+                    : 'tool_error';
+            } elseif (! $succeeded) {
+                $errorCode = 'http_' . $httpStatus;
+            }
         }
 
         $token = $user->currentAccessToken();
@@ -79,7 +110,7 @@ class TrackMcpUsageAndAuditMiddleware
             jsonrpcMethod: $method,
             toolName: $toolName,
             succeeded: $succeeded,
-            httpStatus: $response->getStatusCode(),
+            httpStatus: $httpStatus,
             durationMs: $durationMs,
             requestBytes: strlen($rawBody),
             responseBytes: $responseBytes,
@@ -91,9 +122,5 @@ class TrackMcpUsageAndAuditMiddleware
             cacheHits: $telemetry->cacheHits(),
             cacheMisses: $telemetry->cacheMisses(),
         );
-
-        app()->forgetInstance(McpRequestTelemetry::class);
-
-        return $response;
     }
 }

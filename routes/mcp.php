@@ -59,7 +59,7 @@ Mcp::web('/mcp/{client:slug}', ForgeDiagnosticServer::class)
         'mcp.enabled',
         'auth:api',
         'mcp.tenant',
-        'throttle:mcp-requests',
         'mcp.track',
+        'throttle:mcp-requests',
     ])
     ->name('mcp.client.endpoint');

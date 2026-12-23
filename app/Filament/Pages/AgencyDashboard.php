@@ -18,7 +18,7 @@ class AgencyDashboard extends BaseDashboard
     {
         /** @var \App\Models\User|null $user */
         $user = auth()->user();
-        if ($user && $user->isClientOnly()) {
+        if (! $user || ! $user->isInternalStaff()) {
             $this->redirect(CustomerDashboard::getUrl());
             return;
         }
@@ -26,6 +26,12 @@ class AgencyDashboard extends BaseDashboard
 
     public function getWidgets(): array
     {
+        /** @var \App\Models\User|null $user */
+        $user = auth()->user();
+        if (! $user || ! $user->isInternalStaff()) {
+            return [];
+        }
+
         return [
             StatsOverviewWidget::class,
             RecentFindingsWidget::class,
@@ -36,19 +42,15 @@ class AgencyDashboard extends BaseDashboard
     {
         /** @var \App\Models\User|null $user */
         $user = auth()->user();
-        if (! $user) {
-            return false;
-        }
 
-        if ($user->isClientOnly()) {
-            return false;
-        }
-
-        return true;
+        return $user !== null && $user->isInternalStaff();
     }
 
     public static function canAccess(): bool
     {
-        return auth()->check();
+        /** @var \App\Models\User|null $user */
+        $user = auth()->user();
+
+        return $user !== null && $user->isInternalStaff();
     }
 }

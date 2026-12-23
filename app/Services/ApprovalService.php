@@ -183,8 +183,8 @@ class ApprovalService
             return true;
         }
 
-        // Default is strict distinct approver; allow only explicit pilot single-user exception.
-        if (! $client->isApprovedMcpPilot() && ! $client->isInternal()) {
+        // Default is strict distinct approver; allow only explicit internal-staff pilot single-user exception.
+        if (! $user->isInternalStaff() || (! $client->isApprovedMcpPilot() && ! $client->isInternal())) {
             return false;
         }
 

@@ -29,9 +29,17 @@ interface CommerceCatalogReaderInterface
     public function getProductDetails(Client $client, string $sku, ?string $storeCode = null): array;
 
     /**
+     * Bounded bulk product details lookup (max 20 unique SKUs) with per-SKU rule compliance.
+     *
+     * @param  list<string>  $skus
      * @return array<string, mixed>
      */
-    public function getConfigurableProductChildren(Client $client, string $sku, ?string $storeCode = null, int $limit = 50, int $offset = 0): array;
+    public function getProductsDetailsBatch(Client $client, array $skus, ?string $storeCode = null): array;
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getConfigurableProductChildren(Client $client, string $sku, ?string $storeCode = null, int $limit = 50, int $offset = 0, ?bool $includeOptionLabels = null): array;
 
     /**
      * @param  array<string, mixed>  $filters

@@ -20,7 +20,7 @@ class AgencyNeedsFollowUpWidget extends BaseWidget
     public static function canView(): bool
     {
         $user = Auth::user();
-        if ($user?->isClientOnly()) {
+        if (! $user || ! $user->isInternalStaff()) {
             return false;
         }
 

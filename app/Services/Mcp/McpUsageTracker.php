@@ -118,9 +118,12 @@ class McpUsageTracker
         int $cacheHits = 0,
         int $cacheMisses = 0,
     ): void {
+        $isRateLimited = ($httpStatus === 429 || $errorCode === 'rate_limited');
+        $isGatewayRejected = $isRateLimited || in_array($httpStatus, [401, 403], true);
+
         $this->recordAuditEvent(
             eventType: $toolName !== null ? 'mcp_tool_call' : 'mcp_rpc_call',
-            status: $succeeded ? 'success' : 'error',
+            status: $isRateLimited ? 'rate_limited' : ($succeeded ? 'success' : 'error'),
             httpStatus: $httpStatus,
             client: $client,
             user: $user,
@@ -147,7 +150,13 @@ class McpUsageTracker
         $effectiveToolName = $toolName ?: ($jsonrpcMethod ? "rpc:{$jsonrpcMethod}" : 'rpc:unknown');
         $trafficCategory = self::classifyTrafficCategory($effectiveToolName, $jsonrpcMethod);
         $hasExtendedColumns = Schema::hasColumn('mcp_usage_daily_rollups', 'traffic_category');
+        $hasThrottledColumn = Schema::hasColumn('mcp_usage_daily_rollups', 'throttled_count');
         $today = now()->toDateString();
+
+        $invocationDelta = $isGatewayRejected ? 0 : 1;
+        $successDelta = (! $isGatewayRejected && $succeeded) ? 1 : 0;
+        $errorDelta = (! $isGatewayRejected && ! $succeeded) ? 1 : 0;
+        $throttledDelta = $isRateLimited ? 1 : 0;
 
         DB::transaction(function () use (
             $today,
@@ -156,7 +165,11 @@ class McpUsageTracker
             $effectiveToolName,
             $trafficCategory,
             $hasExtendedColumns,
-            $succeeded,
+            $hasThrottledColumn,
+            $invocationDelta,
+            $successDelta,
+            $errorDelta,
+            $throttledDelta,
             $durationMs,
             $requestBytes,
             $responseBytes,
@@ -178,14 +191,18 @@ class McpUsageTracker
                     'client_id' => $client->id,
                     'user_id' => $user->id,
                     'tool_name' => $effectiveToolName,
-                    'invocation_count' => 1,
-                    'success_count' => $succeeded ? 1 : 0,
-                    'error_count' => $succeeded ? 0 : 1,
+                    'invocation_count' => $invocationDelta,
+                    'success_count' => $successDelta,
+                    'error_count' => $errorDelta,
                     'total_duration_ms' => max(0, $durationMs),
                     'total_request_bytes' => max(0, $requestBytes),
                     'total_response_bytes' => max(0, $responseBytes),
                     'last_invoked_at' => now(),
                 ];
+
+                if ($hasThrottledColumn) {
+                    $payload['throttled_count'] = $throttledDelta;
+                }
 
                 if ($hasExtendedColumns) {
                     $payload['traffic_category'] = $trafficCategory;
@@ -200,13 +217,17 @@ class McpUsageTracker
             }
 
             $increments = [
-                'invocation_count' => 1,
-                'success_count' => $succeeded ? 1 : 0,
-                'error_count' => $succeeded ? 0 : 1,
+                'invocation_count' => $invocationDelta,
+                'success_count' => $successDelta,
+                'error_count' => $errorDelta,
                 'total_duration_ms' => max(0, $durationMs),
                 'total_request_bytes' => max(0, $requestBytes),
                 'total_response_bytes' => max(0, $responseBytes),
             ];
+
+            if ($hasThrottledColumn) {
+                $increments['throttled_count'] = $throttledDelta;
+            }
 
             $extra = [
                 'last_invoked_at' => now(),
@@ -236,6 +257,7 @@ class McpUsageTracker
 
         $hasAuditExtended = Schema::hasColumn('mcp_audit_logs', 'traffic_category');
         $hasRollupExtended = Schema::hasColumn('mcp_usage_daily_rollups', 'traffic_category');
+        $hasThrottledCol = Schema::hasColumn('mcp_usage_daily_rollups', 'throttled_count');
 
         $columns = [
             'client_id',
@@ -243,6 +265,8 @@ class McpUsageTracker
             'tool_name',
             'jsonrpc_method',
             'status',
+            'http_status',
+            'error_code',
             'duration_ms',
             'request_bytes',
             'response_bytes',
@@ -272,7 +296,10 @@ class McpUsageTracker
             $effectiveToolName = $log->tool_name ?: ($log->jsonrpc_method ? "rpc:{$log->jsonrpc_method}" : 'rpc:unknown');
             $trafficCategory = self::classifyTrafficCategory($effectiveToolName, $log->jsonrpc_method);
             $key = "{$usageDate}|{$log->client_id}|{$log->user_id}|{$effectiveToolName}";
-            $succeeded = $log->status === 'success';
+            $httpCode = (int) ($log->http_status ?? 200);
+            $isRateLimited = $log->status === 'rate_limited' || $httpCode === 429 || $log->error_code === 'rate_limited';
+            $isGatewayRejected = $isRateLimited || in_array($httpCode, [401, 403], true);
+            $succeeded = ! $isGatewayRejected && $log->status === 'success';
             $invokedAt = $log->created_at ?? now();
 
             if (! isset($buckets[$key])) {
@@ -290,6 +317,10 @@ class McpUsageTracker
                     'last_invoked_at' => $invokedAt,
                 ];
 
+                if ($hasThrottledCol) {
+                    $buckets[$key]['throttled_count'] = 0;
+                }
+
                 if ($hasRollupExtended) {
                     $buckets[$key]['traffic_category'] = $trafficCategory;
                     $buckets[$key]['outbound_api_calls'] = 0;
@@ -298,9 +329,14 @@ class McpUsageTracker
                 }
             }
 
-            $buckets[$key]['invocation_count'] += 1;
-            $buckets[$key]['success_count'] += $succeeded ? 1 : 0;
-            $buckets[$key]['error_count'] += $succeeded ? 0 : 1;
+            if (! $isGatewayRejected) {
+                $buckets[$key]['invocation_count'] += 1;
+                $buckets[$key]['success_count'] += $succeeded ? 1 : 0;
+                $buckets[$key]['error_count'] += $succeeded ? 0 : 1;
+            } elseif ($hasThrottledCol && $isRateLimited) {
+                $buckets[$key]['throttled_count'] += 1;
+            }
+
             $buckets[$key]['total_duration_ms'] += max(0, (int) ($log->duration_ms ?? 0));
             $buckets[$key]['total_request_bytes'] += max(0, (int) ($log->request_bytes ?? 0));
             $buckets[$key]['total_response_bytes'] += max(0, (int) ($log->response_bytes ?? 0));
@@ -356,17 +392,21 @@ class McpUsageTracker
             return [
                 'window_days' => $days,
                 'total_invocations' => 0,
+                'billable_invocations' => 0,
                 'total_successes' => 0,
                 'total_errors' => 0,
+                'total_throttled' => 0,
                 'total_duration_ms' => 0,
                 'total_request_bytes' => 0,
                 'total_response_bytes' => 0,
                 'consumable_tools' => [
                     'invocations' => 0,
+                    'billable_invocations' => 0,
                     'commerce_invocations' => 0,
                     'diagnostic_invocations' => 0,
                     'successes' => 0,
                     'errors' => 0,
+                    'throttled' => 0,
                     'duration_ms' => 0,
                     'request_bytes' => 0,
                     'response_bytes' => 0,
@@ -378,6 +418,7 @@ class McpUsageTracker
                     'invocations' => 0,
                     'successes' => 0,
                     'errors' => 0,
+                    'throttled' => 0,
                     'duration_ms' => 0,
                     'request_bytes' => 0,
                     'response_bytes' => 0,
@@ -436,6 +477,7 @@ class McpUsageTracker
                 'invocations' => (int) $group->sum('invocation_count'),
                 'successes' => (int) $group->sum('success_count'),
                 'errors' => (int) $group->sum('error_count'),
+                'throttled' => (int) $group->sum('throttled_count'),
                 'duration_ms' => (int) $group->sum('total_duration_ms'),
                 'request_bytes' => (int) $group->sum('total_request_bytes'),
                 'response_bytes' => (int) $group->sum('total_response_bytes'),
@@ -451,6 +493,7 @@ class McpUsageTracker
                 'invocations' => (int) $group->sum('invocation_count'),
                 'successes' => (int) $group->sum('success_count'),
                 'errors' => (int) $group->sum('error_count'),
+                'throttled' => (int) $group->sum('throttled_count'),
                 'duration_ms' => (int) $group->sum('total_duration_ms'),
             ];
         })->sortByDesc('invocations')->values()->all();
@@ -464,6 +507,7 @@ class McpUsageTracker
                 'invocations' => (int) $group->sum('invocation_count'),
                 'successes' => (int) $group->sum('success_count'),
                 'errors' => (int) $group->sum('error_count'),
+                'throttled' => (int) $group->sum('throttled_count'),
                 'outbound_api_calls' => (int) $group->sum('outbound_api_calls'),
             ];
         })->sortByDesc('invocations')->values()->all();
@@ -476,6 +520,9 @@ class McpUsageTracker
         $totalInvocations = (int) $consumable->sum('invocation_count');
         $totalSuccesses = (int) $consumable->sum('success_count');
         $totalErrors = (int) $consumable->sum('error_count');
+        $consumableThrottled = (int) $consumable->sum('throttled_count');
+        $protocolThrottled = (int) $protocol->sum('throttled_count');
+        $totalThrottled = $consumableThrottled + $protocolThrottled;
         $totalDurationMs = (int) $consumable->sum('total_duration_ms');
         $totalRequestBytes = (int) $consumable->sum('total_request_bytes');
         $totalResponseBytes = (int) $consumable->sum('total_response_bytes');
@@ -483,17 +530,21 @@ class McpUsageTracker
         return [
             'window_days' => $days,
             'total_invocations' => $totalInvocations,
+            'billable_invocations' => $totalSuccesses,
             'total_successes' => $totalSuccesses,
             'total_errors' => $totalErrors,
+            'total_throttled' => $totalThrottled,
             'total_duration_ms' => $totalDurationMs,
             'total_request_bytes' => $totalRequestBytes,
             'total_response_bytes' => $totalResponseBytes,
             'consumable_tools' => [
                 'invocations' => $totalInvocations,
+                'billable_invocations' => $totalSuccesses,
                 'commerce_invocations' => $commerceInvocations,
                 'diagnostic_invocations' => $diagnosticInvocations,
                 'successes' => $totalSuccesses,
                 'errors' => $totalErrors,
+                'throttled' => $consumableThrottled,
                 'duration_ms' => $totalDurationMs,
                 'request_bytes' => $totalRequestBytes,
                 'response_bytes' => $totalResponseBytes,
@@ -505,6 +556,7 @@ class McpUsageTracker
                 'invocations' => (int) $protocol->sum('invocation_count'),
                 'successes' => (int) $protocol->sum('success_count'),
                 'errors' => (int) $protocol->sum('error_count'),
+                'throttled' => $protocolThrottled,
                 'duration_ms' => (int) $protocol->sum('total_duration_ms'),
                 'request_bytes' => (int) $protocol->sum('total_request_bytes'),
                 'response_bytes' => (int) $protocol->sum('total_response_bytes'),

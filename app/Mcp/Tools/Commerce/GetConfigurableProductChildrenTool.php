@@ -28,9 +28,10 @@ class GetConfigurableProductChildrenTool extends AbstractCommerceReadTool
     {
         return [
             'sku' => $schema->string()->description('Parent configurable product SKU.')->required(),
-            'store_code' => $schema->string()->description('Optional authorized store view code.'),
+            'store_code' => $schema->string()->description('Optional authorized storefront view code (do not pass "all" when policy restricts store views).'),
             'limit' => $schema->integer()->description('Maximum child variations to return (up to 100).')->min(1)->max(100),
             'offset' => $schema->integer()->description('0-based offset for paginated child slicing.')->min(0),
+            'include_option_labels' => $schema->boolean()->description('Optional flag to resolve human-readable option labels onto variation options and children (enabled automatically when customer inconsistency rules request it).'),
         ];
     }
 
@@ -41,6 +42,7 @@ class GetConfigurableProductChildrenTool extends AbstractCommerceReadTool
             'store_code' => ['nullable', 'string', 'max:64', 'regex:/^[a-zA-Z0-9_]+$/'],
             'limit' => ['nullable', 'integer', 'min:1', 'max:100'],
             'offset' => ['nullable', 'integer', 'min:0'],
+            'include_option_labels' => ['nullable', 'boolean'],
         ]);
 
         return $this->runReadTool(function (Client $client) use ($resolver, $validated): array {
@@ -50,6 +52,7 @@ class GetConfigurableProductChildrenTool extends AbstractCommerceReadTool
                 $validated['store_code'] ?? null,
                 (int) ($validated['limit'] ?? 50),
                 (int) ($validated['offset'] ?? 0),
+                array_key_exists('include_option_labels', $validated) ? (bool) $validated['include_option_labels'] : null,
             );
         });
     }
