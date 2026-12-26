@@ -442,53 +442,56 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         $authService = app(\App\Services\Mcp\McpAuthorizationService::class);
 
         $resolvedContext = $contextService->resolveForClient($client);
-        $targetUserIds = [2, 4, 907, 6];
+        $targetUserIds = [2, 4, 5, 907, 6];
         $roleMatrix = [];
 
-        $server = new \App\Mcp\Servers\ForgeDiagnosticServer();
-        $toolClasses = (new \ReflectionProperty($server, 'tools'))->getValue($server);
+        /** @var list<class-string<\Laravel\Mcp\Server\Tool>> $toolClasses */
+        $toolClasses = array_values((array) ((new \ReflectionClass(\App\Mcp\Servers\ForgeDiagnosticServer::class))
+            ->getDefaultProperties()['tools'] ?? []));
         $prevClientAttr = request()->attributes->get('mcp_client');
         $prevUserAttr = request()->attributes->get('mcp_user');
 
-        foreach ($targetUserIds as $uid) {
-            $u = User::query()->find($uid);
-            if (! $u instanceof User) {
-                $roleMatrix[(string) $uid] = ['found' => false];
+        ClientScopeContext::forClient($client, function () use ($client, $targetUserIds, $toolClasses, $authService, &$roleMatrix): void {
+            foreach ($targetUserIds as $uid) {
+                $u = User::query()->find($uid);
+                if (! $u instanceof User) {
+                    $roleMatrix[(string) $uid] = ['found' => false];
 
-                continue;
-            }
+                    continue;
+                }
 
-            request()->attributes->set('mcp_client', $client);
-            request()->attributes->set('mcp_user', $u);
+                request()->attributes->set('mcp_client', $client);
+                request()->attributes->set('mcp_user', $u);
 
-            $registeredTools = [];
-            if ($authService->isUserAuthorizedForClient($u, $client)) {
-                foreach ($toolClasses as $toolClass) {
-                    $tool = app($toolClass);
-                    if (method_exists($tool, 'shouldRegister') ? $tool->shouldRegister() : true) {
-                        $registeredTools[] = $tool->name();
+                $registeredTools = [];
+                if ($authService->isUserAuthorizedForClient($u, $client)) {
+                    foreach ($toolClasses as $toolClass) {
+                        $tool = app($toolClass);
+                        if (method_exists($tool, 'shouldRegister') ? $tool->shouldRegister() : true) {
+                            $registeredTools[] = $tool->name();
+                        }
                     }
                 }
-            }
 
-            $roleMatrix[(string) $uid] = [
-                'found' => true,
-                'name' => $u->name,
-                'is_internal_staff' => $u->isInternalStaff(),
-                'is_client_only' => $u->isClientOnly(),
-                'client_access' => $authService->isUserAuthorizedForClient($u, $client),
-                'permissions' => [
-                    'mcp.catalog_read' => $authService->userHasMcpPermission($u, $client, 'mcp.catalog_read'),
-                    'mcp.content_propose' => $authService->userHasMcpPermission($u, $client, 'mcp.content_propose'),
-                    'mcp.content_review' => $authService->userHasMcpPermission($u, $client, 'mcp.content_review'),
-                    'mcp.content_approve' => $authService->userHasMcpPermission($u, $client, 'mcp.content_approve'),
-                    'mcp.content_publish' => $authService->userHasMcpPermission($u, $client, 'mcp.content_publish'),
-                    'mcp.config_publish' => $authService->userHasMcpPermission($u, $client, 'mcp.config_publish'),
-                ],
-                'registered_tool_count' => count($registeredTools),
-                'registered_tools' => $registeredTools,
-            ];
-        }
+                $roleMatrix[(string) $uid] = [
+                    'found' => true,
+                    'name' => $u->name,
+                    'is_internal_staff' => $u->isInternalStaff(),
+                    'is_client_only' => $u->isClientOnly(),
+                    'client_access' => $authService->isUserAuthorizedForClient($u, $client),
+                    'permissions' => [
+                        'mcp.catalog_read' => $authService->userHasMcpPermission($u, $client, 'mcp.catalog_read'),
+                        'mcp.content_propose' => $authService->userHasMcpPermission($u, $client, 'mcp.content_propose'),
+                        'mcp.content_review' => $authService->userHasMcpPermission($u, $client, 'mcp.content_review'),
+                        'mcp.content_approve' => $authService->userHasMcpPermission($u, $client, 'mcp.content_approve'),
+                        'mcp.content_publish' => $authService->userHasMcpPermission($u, $client, 'mcp.content_publish'),
+                        'mcp.config_publish' => $authService->userHasMcpPermission($u, $client, 'mcp.config_publish'),
+                    ],
+                    'registered_tool_count' => count($registeredTools),
+                    'registered_tools' => $registeredTools,
+                ];
+            }
+        });
 
         request()->attributes->set('mcp_client', $prevClientAttr);
         request()->attributes->set('mcp_user', $prevUserAttr);

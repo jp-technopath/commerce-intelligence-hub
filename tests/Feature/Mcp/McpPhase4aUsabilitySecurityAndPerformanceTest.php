@@ -856,6 +856,188 @@ class McpPhase4aUsabilitySecurityAndPerformanceTest extends TestCase
         }
     }
 
+    public function test_phase4a_acceptance_command_succeeds_with_reflection_tool_discovery_and_role_matrix(): void
+    {
+        $jp = User::forceCreate([
+            'id' => 2,
+            'name' => 'JP Operator',
+            'email' => 'jp@technopath.co',
+            'password' => bcrypt('secret'),
+            'is_admin' => true,
+        ]);
+        $noor = User::forceCreate([
+            'id' => 4,
+            'name' => 'Noor ReadOnly',
+            'email' => 'noor@technopath.co',
+            'password' => bcrypt('secret'),
+            'is_admin' => false,
+        ]);
+        $nick = User::forceCreate([
+            'id' => 5,
+            'name' => 'Nick Staff',
+            'email' => 'nick@technopath.co',
+            'password' => bcrypt('secret'),
+            'is_admin' => false,
+        ]);
+        $kelly = User::forceCreate([
+            'id' => 907,
+            'name' => 'Kelly Customer',
+            'email' => 'kelly@example.com',
+            'password' => bcrypt('secret'),
+            'is_admin' => false,
+        ]);
+
+        $superRole = Role::where('name', Role::ROLE_SUPER_ADMIN)->firstOrFail();
+        $proposerRole = Role::where('name', Role::ROLE_MCP_CONTENT_PROPOSER)->firstOrFail();
+        $approverRole = Role::where('name', Role::ROLE_MCP_CONTENT_APPROVER)->firstOrFail();
+
+        UserRoleAssignment::create(['user_id' => $jp->id, 'role_id' => $superRole->id, 'client_id' => null, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $jp->id, 'role_id' => $proposerRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $jp->id, 'role_id' => $approverRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $noor->id, 'role_id' => $superRole->id, 'client_id' => null, 'is_active' => true]);
+
+        $cfg = (new TranspartsPilotConfigurationBuilder())->buildV7Payload($this->transpart);
+        $cfg['policy']['allowed_tools'] = array_values(array_unique(array_merge(
+            (array) ($cfg['policy']['allowed_tools'] ?? []),
+            ['propose_product_content_update', 'get_content_proposals'],
+        )));
+        ClientMcpConfiguration::create([
+            'client_id' => $this->transpart->id,
+            'version' => 7,
+            'status' => ClientMcpConfiguration::STATUS_ACTIVE,
+            'knowledge_json' => $cfg['knowledge'],
+            'rules_json' => $cfg['rules'],
+            'policy_json' => $cfg['policy'],
+            'created_by' => $jp->id,
+            'activated_by' => $jp->id,
+            'activated_at' => now(),
+        ]);
+
+        $this->transpartIntegration->update([
+            'credentials_json' => [
+                'base_url' => 'https://transparts.example.test',
+                'access_token' => 'SYNC-SECRET-TOKEN',
+                'mcp_access_token' => 'READ-SECRET-TOKEN',
+                'mcp_auth_mode' => 'bearer',
+            ],
+        ]);
+
+        $bk107 = $this->makeMagentoProduct(101, 'BK107WS', 'T5 BK107WS Kit', 129.99, '<p>Helpful to idenitfy T5 bearing kit.</p>');
+        $bk149 = $this->makeMagentoProduct(102, 'BK149WS', 'T5 BK149WS World Class Kit', 159.99, '<p>Casting 13-52 World Class kit.</p>');
+        $r26 = $this->makeMagentoProduct(103, 'R26008CS1', 'R26008CS1 Kit', 339.80, '<p>Rebuild kit.</p>');
+        $r26['type_id'] = 'configurable';
+        $hp = $this->makeMagentoProduct(104, '025903HP_DLX', '025903HP_DLX Kit', 299.00, '<p>TorqueFlite kit.</p>');
+        $hp['type_id'] = 'configurable';
+        $r36 = $this->makeMagentoProduct(105, 'R36008EF(4WD)', 'Raybestos R36008EF(4WD) Kit', 210.00, '<p>Includes Alto friction plates.</p>');
+
+        $filler = [];
+        for ($i = 1; $i <= 15; $i++) {
+            $filler[] = $this->makeMagentoProduct(200 + $i, "SKU-FILL-{$i}", "Filler Kit SKU-FILL-{$i}", 50.0 + $i, '<p>Kit.</p>');
+        }
+        $allProducts = array_merge([$bk107, $bk149, $r26, $hp, $r36], $filler);
+
+        $hpChildren = [
+            $this->makeMagentoProduct(301, '025903HP_DLX-70-72', '025903HP_DLX 1970-1972', 299.00, '<p>Fits 1970-1972 applications.</p>', [
+                ['attribute_code' => 'years', 'value' => '145'],
+            ]),
+            $this->makeMagentoProduct(302, '025903HP_DLX-73-76', '025903HP_DLX 1973-1981', 319.00, '<p>Fits 1973-1981 applications.</p>', [
+                ['attribute_code' => 'years', 'value' => '146'],
+            ]),
+            $this->makeMagentoProduct(303, '025903HP_DLX-74-86', '025903HP_DLX 1974-1981', 329.00, '<p>Fits 1974-1981 applications.</p>', [
+                ['attribute_code' => 'years', 'value' => '147'],
+            ]),
+        ];
+
+        $categoryChildren = [];
+        for ($c = 10; $c <= 220; $c++) {
+            $categoryChildren[] = [
+                'id' => $c,
+                'parent_id' => 2,
+                'name' => "Category {$c}",
+                'is_active' => true,
+                'position' => $c,
+                'level' => 2,
+                'product_count' => 1,
+                'children_data' => [],
+            ];
+        }
+
+        Http::fake([
+            'https://transparts.example.test/rest/transparts/V1/products/BK107WS*' => Http::response($bk107, 200),
+            'https://transparts.example.test/rest/transparts/V1/products/attributes*' => Http::response([
+                'items' => [[
+                    'attribute_id' => 180,
+                    'attribute_code' => 'years',
+                    'options' => [
+                        ['value' => '145', 'label' => '1970-72'],
+                        ['value' => '146', 'label' => '1973-76'],
+                        ['value' => '147', 'label' => '1974-86'],
+                    ],
+                ]],
+            ], 200),
+            'https://transparts.example.test/rest/transparts/V1/products*' => Http::response([
+                'items' => $allProducts,
+                'total_count' => count($allProducts),
+            ], 200),
+            'https://transparts.example.test/rest/transparts/V1/categories*' => Http::response([
+                'id' => 2,
+                'parent_id' => 1,
+                'name' => 'Default Category',
+                'is_active' => true,
+                'position' => 1,
+                'level' => 1,
+                'product_count' => 0,
+                'children_data' => $categoryChildren,
+            ], 200),
+            'https://transparts.example.test/rest/transparts/V1/configurable-products/R26008CS1/children*' => Http::response([
+                $this->makeMagentoProduct(401, 'R26008CS1-A', 'R26008CS1 A', 1085.88, '<p>Complete kit.</p>'),
+                $this->makeMagentoProduct(402, 'R26008CS1-B', 'R26008CS1 B', 339.80, '<p>Standard kit.</p>'),
+            ], 200),
+            'https://transparts.example.test/rest/transparts/V1/configurable-products/R26008CS1/options/all*' => Http::response([], 200),
+            'https://transparts.example.test/rest/transparts/V1/configurable-products/025903HP_DLX/children*' => Http::response($hpChildren, 200),
+            'https://transparts.example.test/rest/transparts/V1/configurable-products/025903HP_DLX/options/all*' => Http::response([
+                [
+                    'id' => 1,
+                    'attribute_id' => '180',
+                    'label' => 'Years',
+                    'position' => 0,
+                    'values' => [
+                        ['value_index' => 145],
+                        ['value_index' => 146],
+                        ['value_index' => 147],
+                    ],
+                ],
+            ], 200),
+        ]);
+
+        $exitCode = Artisan::call('mcp:pilot-proposal', [
+            'client' => $this->transpart->slug,
+            '--phase4a-acceptance' => true,
+            '--store' => 'transparts',
+            '--json' => true,
+        ]);
+
+        $this->assertSame(0, $exitCode);
+        $report = json_decode(Artisan::output(), true);
+        $this->assertIsArray($report);
+        $this->assertSame('success', $report['audit_status']);
+        $this->assertSame(7, $report['active_config']['version']);
+        $this->assertSame(13, $report['role_matrix']['2']['registered_tool_count']);
+        $this->assertSame(11, $report['role_matrix']['4']['registered_tool_count']);
+        $this->assertSame(0, $report['role_matrix']['5']['registered_tool_count']);
+        $this->assertSame(0, $report['role_matrix']['907']['registered_tool_count']);
+        $this->assertSame(20, $report['benchmarks']['batch_20_skus']['cold_found_count']);
+        $this->assertGreaterThan(200, $report['benchmarks']['categories_pagination']['total_nodes']);
+        $yearConflict = collect($report['025903hp_dlx_configurable']['inconsistencies'])
+            ->firstWhere('rule', 'catalog_inconsistency.fitment_year_conflict');
+        $this->assertIsArray($yearConflict);
+        $mismatchedSkus = collect($yearConflict['evidence']['mismatched_children'] ?? [])->pluck('child_sku')->all();
+        $this->assertCount(2, $mismatchedSkus);
+        $this->assertNotContains('025903HP_DLX-70-72', $mismatchedSkus);
+        $this->assertContains('025903HP_DLX-73-76', $mismatchedSkus);
+        $this->assertContains('025903HP_DLX-74-86', $mismatchedSkus);
+    }
+
     private function seedReadOnlyTranspartConfig(): User
     {
         $noor = User::firstOrCreate(
