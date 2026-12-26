@@ -650,15 +650,34 @@ class McpPhase4aUsabilitySecurityAndPerformanceTest extends TestCase
         // 3. Replicate TPF-51 inconsistencies on R36008EF(4WD), R26008CS1, and 025903HP_DLX.
         $r36008 = $validator->evaluateProductCompliance([
             'sku' => 'R36008EF(4WD)',
-            'name' => 'R36008EF(4WD) Raybestos Deluxe Rebuild Kit',
+            'name' => 'R36008EF (4WD) - Ford 4R100 Transmission Raybestos Deluxe Rebuild Kit 1998-Up 4WD F250 F350',
+            'type_id' => 'simple',
+            'status' => 1,
+            'visibility' => 1,
+            'custom_attributes' => [
+                'short_description' => '<b>Year = 1998-2003</b><br>Ford 4R100 4WD Transmission Raybestos Deluxe Rebuild Kit 1998-UP',
+                'description' => '<div data-content-type="html">Ford 4R100 4WD Transmission Raybestos Deluxe Rebuild Kit 1998-UP Has all your Alto Friction Plates, Steel Plates.</div>',
+            ],
+        ], $v7->rules_json, 'transparts');
+        $brandConflict = collect($r36008['catalog_inconsistencies'])->firstWhere('rule', 'catalog_inconsistency.brand_conflict');
+        $this->assertNotNull($brandConflict);
+        $this->assertSame(['Raybestos'], $brandConflict['evidence']['title_brands']);
+        $this->assertSame(['Alto'], $brandConflict['evidence']['conflicting_description_brands']);
+
+        // Multi-brand title disclosing both brands in body produces ZERO false positive.
+        $multiBrandOk = $validator->evaluateProductCompliance([
+            'sku' => 'MULTI-BRAND-OK',
+            'name' => 'MULTI-BRAND-OK Raybestos & Alto Combo Kit',
             'type_id' => 'simple',
             'status' => 1,
             'visibility' => 4,
             'custom_attributes' => [
-                'description' => '<p>Includes Alto Red Eagle friction plates and Kolene steels.</p>',
+                'description' => '<p>Combines Raybestos steels and Alto friction plates.</p>',
+                'meta_title' => 'MULTI-BRAND-OK Raybestos & Alto Kit',
+                'meta_description' => str_repeat('Verified multi-brand kit details. ', 3),
             ],
         ], $v7->rules_json, 'transparts');
-        $this->assertContains('catalog_inconsistency.brand_conflict', collect($r36008['catalog_inconsistencies'])->pluck('rule')->all());
+        $this->assertNull(collect($multiBrandOk['catalog_inconsistencies'])->firstWhere('rule', 'catalog_inconsistency.brand_conflict'));
 
         Http::fake([
             'https://transparts.example.test/rest/transparts/V1/configurable-products/R26008CS1/children' => Http::response([
@@ -928,7 +947,16 @@ class McpPhase4aUsabilitySecurityAndPerformanceTest extends TestCase
         $r26['type_id'] = 'configurable';
         $hp = $this->makeMagentoProduct(104, '025903HP_DLX', '025903HP_DLX Kit', 299.00, '<p>TorqueFlite kit.</p>');
         $hp['type_id'] = 'configurable';
-        $r36 = $this->makeMagentoProduct(105, 'R36008EF(4WD)', 'Raybestos R36008EF(4WD) Kit', 210.00, '<p>Includes Alto friction plates.</p>');
+        $r36 = $this->makeMagentoProduct(
+            105,
+            'R36008EF(4WD)',
+            'R36008EF (4WD) - Ford 4R100 Transmission Raybestos Deluxe Rebuild Kit 1998-Up 4WD F250 F350',
+            459.07,
+            '<b>Year = 1998-2003</b><br>Ford 4R100 4WD Transmission Raybestos Deluxe Rebuild Kit 1998-UP',
+            [
+                ['attribute_code' => 'description', 'value' => '<div data-content-type="html">Ford 4R100 4WD Transmission Raybestos Deluxe Rebuild Kit 1998-UP Has all your Alto Friction Plates, Steel Plates.</div>'],
+            ],
+        );
 
         $filler = [];
         for ($i = 1; $i <= 15; $i++) {
@@ -1036,6 +1064,12 @@ class McpPhase4aUsabilitySecurityAndPerformanceTest extends TestCase
         $this->assertNotContains('025903HP_DLX-70-72', $mismatchedSkus);
         $this->assertContains('025903HP_DLX-73-76', $mismatchedSkus);
         $this->assertContains('025903HP_DLX-74-86', $mismatchedSkus);
+
+        $r36Conflict = collect($report['five_skus_validation']['R36008EF(4WD)']['catalog_inconsistencies'] ?? [])
+            ->firstWhere('rule', 'catalog_inconsistency.brand_conflict');
+        $this->assertIsArray($r36Conflict);
+        $this->assertSame(['Raybestos'], $r36Conflict['evidence']['title_brands']);
+        $this->assertSame(['Alto'], $r36Conflict['evidence']['conflicting_description_brands']);
     }
 
     private function seedReadOnlyTranspartConfig(): User

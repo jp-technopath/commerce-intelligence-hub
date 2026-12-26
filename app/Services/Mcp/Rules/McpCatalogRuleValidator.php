@@ -615,15 +615,17 @@ class McpCatalogRuleValidator
                 $titleBrands = $this->extractCompetingBrands($name, $competingBrands);
                 $bodyText = trim(strip_tags($shortDescription . ' ' . $description));
                 $bodyBrands = $bodyText !== '' ? $this->extractCompetingBrands($bodyText, $competingBrands) : [];
+                $undisclosedBodyBrands = array_values(array_diff($bodyBrands, $titleBrands));
 
-                if ($titleBrands !== [] && $bodyBrands !== [] && array_diff($titleBrands, $bodyBrands) !== [] && array_diff($bodyBrands, $titleBrands) !== []) {
+                if ($titleBrands !== [] && $undisclosedBodyBrands !== []) {
                     $inconsistencies[] = [
                         'rule' => 'catalog_inconsistency.brand_conflict',
                         'field' => 'name,description',
-                        'message' => 'Potential brand mismatch for human review: title references [' . implode(', ', $titleBrands) . '] while description references [' . implode(', ', $bodyBrands) . '].',
+                        'message' => 'Potential brand mismatch for human review: title references [' . implode(', ', $titleBrands) . '] while description references competing brand(s) [' . implode(', ', $undisclosedBodyBrands) . '].',
                         'evidence' => [
                             'title_brands' => $titleBrands,
                             'description_brands' => $bodyBrands,
+                            'conflicting_description_brands' => $undisclosedBodyBrands,
                         ],
                     ];
                 }
