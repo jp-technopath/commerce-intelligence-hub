@@ -8,6 +8,7 @@ use App\Services\Intelligence\MeetingIntelligenceService;
 use Filament\Notifications\Notification;
 use Filament\Widgets\Widget;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Gate;
 
 class ManagerMeetingIntelligenceWidget extends Widget
 {
@@ -19,23 +20,24 @@ class ManagerMeetingIntelligenceWidget extends Widget
 
     public function getMeetingsData(): array
     {
-        /** @var \App\Models\User $user */
+        /** @var \App\Models\User|null $user */
         $user = Auth::user();
-        $clientIds = $user ? $user->getAssignedClientIds() : [];
+        if (! $user || ! $user->can('viewAny', ClientMeeting::class)) {
+            return [
+                'meetings'         => collect(),
+                'unassigned_count' => 0,
+            ];
+        }
 
         /** @var MeetingIntelligenceService $service */
         $service = app(MeetingIntelligenceService::class);
 
         $query = ClientMeeting::with(['client', 'internalOwner', 'prep', 'followUp'])
+            ->visibleTo($user)
             ->whereHas('client', fn ($q) => $q->withJiraProjectKey())
             ->where('meeting_start_at', '>=', now()->subDays(1))
             ->where('meeting_start_at', '<=', now()->addDays(7))
             ->orderBy('meeting_start_at', 'asc');
-
-        $filteredIds = array_diff($clientIds, ['*']);
-        if (! empty($filteredIds)) {
-            $query->whereIn('client_id', $filteredIds);
-        }
 
         $meetings = $query->get()->map(function ($m) use ($service) {
             $m->computed_prep_stage = $service->getMeetingPrepStage($m);
@@ -53,6 +55,9 @@ class ManagerMeetingIntelligenceWidget extends Widget
 
     public function syncMeetingIntelligence(): void
     {
+        $user = Auth::user();
+        abort_unless($user !== null && $user->isInternalStaff() && ($user->isSuperAdmin() || $user->hasPermission('meetings.update')), 403);
+
         /** @var MeetingIntelligenceService $service */
         $service = app(MeetingIntelligenceService::class);
         $count = $service->syncMeetingFindings();
@@ -66,15 +71,15 @@ class ManagerMeetingIntelligenceWidget extends Widget
 
     public function assignOwner(int $meetingId, int $userId): void
     {
-        $meeting = ClientMeeting::find($meetingId);
-        if ($meeting) {
-            $meeting->update(['internal_owner_id' => $userId]);
+        $meeting = ClientMeeting::findOrFail($meetingId);
+        Gate::authorize('update', $meeting);
 
-            Notification::make()
-                ->title('Owner Assigned')
-                ->body("Assigned meeting to internal owner.")
-                ->success()
-                ->send();
-        }
+        $meeting->update(['internal_owner_id' => $userId]);
+
+        Notification::make()
+            ->title('Owner Assigned')
+            ->body("Assigned meeting to internal owner.")
+            ->success()
+            ->send();
     }
 }

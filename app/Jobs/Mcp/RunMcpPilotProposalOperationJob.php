@@ -446,8 +446,10 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         $roleMatrix = [];
 
         /** @var list<class-string<\Laravel\Mcp\Server\Tool>> $toolClasses */
-        $toolClasses = array_values((array) ((new \ReflectionClass(\App\Mcp\Servers\ForgeDiagnosticServer::class))
-            ->getDefaultProperties()['tools'] ?? []));
+        $serverRef = new \ReflectionClass(\App\Mcp\Servers\ForgeDiagnosticServer::class);
+        $versionAttrs = $serverRef->getAttributes(\Laravel\Mcp\Server\Attributes\Version::class);
+        $serverVersion = $versionAttrs !== [] ? ($versionAttrs[0]->getArguments()[0] ?? null) : null;
+        $toolClasses = array_values((array) ($serverRef->getDefaultProperties()['tools'] ?? []));
         $prevClientAttr = request()->attributes->get('mcp_client');
         $prevUserAttr = request()->attributes->get('mcp_user');
 
@@ -496,7 +498,7 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
         request()->attributes->set('mcp_client', $prevClientAttr);
         request()->attributes->set('mcp_user', $prevUserAttr);
 
-        return ClientScopeContext::forClient($client, function () use ($client, $reader, $resolvedContext, $roleMatrix): array {
+        return ClientScopeContext::forClient($client, function () use ($client, $reader, $resolvedContext, $roleMatrix, $serverVersion): array {
             $cacheVerKey = "mcp_cat_ver:c{$client->id}";
             $currentVer = (int) \Illuminate\Support\Facades\Cache::get($cacheVerKey, 1);
             \Illuminate\Support\Facades\Cache::put($cacheVerKey, $currentVer + 1, now()->addHours(12));
@@ -558,6 +560,9 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
             $fiveSkusReport = [];
             foreach ($targetFive as $sku) {
                 $entry = $batchBySku[$sku] ?? $reader->getProductDetails($client, $sku, $this->storeCode);
+                if (($entry['product']['type_id'] ?? '') === 'configurable') {
+                    $entry = $reader->getProductDetails($client, $sku, $this->storeCode, true);
+                }
                 $p = (array) ($entry['product'] ?? []);
                 $rc = (array) ($entry['rule_compliance'] ?? []);
                 $fiveSkusReport[$sku] = [
@@ -567,6 +572,7 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
                     'price' => $p['price'] ?? null,
                     'status' => $p['status'] ?? null,
                     'visibility' => $p['visibility'] ?? null,
+                    'variation_analysis_complete' => $entry['variation_analysis_complete'] ?? null,
                     'compliant' => $rc['compliant'] ?? null,
                     'pagebuilder_detected' => $rc['pagebuilder_detected'] ?? false,
                     'mandatory_failures' => $rc['mandatory_failures'] ?? [],
@@ -578,9 +584,143 @@ class RunMcpPilotProposalOperationJob implements ShouldQueue
             $r26Children = $reader->getConfigurableProductChildren($client, 'R26008CS1', $this->storeCode, includeOptionLabels: true);
             $hpChildren = $reader->getConfigurableProductChildren($client, '025903HP_DLX', $this->storeCode, includeOptionLabels: true);
 
+            // 5. Read-only structured MCP protocol verification via ForgeDiagnosticServer + HttpTransport
+            $mcpProtocol = [];
+            $jpActor = User::query()->find(2);
+            if ($jpActor instanceof User) {
+                $dispatchJsonRpc = static function (array $payload) use ($client, $jpActor): array {
+                    $json = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '{}';
+                    $req = \Illuminate\Http\Request::create('/mcp/' . $client->slug, 'POST', [], [], [], [
+                        'CONTENT_TYPE' => 'application/json',
+                        'HTTP_ACCEPT' => 'application/json',
+                    ], $json);
+                    $req->attributes->set('mcp_client', $client);
+                    $req->attributes->set('mcp_user', $jpActor);
+                    app()->instance('request', $req);
+
+                    $transport = new \Laravel\Mcp\Server\Transport\HttpTransport($req);
+                    $server = new \App\Mcp\Servers\ForgeDiagnosticServer($transport);
+                    $server->start();
+                    $httpResp = $transport->run();
+
+                    return json_decode((string) $httpResp->getContent(), true) ?: [];
+                };
+
+                try {
+                    $initResp = $dispatchJsonRpc([
+                        'jsonrpc' => '2.0',
+                        'id' => 1,
+                        'method' => 'initialize',
+                        'params' => [
+                            'protocolVersion' => '2025-11-25',
+                            'capabilities' => new \stdClass(),
+                            'clientInfo' => ['name' => 'cloud-worker-acceptance', 'version' => '1.0'],
+                        ],
+                    ]);
+                    $listResp = $dispatchJsonRpc(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list', 'params' => new \stdClass()]);
+                    $toolsByName = [];
+                    foreach ((array) ($listResp['result']['tools'] ?? []) as $t) {
+                        if (is_array($t) && ! empty($t['name'])) {
+                            $toolsByName[(string) $t['name']] = $t;
+                        }
+                    }
+
+                    $dlxDetailsMcp = $dispatchJsonRpc([
+                        'jsonrpc' => '2.0',
+                        'id' => 3,
+                        'method' => 'tools/call',
+                        'params' => ['name' => 'get_product_details', 'arguments' => ['sku' => '025903HP_DLX', 'store_code' => $this->storeCode, 'include_variations' => true]],
+                    ]);
+                    $dlxChildrenMcp = $dispatchJsonRpc([
+                        'jsonrpc' => '2.0',
+                        'id' => 4,
+                        'method' => 'tools/call',
+                        'params' => ['name' => 'get_configurable_product_children', 'arguments' => ['sku' => '025903HP_DLX', 'store_code' => $this->storeCode]],
+                    ]);
+                    $r26DetailsMcp = $dispatchJsonRpc([
+                        'jsonrpc' => '2.0',
+                        'id' => 5,
+                        'method' => 'tools/call',
+                        'params' => ['name' => 'get_product_details', 'arguments' => ['sku' => 'R26008CS1', 'store_code' => $this->storeCode, 'include_variations' => true]],
+                    ]);
+                    $r26ChildrenMcp = $dispatchJsonRpc([
+                        'jsonrpc' => '2.0',
+                        'id' => 6,
+                        'method' => 'tools/call',
+                        'params' => ['name' => 'get_configurable_product_children', 'arguments' => ['sku' => 'R26008CS1', 'store_code' => $this->storeCode]],
+                    ]);
+                    $bkDryRunMcp = $dispatchJsonRpc([
+                        'jsonrpc' => '2.0',
+                        'id' => 7,
+                        'method' => 'tools/call',
+                        'params' => [
+                            'name' => 'propose_product_content_update',
+                            'arguments' => [
+                                'sku' => 'BK107WS',
+                                'store_code' => $this->storeCode,
+                                'text_replacements' => [[
+                                    'field' => 'short_description',
+                                    'find' => 'idenitfy',
+                                    'replace' => 'identify',
+                                    'occurrence' => 'single',
+                                ]],
+                                'dry_run' => true,
+                                'rationale' => 'Cloud worker dry-run byte-preservation verification (read-only).',
+                            ],
+                        ],
+                    ]);
+
+                    $extractFitment = static function (array $rpcResp): array {
+                        $incs = (array) ($rpcResp['result']['structuredContent']['rule_compliance']['catalog_inconsistencies'] ?? []);
+                        $fitment = collect($incs)->firstWhere('rule', 'catalog_inconsistency.fitment_year_conflict');
+
+                        return [
+                            'rules' => array_values(array_map(static fn (array $i): string => (string) ($i['rule'] ?? ''), $incs)),
+                            'fitment_children' => array_values(array_map(
+                                static fn (array $m): array => [
+                                    'child_sku' => $m['child_sku'] ?? null,
+                                    'option_labels' => $m['option_labels'] ?? null,
+                                    'conflicting_fields' => $m['conflicting_fields'] ?? null,
+                                ],
+                                (array) ($fitment['evidence']['mismatched_children'] ?? []),
+                            )),
+                        ];
+                    };
+
+                    $bkStruct = (array) ($bkDryRunMcp['result']['structuredContent'] ?? []);
+                    $mcpProtocol = [
+                        'server_info' => $initResp['result']['serverInfo'] ?? null,
+                        'capabilities' => $initResp['result']['capabilities'] ?? null,
+                        'tools_count' => count($toolsByName),
+                        'next_cursor' => $listResp['result']['nextCursor'] ?? null,
+                        'get_product_details_schema_props' => array_keys((array) ($toolsByName['get_product_details']['inputSchema']['properties'] ?? [])),
+                        'get_product_details_required' => $toolsByName['get_product_details']['inputSchema']['required'] ?? [],
+                        'propose_schema_props' => array_keys((array) ($toolsByName['propose_product_content_update']['inputSchema']['properties'] ?? [])),
+                        'propose_schema_required' => $toolsByName['propose_product_content_update']['inputSchema']['required'] ?? [],
+                        'dlx_get_product_details' => $extractFitment($dlxDetailsMcp),
+                        'dlx_get_configurable_children' => $extractFitment($dlxChildrenMcp),
+                        'r26_get_product_details' => $extractFitment($r26DetailsMcp),
+                        'r26_get_configurable_children' => $extractFitment($r26ChildrenMcp),
+                        'bk107ws_dry_run' => [
+                            'status' => $bkStruct['status'] ?? null,
+                            'update_mode' => $bkStruct['update_mode'] ?? null,
+                            'dry_run' => $bkStruct['dry_run'] ?? null,
+                            'created' => $bkStruct['created'] ?? null,
+                            'outside_bytes_preserved_exact' => $bkStruct['text_diff_summary'][0]['outside_bytes_preserved_exact']
+                                ?? ($bkStruct['validation']['text_diff_summary'][0]['outside_bytes_preserved_exact'] ?? null),
+                            'blocking_errors' => $bkStruct['validation']['blocking_errors'] ?? null,
+                        ],
+                    ];
+                } finally {
+                    app()->forgetInstance('request');
+                }
+            }
+
             return [
                 'operation' => 'phase4a_acceptance',
+                'server_version' => $serverVersion,
                 'store_code' => $this->storeCode,
+                'mcp_protocol_verification' => $mcpProtocol,
                 'active_config' => [
                     'version' => $resolvedContext['configuration_version'],
                     'config_hash' => $resolvedContext['config_hash'],

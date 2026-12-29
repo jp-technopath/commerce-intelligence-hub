@@ -4,6 +4,7 @@
     $rawNotes = old('raw_notes', $followUp?->raw_notes ?? '');
     $transcriptText = old('transcript_text', $followUp?->transcript_text ?? '');
     $isClientUser = auth()->user()?->isClientOnly() ?? false;
+    $canUpdate = auth()->user()?->can('update', $record) ?? false;
 @endphp
 
 <div class="space-y-4" x-data="{
@@ -20,7 +21,7 @@
             id="raw_notes"
             x-model="rawNotes"
             rows="8"
-            @if($isClientUser) readonly @endif
+            @if(! $canUpdate) readonly @endif
             class="fi-textarea block w-full rounded-lg border-gray-300 shadow-sm transition duration-75 focus:border-primary-500 focus:ring-1 focus:ring-inset focus:ring-primary-500 dark:border-gray-600 dark:bg-gray-700 dark:text-white dark:focus:border-primary-500 sm:text-sm"
             placeholder="Enter your meeting notes here..."
         ></textarea>
@@ -34,13 +35,13 @@
             id="transcript_text"
             x-model="transcriptText"
             rows="6"
-            @if($isClientUser) readonly @endif
+            @if(! $canUpdate) readonly @endif
             class="fi-textarea block w-full rounded-lg border-gray-300 shadow-sm transition duration-75 focus:border-primary-500 focus:ring-1 focus:ring-inset focus:ring-primary-500 dark:border-gray-600 dark:bg-gray-700 dark:text-white dark:focus:border-primary-500 sm:text-sm"
             placeholder="Paste meeting transcript here (optional)..."
         ></textarea>
     </div>
 
-    @if(!$isClientUser)
+    @if($canUpdate)
         <div class="flex items-center gap-x-3 flex-wrap">
             {{-- Save Notes Button --}}
             <button

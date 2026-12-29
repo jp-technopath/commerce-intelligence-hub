@@ -6,6 +6,7 @@ use App\Services\MeetingAgent\GmailService;
 use Filament\Actions\Action;
 use Filament\Forms;
 use Filament\Notifications\Notification;
+use Illuminate\Support\Facades\Gate;
 
 class CreateGmailDraftAction extends Action
 {
@@ -43,6 +44,8 @@ class CreateGmailDraftAction extends Action
             ->label(fn () => $this->draftType === 'prep' ? 'Create Prep Email Draft' : 'Create Follow-Up Email Draft')
             ->icon('heroicon-o-envelope')
             ->color('success')
+            ->visible(fn () => $this->getRecord() !== null && (auth()->user()?->can('update', $this->getRecord()) ?? false))
+            ->authorize(fn () => $this->getRecord() !== null && (auth()->user()?->can('update', $this->getRecord()) ?? false))
             ->modalHeading(fn () => $this->draftType === 'prep' ? 'Create Prep Email Draft' : 'Create Follow-Up Email Draft')
             ->modalDescription('Review the email content below. A Gmail draft will be created in your mailbox — it will NOT be sent automatically.')
             ->modalSubmitActionLabel('Create Draft')
@@ -83,6 +86,7 @@ class CreateGmailDraftAction extends Action
                 }
 
                 $record = $this->getRecord();
+                Gate::authorize('update', $record);
 
                 if ($this->draftType === 'prep') {
                     $subject = $record->prep?->effectiveSubject() ?? '';
@@ -124,6 +128,7 @@ class CreateGmailDraftAction extends Action
             })
             ->action(function (array $data) {
                 $record = $this->getRecord();
+                Gate::authorize('update', $record);
 
                 /** @var \App\Models\User $user */
                 $user = auth()->user();

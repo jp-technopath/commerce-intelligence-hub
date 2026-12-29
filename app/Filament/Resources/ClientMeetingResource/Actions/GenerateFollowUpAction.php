@@ -7,6 +7,7 @@ use App\Jobs\MeetingAgent\GenerateMeetingFollowUp;
 use Filament\Actions\Action;
 use Filament\Forms;
 use Filament\Notifications\Notification;
+use Illuminate\Support\Facades\Gate;
 
 class GenerateFollowUpAction extends Action
 {
@@ -23,6 +24,8 @@ class GenerateFollowUpAction extends Action
             ->label('Generate Follow-Up')
             ->icon('heroicon-o-chat-bubble-left-right')
             ->color('warning')
+            ->visible(fn () => $this->getRecord() !== null && (auth()->user()?->can('update', $this->getRecord()) ?? false))
+            ->authorize(fn () => $this->getRecord() !== null && (auth()->user()?->can('update', $this->getRecord()) ?? false))
             ->modalHeading('Generate Meeting Follow-Up')
             ->modalDescription('Provide your meeting notes and an optional transcript to generate an AI-powered follow-up.')
             ->modalSubmitActionLabel('Generate')
@@ -119,6 +122,7 @@ class GenerateFollowUpAction extends Action
             })
             ->action(function (array $data) {
                 $record = $this->getRecord();
+                Gate::authorize('update', $record);
                 $followUp = $record?->followUp;
 
                 // Use saved notes if available, otherwise use modal input

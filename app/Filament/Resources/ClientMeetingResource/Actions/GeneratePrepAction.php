@@ -7,6 +7,7 @@ use App\Jobs\MeetingAgent\GenerateMeetingPrep;
 use Filament\Actions\Action;
 use Filament\Forms;
 use Filament\Notifications\Notification;
+use Illuminate\Support\Facades\Gate;
 
 class GeneratePrepAction extends Action
 {
@@ -23,6 +24,8 @@ class GeneratePrepAction extends Action
             ->label('Generate Prep')
             ->icon('heroicon-o-document-text')
             ->color('primary')
+            ->visible(fn () => $this->getRecord() !== null && (auth()->user()?->can('update', $this->getRecord()) ?? false))
+            ->authorize(fn () => $this->getRecord() !== null && (auth()->user()?->can('update', $this->getRecord()) ?? false))
             ->modalHeading('Generate Meeting Prep')
             ->modalDescription('Pull Jira data and generate an AI-powered meeting prep package.')
             ->modalSubmitActionLabel('Generate')
@@ -72,6 +75,7 @@ class GeneratePrepAction extends Action
             ])
             ->action(function (array $data) {
                 $record = $this->getRecord();
+                Gate::authorize('update', $record);
 
                 // Clear previous AI error so that the UI can start fresh and enable polling
                 if ($record->prep) {

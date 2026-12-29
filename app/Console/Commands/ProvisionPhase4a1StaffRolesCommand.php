@@ -45,7 +45,7 @@ class ProvisionPhase4a1StaffRolesCommand extends Command
     protected $signature = 'mcp:provision-phase4a1-staff-roles
         {--apply : Persist database changes (default is read-only dry-run)}
         {--include-nour : Also transition Nour from global super_admin/is_admin to customer-scoped analyst}
-        {--nour-clients=1,2,3,4,548 : Comma-separated client IDs for Nour analyst assignments}
+        {--nour-clients=1,2,3,4,5,548 : Comma-separated client IDs for Nour analyst assignments}
         {--nick-email=nick@technopath.co : Target email for Operations & Finance role}
         {--nour-email=nour@technopath.co : Target email for least-privilege Analyst transition}
         {--rollback-file= : Reverse a previously applied JSON change record}

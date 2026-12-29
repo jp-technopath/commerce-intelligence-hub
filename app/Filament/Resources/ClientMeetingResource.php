@@ -14,7 +14,9 @@ use Filament\Support\Enums\FontWeight;
 use Filament\Tables;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Gate;
 
 class ClientMeetingResource extends Resource
 {
@@ -79,7 +81,19 @@ class ClientMeetingResource extends Resource
                         ->columnSpanFull(),
 
                     Forms\Components\Select::make('client_id')
-                        ->relationship('client', 'name')
+                        ->relationship('client', 'name', function (Builder $query) {
+                            /** @var \App\Models\User|null $user */
+                            $user = Auth::user();
+                            if (! $user || $user->isSuperAdmin()) {
+                                return $query;
+                            }
+
+                            $assignedClientIds = array_map('intval', array_diff($user->getAssignedClientIds(), ['*']));
+
+                            return $assignedClientIds === []
+                                ? $query->whereRaw('1 = 0')
+                                : $query->whereIn('id', $assignedClientIds);
+                        })
                         ->searchable()
                         ->preload()
                         ->nullable()
@@ -241,12 +255,20 @@ class ClientMeetingResource extends Resource
             ->actions([
                 Tables\Actions\ViewAction::make(),
                 Tables\Actions\EditAction::make()
-                    ->visible(fn () => ! auth()->user()?->isClientOnly()),
+                    ->visible(fn (ClientMeeting $record) => auth()->user()?->can('update', $record) ?? false),
             ])
             ->bulkActions([
                 Tables\Actions\BulkActionGroup::make([
                     Tables\Actions\DeleteBulkAction::make()
-                        ->visible(fn () => ! auth()->user()?->isClientOnly()),
+                        ->visible(fn () => (auth()->user()?->isInternalStaff() ?? false)
+                            && ((auth()->user()?->isSuperAdmin() ?? false) || (auth()->user()?->hasPermission('meetings.delete') ?? false)))
+                        ->action(function (Collection $records): void {
+                            $user = auth()->user();
+                            foreach ($records as $record) {
+                                Gate::forUser($user)->authorize('delete', $record);
+                                $record->delete();
+                            }
+                        }),
                 ]),
             ])
             ->defaultSort('meeting_start_at', 'desc');
@@ -263,18 +285,11 @@ class ClientMeetingResource extends Resource
         /** @var \App\Models\User|null $user */
         $user = auth()->user();
 
-        if (! $user || $user->isSuperAdmin()) {
-            return $query;
+        if (! $user) {
+            return $query->whereRaw('1 = 0');
         }
 
-        $assignedClientIds = array_diff($user->getAssignedClientIds(), ['*']);
-
-        return $query->where(function ($q) use ($user, $assignedClientIds) {
-            $q->where('internal_owner_id', $user->id);
-            if (! empty($assignedClientIds)) {
-                $q->orWhereIn('client_id', $assignedClientIds);
-            }
-        });
+        return $query->visibleTo($user);
     }
 
     public static function getPages(): array

@@ -35,7 +35,10 @@ class ViewClientMeeting extends ViewRecord
 
     protected function getHeaderActions(): array
     {
-        if (auth()->user()?->isClientOnly()) {
+        $user = auth()->user();
+        $record = $this->getRecord();
+
+        if (! $user || ! $user->can('update', $record)) {
             return [];
         }
 
@@ -50,7 +53,7 @@ class ViewClientMeeting extends ViewRecord
     {
         parent::mount($record);
 
-        if (! auth()->user()?->isClientOnly()) {
+        if (auth()->user()?->can('update', $this->getRecord())) {
             $action = request()->query('action');
             if ($action === 'generatePrep' || request()->boolean('generate_prep')) {
                 $this->defaultAction = 'generatePrep';
@@ -341,8 +344,10 @@ class ViewClientMeeting extends ViewRecord
                                         ->icon('heroicon-m-sparkles')
                                         ->color('primary')
                                         ->button()
+                                        ->visible(fn () => auth()->user()?->can('update', $record) ?? false)
                                         ->action(fn ($livewire) => $livewire->mountAction('generatePrep')),
-                                ]),
+                                ])
+                                    ->visible(fn () => auth()->user()?->can('update', $record) ?? false),
                             ]),
                     ];
                 }
@@ -514,8 +519,10 @@ class ViewClientMeeting extends ViewRecord
                                         ->icon('heroicon-m-sparkles')
                                         ->color('primary')
                                         ->button()
+                                        ->visible(fn () => auth()->user()?->can('update', $record) ?? false)
                                         ->action(fn ($livewire) => $livewire->mountAction('generateFollowUp')),
-                                ]),
+                                ])
+                                    ->visible(fn () => auth()->user()?->can('update', $record) ?? false),
                             ]),
                     ];
                 }
@@ -664,6 +671,7 @@ class ViewClientMeeting extends ViewRecord
     public function saveMeetingNotes(string $rawNotes, string $transcriptText): void
     {
         $record = $this->getRecord();
+        $this->authorize('update', $record);
 
         $followUp = $record->followUp;
 
@@ -688,6 +696,7 @@ class ViewClientMeeting extends ViewRecord
     public function acceptSuggestedItem(int $index): void
     {
         $record = $this->getRecord();
+        $this->authorize('update', $record);
         $followUp = $record->followUp;
 
         if (! $followUp) {
@@ -729,6 +738,7 @@ class ViewClientMeeting extends ViewRecord
     public function dismissSuggestedItem(int $index): void
     {
         $record = $this->getRecord();
+        $this->authorize('update', $record);
         $followUp = $record->followUp;
 
         if (! $followUp) {
@@ -754,7 +764,12 @@ class ViewClientMeeting extends ViewRecord
 
     public function createJiraTaskForActionItem(int $itemId): void
     {
-        $item = MeetingActionItem::findOrFail($itemId);
+        $record = $this->getRecord();
+        $this->authorize('update', $record);
+
+        $item = MeetingActionItem::query()
+            ->where('client_meeting_id', $record->getKey())
+            ->findOrFail($itemId);
 
         try {
             /** @var \App\Models\User $user */
@@ -875,6 +890,9 @@ class ViewClientMeeting extends ViewRecord
      */
     public function pullGoogleMeetTranscript(): array
     {
+        $record = $this->getRecord();
+        $this->authorize('update', $record);
+
         /** @var \App\Models\User $user */
         $user = auth()->user();
 
@@ -955,6 +973,7 @@ class ViewClientMeeting extends ViewRecord
         /** @var \App\Models\User $user */
         $user = auth()->user();
         $record = $this->getRecord();
+        $this->authorize('update', $record);
 
         $gmailScope = config('meeting_agent.google.scopes.gmail_compose');
         if (! $user->hasMeetingAgentScope($gmailScope)) {
@@ -1014,6 +1033,7 @@ class ViewClientMeeting extends ViewRecord
         /** @var \App\Models\User $user */
         $user = auth()->user();
         $record = $this->getRecord();
+        $this->authorize('update', $record);
 
         $gmailScope = config('meeting_agent.google.scopes.gmail_compose');
         if (! $user->hasMeetingAgentScope($gmailScope)) {
@@ -1069,6 +1089,7 @@ class ViewClientMeeting extends ViewRecord
         /** @var \App\Models\User $user */
         $user = auth()->user();
         $record = $this->getRecord();
+        $this->authorize('update', $record);
 
         $gmailScope = config('meeting_agent.google.scopes.gmail_compose');
         if (! $user->hasMeetingAgentScope($gmailScope)) {
@@ -1124,6 +1145,7 @@ class ViewClientMeeting extends ViewRecord
         /** @var \App\Models\User $user */
         $user = auth()->user();
         $record = $this->getRecord();
+        $this->authorize('update', $record);
 
         $gmailScope = config('meeting_agent.google.scopes.gmail_compose');
         if (! $user->hasMeetingAgentScope($gmailScope)) {

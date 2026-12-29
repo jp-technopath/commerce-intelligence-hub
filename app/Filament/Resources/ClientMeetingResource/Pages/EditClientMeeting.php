@@ -21,4 +21,19 @@ class EditClientMeeting extends EditRecord
             Actions\DeleteAction::make(),
         ];
     }
+
+    protected function mutateFormDataBeforeSave(array $data): array
+    {
+        $user = auth()->user();
+        $record = $this->getRecord();
+        abort_unless($user !== null && $user->can('update', $record), 403);
+
+        if (! $user->isSuperAdmin() && ! empty($data['client_id'])) {
+            $clientId = (int) $data['client_id'];
+            $assigned = array_map('intval', array_diff($user->getAssignedClientIds(), ['*']));
+            abort_unless(in_array($clientId, $assigned, true) && $user->hasPermission('meetings.update', $clientId), 403);
+        }
+
+        return $data;
+    }
 }

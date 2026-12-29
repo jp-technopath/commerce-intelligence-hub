@@ -2,6 +2,7 @@
     $record = $getRecord();
     $actionItems = $record->actionItems()->orderBy('created_at', 'desc')->get();
     $isClientUser = auth()->user()?->isClientOnly() ?? false;
+    $canUpdate = auth()->user()?->can('update', $record) ?? false;
 @endphp
 
 <div>
@@ -68,7 +69,7 @@
                                     @else
                                         {{ $item->jira_issue_key }}
                                     @endif
-                                @elseif (!$isClientUser)
+                                @elseif ($canUpdate)
                                     <button type="button"
                                             wire:click="createJiraTaskForActionItem({{ $item->id }})"
                                             wire:loading.attr="disabled"

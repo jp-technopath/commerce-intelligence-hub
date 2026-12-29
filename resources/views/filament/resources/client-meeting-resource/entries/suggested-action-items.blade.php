@@ -2,6 +2,7 @@
     $record = $getRecord();
     $suggestions = $record->followUp?->suggested_action_items ?? [];
     $isClientUser = auth()->user()?->isClientOnly() ?? false;
+    $canUpdate = auth()->user()?->can('update', $record) ?? false;
 @endphp
 
 <style>
@@ -97,7 +98,7 @@
                     @endif
                 </div>
             </div>
-            @if (!$isClientUser)
+            @if ($canUpdate)
                 <div class="flex shrink-0 items-center gap-x-2">
                     <button
                         type="button"

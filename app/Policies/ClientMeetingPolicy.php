@@ -19,22 +19,7 @@ class ClientMeetingPolicy
 
     public function view(User $user, ClientMeeting $meeting): bool
     {
-        if ($user->isSuperAdmin()) {
-            return true;
-        }
-
-        if ($meeting->internal_owner_id !== null && $meeting->internal_owner_id === $user->id) {
-            return true;
-        }
-
-        if ($meeting->client_id) {
-            $assignedClientIds = $user->getAssignedClientIds();
-            $isAssigned = in_array('*', $assignedClientIds) || in_array($meeting->client_id, $assignedClientIds);
-
-            return $isAssigned && $user->hasPermission('meetings.view', $meeting->client_id);
-        }
-
-        return $user->hasPermission('meetings.view_any') || $user->hasPermission('meetings.view');
+        return $meeting->isVisibleTo($user);
     }
 
     public function create(User $user): bool
@@ -60,18 +45,23 @@ class ClientMeetingPolicy
             return false;
         }
 
-        if ($meeting->internal_owner_id !== null && $meeting->internal_owner_id === $user->id) {
-            return true;
+        $isOwner = $meeting->internal_owner_id !== null && (int) $meeting->internal_owner_id === (int) $user->id;
+        if ($meeting->isRestrictedPrivateClassification() && ! $isOwner) {
+            return false;
         }
 
-        if ($meeting->client_id) {
+        if ($meeting->client_id !== null) {
+            $clientId = (int) $meeting->client_id;
             $assignedClientIds = $user->getAssignedClientIds();
-            $isAssigned = in_array('*', $assignedClientIds) || in_array($meeting->client_id, $assignedClientIds);
+            $isAssigned = in_array('*', $assignedClientIds, true)
+                || in_array($clientId, array_map('intval', $assignedClientIds), true);
 
-            return $isAssigned && $user->hasPermission('meetings.update', $meeting->client_id);
+            return ($isOwner || $isAssigned) && $user->hasPermission('meetings.update', $clientId);
         }
 
-        return $user->hasPermission('meetings.update');
+        // Unmapped internal meetings (client_id === null): only explicit internal owner with meetings.update
+        // may edit; attendance or scanning never grants update rights.
+        return $isOwner && $user->hasPermission('meetings.update');
     }
 
     public function delete(User $user, ClientMeeting $meeting): bool
@@ -84,13 +74,22 @@ class ClientMeetingPolicy
             return false;
         }
 
-        if ($meeting->client_id) {
-            $assignedClientIds = $user->getAssignedClientIds();
-            $isClientAssigned = in_array('*', $assignedClientIds) || in_array($meeting->client_id, $assignedClientIds);
-
-            return $isClientAssigned && $user->hasPermission('meetings.delete', $meeting->client_id);
+        $isOwner = $meeting->internal_owner_id !== null && (int) $meeting->internal_owner_id === (int) $user->id;
+        if ($meeting->isRestrictedPrivateClassification() && ! $isOwner) {
+            return false;
         }
 
-        return $user->hasPermission('meetings.delete');
+        if ($meeting->client_id !== null) {
+            $clientId = (int) $meeting->client_id;
+            $assignedClientIds = $user->getAssignedClientIds();
+            $isClientAssigned = in_array('*', $assignedClientIds, true)
+                || in_array($clientId, array_map('intval', $assignedClientIds), true);
+
+            return $isClientAssigned && $user->hasPermission('meetings.delete', $clientId);
+        }
+
+        // Unmapped internal meetings (client_id === null): only explicit internal owner with meetings.delete
+        // may delete; attendance or scanning never grants delete rights.
+        return $isOwner && $user->hasPermission('meetings.delete');
     }
 }

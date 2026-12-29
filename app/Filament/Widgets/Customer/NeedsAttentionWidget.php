@@ -150,7 +150,9 @@ class NeedsAttentionWidget extends BaseWidget
                         ]);
 
                         if ($record->source_type === 'meeting_action_item' && $record->source_id) {
-                            \App\Models\MeetingActionItem::where('id', $record->source_id)->update(['status' => 'completed']);
+                            \App\Models\MeetingActionItem::where('id', $record->source_id)
+                                ->whereHas('meeting', fn ($q) => $q->where('client_id', $record->client_id))
+                                ->update(['status' => 'completed']);
                         }
 
                         Notification::make()->title('Action Item Marked Complete Successfully')->success()->send();

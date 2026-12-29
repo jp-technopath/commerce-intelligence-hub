@@ -67,6 +67,23 @@ class McpCatalogRuleValidator
     ];
 
     /**
+     * Explicit multi-word storefront cross-listing phrases used to separate
+     * "other listings" references inside long descriptions from primary fitment copy.
+     * Deliberately excludes broad single words or conversational phrases ("another",
+     * "if you need", "if you have a") so legitimate copy is never suppressed.
+     *
+     * @var list<string>
+     */
+    private const DEFAULT_CROSS_LISTING_PHRASES = [
+        'see our other listings',
+        'see other listings',
+        'view our other listings',
+        'check our other listings',
+        'in our other listings',
+        'sold separately in our store',
+    ];
+
+    /**
      * Validate and normalize a 3-layer customer MCP configuration payload.
      *
      * @return array{knowledge: array<string, mixed>, rules: array<string, mixed>, policy: array<string, mixed>}
@@ -193,6 +210,8 @@ class McpCatalogRuleValidator
                     'check_child_sku_metadata_mismatch' => true,
                     'resolve_configurable_option_labels' => false,
                     'check_brand_title_description_conflict' => true,
+                    'structured_fitment_attributes' => [],
+                    'alternative_reference_phrases' => self::DEFAULT_CROSS_LISTING_PHRASES,
                 ],
                 'technical_fact_rules' => [
                     'block_on_unverified_tokens' => true,
@@ -756,19 +775,38 @@ class McpCatalogRuleValidator
                 }
             }
 
-            // 3b. Single-product title vs description model-year range mismatch.
-            if (! empty($inconsistencyCfg['check_variation_year_range_mismatch']) && $name !== '') {
-                $nameYears = $this->extractAutomotiveYearRanges($name);
-                $bodyText = trim(strip_tags($shortDescription . ' ' . $description));
-                $bodyYears = $bodyText !== '' ? $this->extractAutomotiveYearRanges($bodyText) : [];
-                if ($nameYears !== [] && $bodyYears !== [] && ! $this->yearRangesOverlap($nameYears, $bodyYears)) {
+            $selfYearEvidence = $this->extractFieldSegmentedYearEvidence($product, $rules);
+
+            // 3b. Single-product field-independent title vs short/primary description model-year range mismatch.
+            if (! empty($inconsistencyCfg['check_variation_year_range_mismatch']) && $selfYearEvidence['name'] !== []) {
+                $nameYears = $selfYearEvidence['name'];
+                $shortYears = $selfYearEvidence['short_description'];
+                $primaryDescYears = $selfYearEvidence['primary_description'];
+
+                if (
+                    $shortYears !== []
+                    && ! $this->optionYearRangesMatchChildCopy($nameYears, $shortYears)
+                    && ! $this->optionYearRangesMatchChildCopy($shortYears, $nameYears)
+                ) {
+                    $inconsistencies[] = [
+                        'rule' => 'catalog_inconsistency.fitment_year_conflict',
+                        'field' => 'name,short_description',
+                        'message' => 'Potential fitment year-range mismatch between product name and short description requiring human review.',
+                        'evidence' => [
+                            'name_year_ranges' => $nameYears,
+                            'short_description_year_ranges' => $shortYears,
+                            'primary_description_year_ranges' => $primaryDescYears,
+                        ],
+                    ];
+                } elseif ($primaryDescYears !== [] && ! $this->yearRangesOverlap($nameYears, $primaryDescYears)) {
                     $inconsistencies[] = [
                         'rule' => 'catalog_inconsistency.fitment_year_conflict',
                         'field' => 'name,description',
-                        'message' => 'Potential fitment year-range mismatch between product name and description requiring human review.',
+                        'message' => 'Potential fitment year-range mismatch between product name and primary description requiring human review.',
                         'evidence' => [
                             'name_year_ranges' => $nameYears,
-                            'description_year_ranges' => $bodyYears,
+                            'description_year_ranges' => $primaryDescYears,
+                            'excluded_alternative_reference_ranges' => $selfYearEvidence['alternative_references'],
                         ],
                     ];
                 }
@@ -834,6 +872,16 @@ class McpCatalogRuleValidator
                         : true;
 
                     $childSkuConflicts = [];
+                    $allOptionYearRangesByChild = [];
+
+                    foreach ($configurableChildren as $childItem) {
+                        $cSkuKey = (string) ($childItem['sku'] ?? '');
+                        $cLabels = (array) ($childItem['variation_option_labels'] ?? []);
+                        $cOptText = implode(' ', array_map('strval', $cLabels));
+                        $allOptionYearRangesByChild[$cSkuKey] = $cOptText !== ''
+                            ? array_column($this->extractAutomotiveYearRanges($cOptText), 'normalized')
+                            : [];
+                    }
 
                     foreach ($configurableChildren as $child) {
                         $childSku = (string) ($child['sku'] ?? '');
@@ -842,20 +890,85 @@ class McpCatalogRuleValidator
                         $optYears = $optText !== '' ? $this->extractAutomotiveYearRanges($optText) : [];
 
                         $childAttrs = is_array($child['custom_attributes'] ?? null) ? $child['custom_attributes'] : [];
-                        $childCopy = trim(implode(' ', array_filter([
-                            (string) ($child['name'] ?? ''),
-                            strip_tags((string) ($childAttrs['short_description'] ?? '')),
-                            strip_tags((string) ($childAttrs['description'] ?? '')),
-                        ])));
-                        $childCopyYears = $childCopy !== '' ? $this->extractAutomotiveYearRanges($childCopy) : [];
+                        $childEvidence = $this->extractFieldSegmentedYearEvidence($child, $rules);
+                        $childCopyYears = $childEvidence['all_primary'];
 
-                        if ($optYears !== [] && $childCopyYears !== [] && ! $this->optionYearRangesMatchChildCopy($optYears, $childCopyYears)) {
-                            $optionMismatches[] = [
-                                'child_sku' => $childSku,
-                                'option_labels' => $optionLabels,
-                                'option_year_ranges' => $optYears,
-                                'child_copy_year_ranges' => $childCopyYears,
+                        if ($optYears !== [] && $childCopyYears !== []) {
+                            $explicitPrimaryFields = [
+                                'name' => $childEvidence['name'],
+                                'structured_attributes' => $childEvidence['structured_attributes'],
+                                'short_description' => $childEvidence['short_description'],
                             ];
+
+                            $hasExplicitMatch = false;
+                            $conflictingFields = [];
+
+                            foreach ($explicitPrimaryFields as $fieldKey => $fieldRanges) {
+                                if ($fieldRanges === []) {
+                                    continue;
+                                }
+
+                                if ($this->optionYearRangesMatchChildCopy($optYears, $fieldRanges)) {
+                                    $hasExplicitMatch = true;
+                                } else {
+                                    $conflictingFields[] = $fieldKey;
+                                }
+                            }
+
+                            $primaryDescRanges = $childEvidence['primary_description'];
+                            $ambiguousContext = $childEvidence['ambiguous_reference_context'];
+
+                            if ($primaryDescRanges !== []) {
+                                if (! $this->optionYearRangesMatchChildCopy($optYears, $primaryDescRanges)) {
+                                    $parentSeriesEncompasses = $hasExplicitMatch
+                                        && $conflictingFields === []
+                                        && $this->rangesEncompassAll($primaryDescRanges, $optYears);
+
+                                    if (! $parentSeriesEncompasses) {
+                                        $conflictingFields[] = 'description';
+                                    }
+                                } elseif (! $hasExplicitMatch && $conflictingFields === []) {
+                                    // Description is the sole fitment source; flag ambiguity if other sibling options or unconfirmed cross-references remain.
+                                    $optNormalized = array_column($optYears, 'normalized');
+                                    $primaryDescNormalized = array_column($primaryDescRanges, 'normalized');
+                                    $siblingConflict = false;
+
+                                    foreach ($allOptionYearRangesByChild as $otherSku => $otherNorms) {
+                                        if ($otherSku === $childSku || $otherNorms === []) {
+                                            continue;
+                                        }
+                                        foreach ($otherNorms as $otherNorm) {
+                                            if (! in_array($otherNorm, $optNormalized, true) && in_array($otherNorm, $primaryDescNormalized, true)) {
+                                                $siblingConflict = true;
+                                                break 2;
+                                            }
+                                        }
+                                    }
+
+                                    if ($ambiguousContext || $siblingConflict) {
+                                        $ambiguousContext = true;
+                                        $conflictingFields[] = 'description';
+                                    }
+                                }
+                            }
+
+                            if ($conflictingFields !== []) {
+                                $optionMismatches[] = [
+                                    'child_sku' => $childSku,
+                                    'option_labels' => $optionLabels,
+                                    'option_year_ranges' => $optYears,
+                                    'conflicting_fields' => $conflictingFields,
+                                    'field_year_ranges' => [
+                                        'name' => $childEvidence['name'],
+                                        'structured_attributes' => $childEvidence['structured_attributes'],
+                                        'short_description' => $childEvidence['short_description'],
+                                        'primary_description' => $childEvidence['primary_description'],
+                                    ],
+                                    'child_copy_year_ranges' => $childCopyYears,
+                                    'excluded_alternative_reference_ranges' => $childEvidence['alternative_references'],
+                                    'ambiguous_reference_context' => $ambiguousContext,
+                                ];
+                            }
                         }
 
                         if ($checkMetadataYears) {
@@ -925,12 +1038,7 @@ class McpCatalogRuleValidator
 
             // Single-product metadata year & SKU self-consistency check (e.g. child SKU inspected individually).
             if (! empty($inconsistencyCfg['check_metadata_year_range_mismatch'])) {
-                $bodyAndTitleText = trim(implode(' ', array_filter([
-                    $name,
-                    strip_tags($shortDescription),
-                    strip_tags($description),
-                ])));
-                $bodyYears = $bodyAndTitleText !== '' ? $this->extractAutomotiveYearRanges($bodyAndTitleText) : [];
+                $bodyYears = $selfYearEvidence['all_primary'];
                 $selfMetaMismatches = [];
                 if ($bodyYears !== []) {
                     foreach (['meta_title' => $metaTitle, 'meta_description' => $metaDescription] as $mField => $mVal) {
@@ -1163,7 +1271,7 @@ class McpCatalogRuleValidator
 
         // 1a. Open-ended automotive year ranges: 1974-up, 1974-on, 1974-present, 1974+, 74-up, '74-on
         if (preg_match_all(
-            '/(?<![#\d\/.\-])(\'?)(19[5-9]\d|20[0-2]\d|\d{2})\s*(?:[-–—]\s*(?:up|on|present|later|current)|\+)(?![a-z0-9\/.\-])/iu',
+            '/(?<![#\d\/.\-])(\'?)(19[5-9]\d|20[0-2]\d|\d{2})\s*(?:[-–—]\s*(?:up|on|present|later|current)|\+)(?![a-z0-9\/\-]|\.\d)/iu',
             $decoded,
             $openMatches,
             PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
@@ -1195,7 +1303,7 @@ class McpCatalogRuleValidator
 
         // 1b. Full 4-digit to 4-digit year ranges: 1970-1972, 1973-1981, 1994 to 2004
         if (preg_match_all(
-            '/(?<![#\d\/.\-])(19[5-9]\d|20[0-2]\d)\s*(?:[-–—]|\bto\b)\s*(19[5-9]\d|20[0-2]\d)(?![\d\/.\-])/iu',
+            '/(?<![#\d\/.\-])(19[5-9]\d|20[0-2]\d)\s*(?:[-–—]|\bto\b)\s*(19[5-9]\d|20[0-2]\d)(?![\d\/\-]|\.\d)/iu',
             $decoded,
             $fourMatches,
             PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
@@ -1218,7 +1326,7 @@ class McpCatalogRuleValidator
 
         // 1c. Mixed 4-digit start to 2-digit end: 1970-72, 1973-76, 1974-86, 1998-02
         if (preg_match_all(
-            '/(?<![#\d\/.\-])(19[5-9]\d|20[0-2]\d)\s*[-–—]\s*\'?(\d{2})(?!\s*(?:up|on|present|later|current|\d|[\/.\-]))/iu',
+            '/(?<![#\d\/.\-])(19[5-9]\d|20[0-2]\d)\s*[-–—]\s*\'?(\d{2})(?!\s*(?:up|on|present|later|current)\b)(?![\d\/\-]|\.\d)/iu',
             $decoded,
             $mixedMatches,
             PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
@@ -1252,7 +1360,7 @@ class McpCatalogRuleValidator
 
         // 1d. Abbreviated 2-digit to 2-digit ranges: 70-72, '73-'76, 81-86, 98-02 (excludes casting 13-52 & MM-DD dates)
         if (preg_match_all(
-            '/(?<![#\d\/.\-])(\'?)(\d{2})\s*[-–—]\s*\'?(\d{2})(?!\s*(?:up|on|present|later|current|\d|[\/.\-]|bolt|thread|unc|unf|spline|speed|tooth|teeth|pin|inch|in\b|mm|cm|lb|oz|qt|pk|pack|pc|piece))/iu',
+            '/(?<![#\d\/.\-])(\'?)(\d{2})\s*[-–—]\s*\'?(\d{2})(?!\s*(?:up|on|present|later|current|bolt|thread|unc|unf|spline|speed|tooth|teeth|pin|inch|in|mm|cm|lb|oz|qt|pk|pack|pc|piece)\b)(?![\d\/\-]|\.\d)/iu',
             $decoded,
             $twoMatches,
             PREG_SET_ORDER | PREG_OFFSET_CAPTURE,
@@ -1287,6 +1395,212 @@ class McpCatalogRuleValidator
         }
 
         return array_values($rangesByNormalized);
+    }
+
+    /**
+     * Extract normalized model-year intervals independently per field and separate
+     * explicit cross-listing blocks inside long descriptions from primary fitment copy.
+     *
+     * @param  array<string, mixed>  $product
+     * @param  array<string, mixed>  $rules
+     * @return array{
+     *     name: list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>,
+     *     structured_attributes: list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>,
+     *     short_description: list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>,
+     *     primary_description: list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>,
+     *     alternative_references: list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>,
+     *     all_primary: list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>,
+     *     ambiguous_reference_context: bool
+     * }
+     */
+    private function extractFieldSegmentedYearEvidence(array $product, array $rules): array
+    {
+        $attrs = is_array($product['custom_attributes'] ?? null) ? $product['custom_attributes'] : [];
+        $inconsistencyCfg = is_array($rules['catalog_inconsistency_rules'] ?? null)
+            ? $rules['catalog_inconsistency_rules']
+            : [];
+
+        $nameText = (string) ($product['name'] ?? '');
+        $nameRanges = $nameText !== '' ? $this->extractAutomotiveYearRanges($nameText) : [];
+
+        $shortDescText = trim(strip_tags((string) ($attrs['short_description'] ?? $product['short_description'] ?? '')));
+        $shortRanges = $shortDescText !== '' ? $this->extractAutomotiveYearRanges($shortDescText) : [];
+
+        // Structured fitment attributes from configuration + canonical mappings (ignore raw option-ID integers).
+        $structuredCodes = (array) ($inconsistencyCfg['structured_fitment_attributes'] ?? []);
+        $mappings = is_array($rules['attribute_mappings'] ?? null) ? $rules['attribute_mappings'] : [];
+        foreach (['fitment_years', 'model_years', 'years'] as $mapKey) {
+            if (! empty($mappings[$mapKey]) && is_string($mappings[$mapKey])) {
+                $structuredCodes[] = $mappings[$mapKey];
+            }
+        }
+        $structuredCodes = array_values(array_unique(array_filter($structuredCodes, static fn ($c): bool => is_string($c) && $c !== '')));
+        $structuredByNorm = [];
+        foreach ($structuredCodes as $code) {
+            $rawVal = $attrs[$code] ?? ($product[$code] ?? null);
+            if (! is_string($rawVal) || trim($rawVal) === '' || ctype_digit(trim($rawVal))) {
+                continue;
+            }
+            foreach ($this->extractAutomotiveYearRanges(strip_tags($rawVal)) as $range) {
+                $structuredByNorm[$range['normalized']] ??= $range;
+            }
+        }
+        $structuredRanges = array_values($structuredByNorm);
+
+        $crossListingPhrases = array_key_exists('alternative_reference_phrases', $inconsistencyCfg)
+            ? $this->filterSafeCrossListingPhrases((array) $inconsistencyCfg['alternative_reference_phrases'])
+            : self::DEFAULT_CROSS_LISTING_PHRASES;
+
+        $descHtml = (string) ($attrs['description'] ?? $product['description'] ?? '');
+        $primaryDescByNorm = [];
+        $altRefByNorm = [];
+        $ambiguousReferenceContext = false;
+
+        if ($descHtml !== '') {
+            $rawSegments = preg_split('/<\/(?:p|li|tr|div|h[1-6])>|<br\s*\/?>|\r?\n/i', $descHtml) ?: [$descHtml];
+            $segments = [];
+            foreach ($rawSegments as $rawSegment) {
+                $cleanSegment = trim(html_entity_decode(strip_tags((string) $rawSegment), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+                if ($cleanSegment !== '') {
+                    $segments[] = $cleanSegment;
+                }
+            }
+
+            $segmentCount = count($segments);
+            $i = 0;
+            while ($i < $segmentCount) {
+                $segment = $segments[$i];
+                $matchedPos = null;
+
+                foreach ($crossListingPhrases as $phrase) {
+                    $pos = mb_stripos($segment, $phrase);
+                    if ($pos !== false && ($matchedPos === null || $pos < $matchedPos)) {
+                        $matchedPos = $pos;
+                    }
+                }
+
+                if ($matchedPos !== null) {
+                    $beforeText = trim(mb_substr($segment, 0, $matchedPos));
+                    $afterText = trim(mb_substr($segment, $matchedPos));
+
+                    if ($beforeText !== '') {
+                        foreach ($this->extractAutomotiveYearRanges($beforeText) as $range) {
+                            $primaryDescByNorm[$range['normalized']] ??= $range;
+                        }
+                    }
+                    if ($afterText !== '') {
+                        foreach ($this->extractAutomotiveYearRanges($afterText) as $range) {
+                            $altRefByNorm[$range['normalized']] ??= $range;
+                        }
+                    }
+
+                    // Consume consecutive short enumeration blocks immediately following an explicit cross-listing header (2+ blocks with year ranges).
+                    $j = $i + 1;
+                    $enumBlocks = [];
+                    while ($j < $segmentCount && count($enumBlocks) < 12) {
+                        $nextSeg = $segments[$j];
+                        $nextRanges = $this->extractAutomotiveYearRanges($nextSeg);
+                        if ($nextRanges === [] || mb_strlen($nextSeg) > 160) {
+                            break;
+                        }
+                        $enumBlocks[] = $nextRanges;
+                        $j++;
+                    }
+
+                    if (count($enumBlocks) >= 2) {
+                        foreach ($enumBlocks as $blockRanges) {
+                            foreach ($blockRanges as $range) {
+                                $altRefByNorm[$range['normalized']] ??= $range;
+                            }
+                        }
+                        $i = $j;
+                        continue;
+                    }
+
+                    $i++;
+                    continue;
+                }
+
+                foreach ($this->extractAutomotiveYearRanges($segment) as $range) {
+                    $primaryDescByNorm[$range['normalized']] ??= $range;
+                }
+                $i++;
+            }
+        }
+
+        // Anti-suppression safeguard: never suppress all fitment data if no other primary field/segment provides ranges.
+        if ($altRefByNorm !== [] && $nameRanges === [] && $structuredRanges === [] && $shortRanges === [] && $primaryDescByNorm === []) {
+            $primaryDescByNorm = $altRefByNorm;
+            $altRefByNorm = [];
+            $ambiguousReferenceContext = true;
+        }
+
+        $allPrimaryByNorm = [];
+        foreach ([$nameRanges, $structuredRanges, $shortRanges, array_values($primaryDescByNorm)] as $group) {
+            foreach ($group as $range) {
+                $allPrimaryByNorm[$range['normalized']] ??= $range;
+            }
+        }
+
+        return [
+            'name' => $nameRanges,
+            'structured_attributes' => $structuredRanges,
+            'short_description' => $shortRanges,
+            'primary_description' => array_values($primaryDescByNorm),
+            'alternative_references' => array_values($altRefByNorm),
+            'all_primary' => array_values($allPrimaryByNorm),
+            'ambiguous_reference_context' => $ambiguousReferenceContext,
+        ];
+    }
+
+    /**
+     * Filter configured cross-listing phrases to explicit multi-word phrases (>= 8 chars)
+     * so broad single words such as "another" can never suppress product copy.
+     *
+     * @param  array<int, mixed>  $phrases
+     * @return list<string>
+     */
+    private function filterSafeCrossListingPhrases(array $phrases): array
+    {
+        $clean = [];
+        foreach ($phrases as $phrase) {
+            if (! is_string($phrase)) {
+                continue;
+            }
+            $trimmed = $this->stripControlChars(trim($phrase));
+            if ($trimmed !== '' && mb_strlen($trimmed) >= 8 && str_contains($trimmed, ' ')) {
+                $clean[] = mb_substr($trimmed, 0, 120);
+            }
+        }
+
+        return array_values(array_unique($clean));
+    }
+
+    /**
+     * Check whether container intervals (e.g. parent transmission series 1970-1981)
+     * fully encompass every target child interval (e.g. 1970-1972).
+     *
+     * @param  list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>  $containerRanges
+     * @param  list<array{start: int, end: int|null, open_ended: bool, normalized: string, raw: string}>  $targetRanges
+     */
+    private function rangesEncompassAll(array $containerRanges, array $targetRanges): bool
+    {
+        foreach ($targetRanges as $target) {
+            $targetEnd = $target['end'] ?? 9999;
+            $covered = false;
+            foreach ($containerRanges as $container) {
+                $containerEnd = $container['end'] ?? 9999;
+                if ($container['start'] <= $target['start'] && $containerEnd >= $targetEnd) {
+                    $covered = true;
+                    break;
+                }
+            }
+            if (! $covered) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -1605,7 +1919,7 @@ class McpCatalogRuleValidator
             }
             $cir = $rules['catalog_inconsistency_rules'];
             $ratio = isset($cir['variation_price_spread_ratio_threshold']) ? (float) $cir['variation_price_spread_ratio_threshold'] : 2.0;
-            $normalized['catalog_inconsistency_rules'] = [
+            $cirNorm = [
                 'enabled' => array_key_exists('enabled', $cir) ? (bool) $cir['enabled'] : true,
                 'variation_price_spread_ratio_threshold' => max(1.1, min($ratio, 100.0)),
                 'check_variation_year_range_mismatch' => array_key_exists('check_variation_year_range_mismatch', $cir)
@@ -1622,6 +1936,13 @@ class McpCatalogRuleValidator
                     ? (bool) $cir['check_brand_title_description_conflict']
                     : true,
             ];
+            if (array_key_exists('structured_fitment_attributes', $cir)) {
+                $cirNorm['structured_fitment_attributes'] = $this->codeList($cir['structured_fitment_attributes']);
+            }
+            if (array_key_exists('alternative_reference_phrases', $cir)) {
+                $cirNorm['alternative_reference_phrases'] = $this->filterSafeCrossListingPhrases((array) $cir['alternative_reference_phrases']);
+            }
+            $normalized['catalog_inconsistency_rules'] = $cirNorm;
         }
 
         if (isset($rules['dynamic_content_patterns'])) {
