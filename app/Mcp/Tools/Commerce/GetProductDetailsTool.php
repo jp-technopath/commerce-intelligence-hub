@@ -17,7 +17,7 @@ use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 #[Name('get_product_details')]
 #[Title('Get Product Details (Single or Bounded Bulk)')]
-#[Description('Fetch detailed normalized product attributes, store-view localized content, and 3-tier customer rule validation for a single SKU (sku) or up to 20 SKUs in one batched request (skus). Never pass store_code="all" when customer policy restricts store views.')]
+#[Description('Fetch detailed normalized product attributes, store-view localized content, and 5-category customer rule validation for a single SKU (sku) or up to 20 SKUs in one batched request (skus). For single configurable products, automatically inspects up to 20 child variations (pricing, option labels, descriptions, SEO metadata, and SKU conflicts) unless include_variations=false; always check variation_analysis_complete before reporting a complete audit. Never pass store_code="all" when customer policy restricts store views.')]
 #[IsReadOnly]
 #[IsIdempotent]
 class GetProductDetailsTool extends AbstractCommerceReadTool
@@ -30,9 +30,10 @@ class GetProductDetailsTool extends AbstractCommerceReadTool
         return [
             'sku' => $schema->string()->description('Single product SKU to inspect (provide sku or skus).'),
             'skus' => $schema->array()
-                ->description('Bounded batch of 1 to 20 unique SKUs to inspect in a single call with per-SKU results and errors.')
+                ->description('Bounded batch of 1 to 20 unique SKUs to inspect in a single call with per-SKU results and errors (omits variation child hydration; inspect configurable parents individually).')
                 ->items($schema->string()),
             'store_code' => $schema->string()->description('Optional authorized storefront view code (do not pass "all" when policy restricts store views; call get_store_hierarchy if unsure).'),
+            'include_variations' => $schema->boolean()->description('Optional for single-SKU configurable lookups: defaults to true (bounded auto-audit of up to 20 children); set false for parent-only summary.'),
         ];
     }
 
@@ -45,10 +46,14 @@ class GetProductDetailsTool extends AbstractCommerceReadTool
             'skus' => ['nullable', 'array', 'min:1', "max:{$maxBulk}"],
             'skus.*' => ['required', 'string', 'max:128'],
             'store_code' => ['nullable', 'string', 'max:64', 'regex:/^[a-zA-Z0-9_]+$/'],
+            'include_variations' => ['nullable', 'boolean'],
         ]);
 
         $hasSkusArray = array_key_exists('skus', $validated) && is_array($validated['skus']) && $validated['skus'] !== [];
         $singleSku = is_string($validated['sku'] ?? null) ? trim($validated['sku']) : '';
+        $includeVariations = array_key_exists('include_variations', $validated) && $validated['include_variations'] !== null
+            ? (bool) $validated['include_variations']
+            : null;
 
         if (! $hasSkusArray) {
             if ($singleSku === '') {
@@ -57,11 +62,12 @@ class GetProductDetailsTool extends AbstractCommerceReadTool
                 ]);
             }
 
-            return $this->runReadTool(function (Client $client) use ($resolver, $singleSku, $validated): array {
+            return $this->runReadTool(function (Client $client) use ($resolver, $singleSku, $validated, $includeVariations): array {
                 return $resolver->resolveForClient($client)->getProductDetails(
                     $client,
                     $singleSku,
                     $validated['store_code'] ?? null,
+                    $includeVariations,
                 );
             });
         }

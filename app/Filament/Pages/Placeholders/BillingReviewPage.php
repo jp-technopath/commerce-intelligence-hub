@@ -11,6 +11,11 @@ class BillingReviewPage extends BasePlaceholderPage
     protected static ?string $title = 'Delivery Billing Review';
     protected static ?string $slug = 'financials/billing-review';
 
+    public static function getRequiredPermission(): ?string
+    {
+        return 'financials.manage_billing';
+    }
+
     public function getModuleTitle(): string
     {
         return 'Billing Review';

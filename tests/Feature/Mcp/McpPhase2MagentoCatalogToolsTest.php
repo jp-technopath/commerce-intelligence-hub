@@ -326,8 +326,8 @@ class McpPhase2MagentoCatalogToolsTest extends TestCase
         $this->callMcpTool($token, 'cambro', 'get_categories', ['max_depth' => 2])
             ->assertJsonPath('result.structuredContent.tree.children.0.name', 'Food Pans');
 
-        // Confirm exact outbound GET count (3 store + 1 search [cached on 2nd] + 1 detail + 2 configurable + 2 attrs/sets + 1 categories = 10).
-        Http::assertSentCount(10);
+        // Confirm exact outbound GET count (3 store + 1 search [cached on 2nd] + 1 detail + 2 configurable + 1 child-metadata batch + 2 attrs/sets + 1 categories = 11; step 6 hits cache).
+        Http::assertSentCount(11);
         Http::assertSent(fn (HttpClientRequest $req): bool => $req->hasHeader('Authorization', 'Bearer CAMBRO-MCP-READ-SECRET'));
 
         // Verify telemetry split: 9 consumable calls (8 successes + 1 store policy error) vs 1 protocol call (tools/list).
@@ -337,7 +337,7 @@ class McpPhase2MagentoCatalogToolsTest extends TestCase
         $this->assertSame(1, $summary['total_errors']);
         $this->assertSame(9, $summary['consumable_tools']['commerce_invocations']);
         $this->assertSame(1, $summary['protocol_traffic']['invocations']);
-        $this->assertSame(10, $summary['upstream_api']['outbound_api_calls']);
+        $this->assertSame(11, $summary['upstream_api']['outbound_api_calls']);
         $this->assertGreaterThanOrEqual(1, $summary['upstream_api']['cache_hits']);
         $this->assertSame(0, app(McpUsageTracker::class)->summarizeForClient($this->transpart, 30)['total_invocations']);
     }

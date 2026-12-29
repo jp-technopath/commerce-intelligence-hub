@@ -11,6 +11,11 @@ class SystemSettingsPage extends BasePlaceholderPage
     protected static ?string $title = 'System Configuration & Logs';
     protected static ?string $slug = 'administration/system-settings';
 
+    public static function getRequiredPermission(): ?string
+    {
+        return 'platform_settings.view';
+    }
+
     public function getModuleTitle(): string
     {
         return 'System Settings';

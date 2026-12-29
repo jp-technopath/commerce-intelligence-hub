@@ -7,6 +7,7 @@ namespace App\Services\Mcp\Commerce;
 use App\Enums\IntegrationStatus;
 use App\Enums\IntegrationType;
 use App\Models\Client;
+use App\Models\ClientMcpConfiguration;
 use App\Models\CustomerAttentionItem;
 use App\Models\Integration;
 use App\Models\McpContentProposal;
@@ -15,6 +16,7 @@ use App\Services\ApprovalService;
 use App\Services\Connectors\Magento\Exceptions\MagentoCredentialPolicyException;
 use App\Services\Connectors\Magento\Exceptions\MagentoPolicyViolationException;
 use App\Services\Connectors\Magento\MagentoAttributeScopeVerifier;
+use App\Services\Intelligence\CustomerIntelligence\MagentoPlatformRuleProvider;
 use App\Services\Mcp\Commerce\Magento\MagentoCatalogReadService;
 use App\Services\Mcp\Commerce\Magento\MagentoProductContentWriteExecutor;
 use App\Services\Mcp\McpAuthorizationService;
@@ -47,8 +49,11 @@ class McpContentProposalService
 
     /**
      * Create (or dry-run preview) a product content update proposal.
+     * Supports strictly mutually exclusive `text_replacements` (HTML-preserving patch mode)
+     * or `proposed_fields` (full-field replacement mode).
      *
      * @param  array<string, mixed>  $proposedFields
+     * @param  list<array<string, mixed>>  $textReplacements
      * @return array<string, mixed>
      */
     public function propose(
@@ -61,8 +66,23 @@ class McpContentProposalService
         bool $dryRun = false,
         ?string $idempotencyKey = null,
         ?string $oauthClientId = null,
+        array $textReplacements = [],
+        bool $confirmMultipleOccurrences = false,
     ): array {
         $this->assertProposalCreateGates($client, $proposer);
+
+        $hasReplacements = $textReplacements !== [];
+        $hasProposedFields = $proposedFields !== [];
+        if ($hasReplacements && $hasProposedFields) {
+            throw new MagentoPolicyViolationException(
+                'Update modes are mutually exclusive: supply either text_replacements or proposed_fields, never both.'
+            );
+        }
+        if (! $hasReplacements && ! $hasProposedFields) {
+            throw new MagentoPolicyViolationException(
+                'Supply either text_replacements or proposed_fields to propose a product content update.'
+            );
+        }
 
         $ctx = $this->contextService->resolveForClient($client);
         $rules = is_array($ctx['rules'] ?? null) ? $ctx['rules'] : [];
@@ -102,14 +122,25 @@ class McpContentProposalService
             throw new MagentoPolicyViolationException("Product SKU [{$cleanSku}] was not found in Adobe Commerce.");
         }
 
-        $validation = $this->proposalValidator->validate(
-            $proposedFields,
-            $rawStore,
-            $rawGlobal,
-            $rules,
-            $policy,
-            $effectiveStore,
-        );
+        $validation = $hasReplacements
+            ? $this->proposalValidator->validateTargetedReplacements(
+                $textReplacements,
+                $rawStore,
+                $rawGlobal,
+                $rules,
+                $policy,
+                $effectiveStore,
+                $confirmMultipleOccurrences,
+                $dryRun,
+            )
+            : $this->proposalValidator->validate(
+                $proposedFields,
+                $rawStore,
+                $rawGlobal,
+                $rules,
+                $policy,
+                $effectiveStore,
+            );
 
         $beforeFields = $this->proposalValidator->extractFields($rawStore);
         $beforeFields['_global_values'] = $this->proposalValidator->extractFields($rawGlobal);
@@ -120,6 +151,7 @@ class McpContentProposalService
                 'created' => false,
                 'dry_run' => $dryRun,
                 'status' => 'validation_failed',
+                'update_mode' => $validation['update_mode'] ?? ($hasReplacements ? 'text_replacements' : 'proposed_fields'),
                 'client_slug' => $client->slug,
                 'sku' => (string) ($rawStore['sku'] ?? $cleanSku),
                 'store_code' => $effectiveStore,
@@ -178,6 +210,7 @@ class McpContentProposalService
                 'created' => false,
                 'dry_run' => true,
                 'status' => 'dry_run_valid',
+                'update_mode' => $validation['update_mode'] ?? 'proposed_fields',
                 'client_slug' => $client->slug,
                 'sku' => (string) ($rawStore['sku'] ?? $cleanSku),
                 'magento_product_id' => $productId,
@@ -187,6 +220,8 @@ class McpContentProposalService
                 'customer_intelligence_fingerprint' => $ctx['customer_intelligence_fingerprint'] ?? null,
                 'baseline_fingerprint' => $baselineFingerprint,
                 'before_and_after' => $this->buildDiffSummary($beforeFields, $validation['sanitized_proposed_values']),
+                'text_diff_summary' => $validation['text_diff_summary'] ?? [],
+                'transformations_disclosed' => $validation['transformations_disclosed'] ?? [],
                 'validation' => $validation,
                 'attribute_scope_snapshot' => $attributeScopeSnapshot,
                 'expires_at' => $expiresAt->toIso8601String(),
@@ -306,13 +341,159 @@ class McpContentProposalService
         $matchesBaseline = hash_equals((string) $proposal->baseline_fingerprint, $liveFp);
         $matchesConfig = ($proposal->config_hash === null && $ctx['config_hash'] === null)
             || ($proposal->config_hash !== null && $ctx['config_hash'] !== null && hash_equals((string) $proposal->config_hash, (string) $ctx['config_hash']));
+        $configDrift = $this->evaluateConfigurationDriftImpact($proposal, $ctx, $liveStore, $liveGlobal);
 
         return [
             'matches_baseline' => $matchesBaseline,
             'matches_config' => $matchesConfig,
+            'config_drift' => $configDrift,
             'expired' => $proposal->isExpired(),
             'live_fields' => $this->proposalValidator->extractFields($liveStore),
             'checked_at' => now()->toIso8601String(),
+        ];
+    }
+
+    /**
+     * Evaluate whether customer configuration drift between proposal creation/approval
+     * and the current active configuration materially affects permissions, validation,
+     * content/store eligibility, security restrictions, or sanitized output meaning.
+     *
+     * @param  array<string, mixed>  $activeCtx
+     * @param  array<string, mixed>  $liveStore
+     * @param  array<string, mixed>  $liveGlobal
+     * @return array<string, mixed>
+     */
+    public function evaluateConfigurationDriftImpact(
+        McpContentProposal $proposal,
+        array $activeCtx,
+        array $liveStore,
+        array $liveGlobal,
+    ): array {
+        $referenceHash = ($proposal->status === McpContentProposal::STATUS_APPROVED && $proposal->approved_config_hash !== null)
+            ? (string) $proposal->approved_config_hash
+            : ($proposal->config_hash !== null ? (string) $proposal->config_hash : null);
+        $activeHash = $activeCtx['config_hash'] !== null ? (string) $activeCtx['config_hash'] : null;
+
+        $hashesMatch = ($referenceHash === null && $activeHash === null)
+            || ($referenceHash !== null && $activeHash !== null && hash_equals($referenceHash, $activeHash));
+
+        if ($hashesMatch) {
+            return [
+                'has_drift' => false,
+                'requires_reapproval' => false,
+                'invalid_under_active_config' => false,
+                'meaning_changed' => false,
+                'material_impacts' => [],
+                'revalidation_blocking_errors' => [],
+            ];
+        }
+
+        $materialImpacts = [];
+        $activeRules = is_array($activeCtx['rules'] ?? null) ? $activeCtx['rules'] : [];
+        $activePolicy = is_array($activeCtx['policy'] ?? null) ? $activeCtx['policy'] : [];
+
+        // Locate historical configuration snapshot for comparison.
+        $histConfig = null;
+        if ($referenceHash !== null) {
+            $histConfig = ClientMcpConfiguration::query()
+                ->forClient($proposal->client_id)
+                ->where('config_hash', $referenceHash)
+                ->first();
+        }
+        if (! $histConfig instanceof ClientMcpConfiguration && $proposal->configuration_version !== null) {
+            $histConfig = ClientMcpConfiguration::query()
+                ->forClient($proposal->client_id)
+                ->where('version', (int) $proposal->configuration_version)
+                ->first();
+        }
+
+        if (! $histConfig instanceof ClientMcpConfiguration) {
+            $materialImpacts[] = 'historical_configuration_missing_fail_closed';
+        } else {
+            $provider = new MagentoPlatformRuleProvider();
+            $histRules = is_array($histConfig->rules_json) ? $histConfig->rules_json : [];
+            $histPolicy = $provider->enforceGlobalPolicyFloor(
+                is_array($histConfig->policy_json) ? $histConfig->policy_json : [],
+                $histRules,
+            );
+
+            // 1. Permissions & approval governance policy changes.
+            foreach (['require_distinct_approver', 'self_approval_exception_user_ids', 'internal_staff_only', 'allowed_user_ids', 'allowed_tools', 'proposals_enabled'] as $pKey) {
+                if (($histPolicy[$pKey] ?? null) !== ($activePolicy[$pKey] ?? null)) {
+                    $materialImpacts[] = "permissions_or_approval_policy_changed:{$pKey}";
+                    break;
+                }
+            }
+
+            // 2. Store-view, SKU, product-type, or changed-field eligibility changes.
+            $changedFields = array_values(array_map('strval', (array) ($proposal->changed_fields_json ?? [])));
+            if (($histPolicy['writable_store_views'] ?? []) !== ($activePolicy['writable_store_views'] ?? [])
+                || ($histPolicy['allowed_write_fields'] ?? []) !== ($activePolicy['allowed_write_fields'] ?? [])
+            ) {
+                $materialImpacts[] = 'content_or_store_eligibility_changed';
+            }
+
+            $histLock = is_array($histRules['write_protection_rules'] ?? null) ? $histRules['write_protection_rules'] : [];
+            $actLock = is_array($activeRules['write_protection_rules'] ?? null) ? $activeRules['write_protection_rules'] : [];
+            if ($histLock !== $actLock) {
+                $materialImpacts[] = 'write_protection_rules_changed';
+            }
+
+            // 3. HTML/CSS security restriction or customer dynamic-pattern changes.
+            if (($histRules['description_formatting'] ?? []) !== ($activeRules['description_formatting'] ?? [])
+                || ($histRules['dynamic_content_patterns'] ?? []) !== ($activeRules['dynamic_content_patterns'] ?? [])
+            ) {
+                $materialImpacts[] = 'security_or_formatting_restrictions_changed';
+            }
+
+            // 4. Mandatory content / SEO / terminology / technical fact rule changes.
+            foreach (['naming_conventions', 'seo_rules', 'terminology_rules', 'required_attributes', 'technical_fact_rules'] as $rKey) {
+                if (($histRules[$rKey] ?? []) !== ($activeRules[$rKey] ?? [])) {
+                    $materialImpacts[] = "validation_rules_changed:{$rKey}";
+                    break;
+                }
+            }
+        }
+
+        // Always revalidate proposal against live Magento product under the new active configuration.
+        $reval = $this->proposalValidator->revalidateProposal(
+            $proposal,
+            $liveStore,
+            $liveGlobal,
+            $activeRules,
+            $activePolicy,
+            (string) $proposal->store_code,
+        );
+
+        $invalidUnderActive = ! $reval['valid'];
+        if ($invalidUnderActive) {
+            $materialImpacts[] = 'live_revalidation_failed_under_active_config';
+        }
+
+        // Verify exact byte-for-byte meaning of sanitized proposed values did not shift.
+        $meaningChanged = false;
+        if ($proposal->proposal_type !== McpContentProposal::TYPE_ROLLBACK) {
+            $origProposed = is_array($proposal->proposed_values_json) ? $proposal->proposed_values_json : [];
+            $newSanitized = is_array($reval['sanitized_proposed_values'] ?? null) ? $reval['sanitized_proposed_values'] : [];
+            foreach ($origProposed as $field => $val) {
+                if (($newSanitized[$field] ?? null) !== $val) {
+                    $meaningChanged = true;
+                    $materialImpacts[] = "approved_content_output_changed:{$field}";
+                }
+            }
+        }
+
+        $materialImpacts = array_values(array_unique($materialImpacts));
+
+        return [
+            'has_drift' => true,
+            'reference_config_hash' => $referenceHash,
+            'active_config_hash' => $activeHash,
+            'requires_reapproval' => $materialImpacts !== [],
+            'invalid_under_active_config' => $invalidUnderActive,
+            'meaning_changed' => $meaningChanged,
+            'material_impacts' => $materialImpacts,
+            'revalidation_blocking_errors' => $reval['blocking_errors'] ?? [],
         ];
     }
 
@@ -347,9 +528,40 @@ class McpContentProposalService
         }
 
         $ctx = $this->contextService->resolveForClient($client);
+        $configDrifted = ! (
+            ($proposal->config_hash === null && $ctx['config_hash'] === null)
+            || ($proposal->config_hash !== null && $ctx['config_hash'] !== null && hash_equals((string) $proposal->config_hash, (string) $ctx['config_hash']))
+        );
+
+        $revalidatedNote = null;
+        if ($configDrifted) {
+            $integration = $proposal->integration ?? $this->resolveAdobeCommerceIntegration($client);
+            $reader = $this->catalogReader->forIntegration($integration);
+            [$liveStore, $liveGlobal] = ClientScopeContext::forClient($client, static fn (): array => [
+                $reader->fetchRawProductUncached($client, $proposal->store_code, $proposal->sku),
+                $reader->fetchRawProductUncached($client, 'all', $proposal->sku),
+            ]);
+            $drift = $this->evaluateConfigurationDriftImpact($proposal, $ctx, $liveStore, $liveGlobal);
+
+            if ($drift['invalid_under_active_config']) {
+                $firstMsg = $drift['revalidation_blocking_errors'][0]['message'] ?? 'Active configuration rules invalidated this proposal.';
+                throw new MagentoPolicyViolationException(
+                    "Cannot approve proposal after configuration change: {$firstMsg}"
+                );
+            }
+
+            if ($drift['meaning_changed']) {
+                throw new MagentoPolicyViolationException(
+                    'Cannot approve proposal: active configuration changes alter the sanitized proposed output bytes. Create a fresh proposal against current rules.'
+                );
+            }
+
+            $revalidatedNote = 'Revalidated against active config v' . ($ctx['configuration_version'] ?? '?') . ' before approval.';
+        }
+
         $cleanNotes = $notes !== null ? mb_substr(trim($notes), 0, 2000) : null;
 
-        DB::transaction(function () use ($proposal, $approver, $ctx, $cleanNotes): void {
+        DB::transaction(function () use ($proposal, $approver, $ctx, $cleanNotes, $revalidatedNote): void {
             $locked = McpContentProposal::query()->whereKey($proposal->id)->lockForUpdate()->firstOrFail();
             if ($locked->status !== McpContentProposal::STATUS_PENDING_APPROVAL) {
                 throw new AuthorizationException("Proposal status changed concurrently to [{$locked->status}].");
@@ -363,7 +575,10 @@ class McpContentProposalService
             $locked->approved_at = now();
             $locked->approved_baseline_fingerprint = $locked->baseline_fingerprint;
             $locked->approved_config_hash = $ctx['config_hash'];
-            $locked->appendHistoryEvent('approved', $approver, 'Proposal explicitly approved in Forge.', ['notes' => $cleanNotes]);
+            $locked->appendHistoryEvent('approved', $approver, 'Proposal explicitly approved in Forge.', array_filter([
+                'notes' => $cleanNotes,
+                'config_revalidation' => $revalidatedNote,
+            ]));
             $locked->save();
         });
 
@@ -449,6 +664,71 @@ class McpContentProposalService
             throw new AuthorizationException('Original approval record is no longer valid under current RBAC/policy.');
         }
 
+        // Enforce material configuration drift gate BEFORE acquiring write lock or issuing Magento PUT.
+        $ctx = $this->contextService->resolveForClient($client);
+        $integration = $proposal->integration ?? $this->resolveAdobeCommerceIntegration($client);
+        $reader = $this->catalogReader->forIntegration($integration);
+
+        $approvedHash = $proposal->approved_config_hash ?? $proposal->config_hash;
+        $activeHash = $ctx['config_hash'];
+        $configChangedSinceApproval = ! (
+            ($approvedHash === null && $activeHash === null)
+            || ($approvedHash !== null && $activeHash !== null && hash_equals((string) $approvedHash, (string) $activeHash))
+        );
+
+        if ($configChangedSinceApproval) {
+            [$liveStore, $liveGlobal] = ClientScopeContext::forClient($client, static fn (): array => [
+                $reader->fetchRawProductUncached($client, $proposal->store_code, $proposal->sku),
+                $reader->fetchRawProductUncached($client, 'all', $proposal->sku),
+            ]);
+            $drift = $this->evaluateConfigurationDriftImpact($proposal, $ctx, $liveStore, $liveGlobal);
+
+            if ($drift['requires_reapproval']) {
+                $impactList = implode(', ', $drift['material_impacts']);
+                if ($drift['invalid_under_active_config']) {
+                    $reason = 'Active customer configuration invalidated this proposal prior to publication (' . $impactList . ').';
+                    $proposal->status = McpContentProposal::STATUS_FAILED;
+                    $proposal->failure_reason = $reason;
+                    $proposal->appendHistoryEvent('config_drift_blocked', $publisher, $reason, ['impacts' => $drift['material_impacts']]);
+                    $proposal->save();
+
+                    $this->usageTracker->recordAuditEvent(
+                        eventType: 'mcp_content_config_drift_blocked',
+                        status: 'error',
+                        httpStatus: 422,
+                        client: $client,
+                        user: $publisher,
+                        errorCode: 'config_drift_validation_failed',
+                        params: ['proposal_uuid' => $proposal->uuid, 'impacts' => $drift['material_impacts']],
+                    );
+
+                    throw new AuthorizationException($reason);
+                }
+
+                $reason = "Customer configuration changed materially after approval ({$impactList}); revalidation and renewed human approval are required before publication.";
+                $proposal->status = McpContentProposal::STATUS_PENDING_APPROVAL;
+                $proposal->approved_by_user_id = null;
+                $proposal->approved_at = null;
+                $proposal->approved_config_hash = null;
+                $proposal->approved_baseline_fingerprint = null;
+                $proposal->failure_reason = $reason;
+                $proposal->appendHistoryEvent('reapproval_required_config_drift', $publisher, $reason, ['impacts' => $drift['material_impacts']]);
+                $proposal->save();
+
+                $this->usageTracker->recordAuditEvent(
+                    eventType: 'mcp_content_reapproval_required_config_drift',
+                    status: 'blocked',
+                    httpStatus: 409,
+                    client: $client,
+                    user: $publisher,
+                    errorCode: 'config_drift_reapproval_required',
+                    params: ['proposal_uuid' => $proposal->uuid, 'impacts' => $drift['material_impacts']],
+                );
+
+                throw new AuthorizationException($reason);
+            }
+        }
+
         $lockToken = (string) Str::uuid();
         $acquired = DB::table('mcp_content_proposals')
             ->where('id', $proposal->id)
@@ -478,8 +758,7 @@ class McpContentProposalService
         }
 
         $proposal->refresh();
-        $ctx = $this->contextService->resolveForClient($client);
-        $integration = $proposal->integration ?? $this->resolveAdobeCommerceIntegration($client);
+        // Reuse refreshed $ctx and $integration above execution lock.
 
         try {
             $result = ClientScopeContext::forClient(
@@ -791,6 +1070,9 @@ class McpContentProposalService
             'store_code' => $proposal->store_code,
             'changed_fields' => $changedFields,
             'before_and_after' => $this->buildDiffSummary($before, $proposed),
+            'update_mode' => is_array($proposal->validation_result_json) ? ($proposal->validation_result_json['update_mode'] ?? 'proposed_fields') : 'proposed_fields',
+            'text_diff_summary' => is_array($proposal->validation_result_json) ? ($proposal->validation_result_json['text_diff_summary'] ?? []) : [],
+            'transformations_disclosed' => is_array($proposal->validation_result_json) ? ($proposal->validation_result_json['transformations_disclosed'] ?? []) : [],
             'validation' => $proposal->validation_result_json,
             'attribute_scope_snapshot' => $proposal->attribute_scope_snapshot_json,
             'configuration_version' => $proposal->configuration_version,

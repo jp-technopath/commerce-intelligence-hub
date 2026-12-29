@@ -122,4 +122,121 @@ class TranspartsPilotConfigurationBuilder
 
         return $config->fresh();
     }
+
+    /**
+     * Build the Phase 4A.1 Transparts configuration payload (`v8`) locally without mutating persisted state.
+     *
+     * Adds configurable dynamic year-selection HTML/CSS preservation (`dynamic_content_patterns`),
+     * 6-layer spelling/quality advisories with automotive drivetrain vocabulary protection,
+     * child SEO metadata year & SKU identifier inconsistency checks, and natural-language proposal guidance.
+     *
+     * @return array{
+     *     knowledge: array<string, mixed>,
+     *     rules: array<string, mixed>,
+     *     policy: array<string, mixed>,
+     *     previous_active_version: int|null,
+     *     next_version: int,
+     *     change_summary: string
+     * }
+     */
+    public function buildV8Payload(Client $client): array
+    {
+        $v7 = $this->buildV7Payload($client);
+        $knowledge = $v7['knowledge'];
+        $rules = $v7['rules'];
+        $policy = $v7['policy'];
+
+        $terminology = is_array($knowledge['terminology'] ?? null) ? $knowledge['terminology'] : [];
+        $terminology['Dynamic Year-Selection Content (TPS/TPD)'] = '[VERIFIED on R26008CS1 & 025903HP_DLX, TPF-51 Round 2] Transparts uses scoped `.tps-default`/`.tps-var-*` and `.tpd-default`/`.tpd-var-*` CSS `body:has(...)` blocks to toggle fitment descriptions per variation option or child ID. Never overwrite or rewrite these containers with full-field replacements; use text_replacements to patch visible text safely while preserving the dynamic HTML/CSS structure.';
+        $knowledge['terminology'] = $terminology;
+        $knowledge['variation_guidance'] = 'Always inspect configurable child prices, dropdown year labels, child descriptions, and child SEO metadata together before summarizing catalog health or proposing edits.';
+        $knowledge['content_guidelines'] = array_values(array_unique(array_merge(
+            (array) ($knowledge['content_guidelines'] ?? []),
+            [
+                'Use propose_product_content_update in text_replacements mode for spelling or targeted copy fixes inside existing HTML, inline styles, PageBuilder containers, and .tps-var/.tpd-var dynamic blocks.',
+                'Never modify product SKUs, casting numbers (e.g. 13-52), fitment years, or mechanical specs unless explicitly confirmed against verified Magento attributes.',
+                'Always run dry_run=true preview first, explain diffs and warnings to the user, and obtain explicit confirmation before creating a pending Forge proposal.',
+            ],
+        )));
+
+        $rules['dynamic_content_patterns'] = [
+            'enabled' => true,
+            'pattern_label' => 'Transparts Dynamic Variation Visibility Blocks',
+            'allowed_wrapper_class_prefixes' => ['tps-default', 'tps-var', 'tpd-default', 'tpd-var'],
+            'allowed_css_selector_prefixes' => ['.tps-default', '.tps-var', '.tpd-default', '.tpd-var'],
+            'allowed_css_properties' => ['display'],
+            'block_full_field_overwrite' => true,
+        ];
+
+        $rules['catalog_inconsistency_rules'] = [
+            'enabled' => true,
+            'variation_price_spread_ratio_threshold' => 2.0,
+            'check_variation_year_range_mismatch' => true,
+            'check_metadata_year_range_mismatch' => true,
+            'check_child_sku_metadata_mismatch' => true,
+            'resolve_configurable_option_labels' => true,
+            'check_brand_title_description_conflict' => true,
+        ];
+
+        $rules['spelling_and_quality_rules'] = [
+            'enabled' => true,
+            'industry_vertical' => 'automotive_drivetrain',
+            'approved_brands' => [
+                'Raybestos', 'Alto', 'BorgWarner', 'Sonnax', 'Transtec', 'Superior', 'TransGo',
+                'Exedy', 'Luk', 'Tremec', 'Timken', 'Koyo', 'Nachi', 'Muncie', 'Getrag',
+                'Aisin', 'Allison', 'Dana', 'Spicer', 'New Process', 'New Venture',
+                'Motorcraft', 'ACDelco', 'Mopar', 'Transparts', 'Norcal',
+            ],
+            'approved_custom_words' => [
+                'worldclass', 'non-world', 'tailhousing', 'bellhousing', 'mainshaft',
+                'countershaft', 'synchro', 'synchros', 'detent', 'sprag', 'kolene',
+                'kevlar', 'positraction', 'hydramatic', 'torqueflite', 'powerglide', 'transaxle',
+            ],
+        ];
+
+        $policy['allowed_tools'] = array_values(array_unique(array_merge(
+            (array) ($policy['allowed_tools'] ?? McpCatalogRuleValidator::READ_TOOLS),
+            McpCatalogRuleValidator::WRITE_PROPOSAL_TOOLS,
+        )));
+
+        $validated = $this->validator->validateConfiguration([
+            'knowledge' => $knowledge,
+            'rules' => $rules,
+            'policy' => $policy,
+        ], allowPolicyOverrides: true);
+
+        return [
+            'knowledge' => $validated['knowledge'],
+            'rules' => $validated['rules'],
+            'policy' => $validated['policy'],
+            'previous_active_version' => $v7['previous_active_version'],
+            'next_version' => $v7['next_version'],
+            'change_summary' => 'Phase 4A.1 (TPF-51 R2): Enable dynamic .tps-var/.tpd-var preservation, 6-layer automotive spelling advisories, and child metadata year/SKU conflict checks; writes remain disabled.',
+        ];
+    }
+
+    /**
+     * Create and activate v8 for isolated local/testing verification ONLY.
+     */
+    public function createAndActivateV8(Client $client, User $actor): ClientMcpConfiguration
+    {
+        $payload = $this->buildV8Payload($client);
+
+        $config = ClientMcpConfiguration::create([
+            'client_id' => $client->id,
+            'version' => $payload['next_version'],
+            'schema_version' => '1.2',
+            'status' => ClientMcpConfiguration::STATUS_DRAFT,
+            'knowledge_json' => $payload['knowledge'],
+            'rules_json' => $payload['rules'],
+            'policy_json' => $payload['policy'],
+            'change_summary' => $payload['change_summary'],
+            'previous_active_version' => $payload['previous_active_version'],
+            'created_by' => $actor->id,
+        ]);
+
+        $config->activate($actor);
+
+        return $config->fresh();
+    }
 }

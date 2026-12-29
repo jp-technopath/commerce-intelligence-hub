@@ -14,6 +14,12 @@
     $warnings = (array) ($validation['warnings'] ?? []);
     $techCheck = is_array($validation['technical_fact_check'] ?? null) ? $validation['technical_fact_check'] : [];
     $pbDetected = (array) ($validation['pagebuilder_detected_fields'] ?? []);
+    $dynamicDetected = (array) ($validation['dynamic_content_detected_fields'] ?? []);
+    $updateMode = (string) ($validation['update_mode'] ?? ($proposal->proposal_type === \App\Models\McpContentProposal::TYPE_ROLLBACK ? 'rollback' : 'proposed_fields'));
+    $textDiffSummary = (array) ($validation['text_diff_summary'] ?? []);
+    $transformationsDisclosed = (array) ($validation['transformations_disclosed'] ?? []);
+    $valCategories = is_array($validation['validation_categories'] ?? null) ? $validation['validation_categories'] : [];
+    $existingLegacyIssues = (array) ($valCategories['existing_legacy_content_issues'] ?? []);
     $scopeSnapshot = is_array($proposal->attribute_scope_snapshot_json) ? $proposal->attribute_scope_snapshot_json : [];
     $clientWritesActive = $proposal->client?->isMcpWritesEnabled() ?? false;
 
@@ -36,6 +42,16 @@
             {{ $proposal->rationale ?: 'No rationale supplied by proposer.' }}
         </div>
         <div class="mt-2 flex flex-wrap gap-4 text-xs text-gray-500 dark:text-gray-400">
+            <span>
+                <strong>Update Mode:</strong>
+                @if ($updateMode === 'text_replacements')
+                    Targeted HTML-Preserving Patch (surrounding HTML/CSS/PageBuilder preserved byte-for-byte)
+                @elseif ($updateMode === 'rollback')
+                    Exact Original Content Rollback
+                @else
+                    Full-Field Replacement
+                @endif
+            </span>
             <span><strong>Config Version:</strong> {{ $proposal->configuration_version ? 'v' . $proposal->configuration_version : 'Default Neutral Policy' }}</span>
             <span><strong>Storefront View:</strong> {{ $proposal->store_code }}</span>
             @if ($proposal->customer_intelligence_fingerprint)
@@ -82,8 +98,67 @@
         @endif
 
         @if ($pbDetected !== [])
-            <div class="rounded-md bg-red-50 p-3 text-red-800 dark:bg-red-950/40 dark:text-red-200">
-                <strong>PageBuilder Protection Active:</strong> Magento PageBuilder or CMS directives were detected on: {{ implode(', ', $pbDetected) }}.
+            <div class="rounded-md {{ $updateMode === 'text_replacements' || $updateMode === 'rollback' ? 'bg-blue-50 text-blue-800 dark:bg-blue-950/40 dark:text-blue-200' : 'bg-red-50 text-red-800 dark:bg-red-950/40 dark:text-red-200' }} p-3">
+                <strong>PageBuilder Markup Detected:</strong>
+                Magento PageBuilder or CMS containers were detected on [{{ implode(', ', $pbDetected) }}].
+                @if ($updateMode === 'text_replacements')
+                    Safe targeted visible-text replacement leaves PageBuilder layouts and attributes untouched.
+                @elseif ($updateMode === 'rollback')
+                    Rollback restores the captured original PageBuilder source bytes verified free of executable hazards.
+                @else
+                    Plain full-field replacement is blocked to protect PageBuilder layout structure.
+                @endif
+            </div>
+        @endif
+
+        @if ($dynamicDetected !== [])
+            <div class="rounded-md bg-blue-50 p-3 text-blue-800 dark:bg-blue-950/40 dark:text-blue-200">
+                <strong>Customer Dynamic Variation HTML/CSS Preserved:</strong>
+                Dynamic variation blocks were detected on [{{ implode(', ', $dynamicDetected) }}] and preserved intact outside targeted visible-text edits.
+            </div>
+        @endif
+
+        @if ($existingLegacyIssues !== [])
+            <div class="rounded-md bg-gray-50 p-3 text-gray-700 dark:bg-gray-800/70 dark:text-gray-200 space-y-1">
+                <div class="font-semibold">Existing Legacy Content Notes (Non-Blocking for Targeted Patches)</div>
+                <ul class="list-disc pl-5 space-y-0.5 text-xs">
+                    @foreach ($existingLegacyIssues as $leg)
+                        <li>{{ is_array($leg) ? ($leg['message'] ?? '') : (string) $leg }}</li>
+                    @endforeach
+                </ul>
+            </div>
+        @endif
+
+        @if ($transformationsDisclosed !== [])
+            <div class="rounded-md bg-amber-50 p-3 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200 space-y-1">
+                <div class="font-semibold">HTML Normalization / Content Transformations Disclosed</div>
+                <ul class="list-disc pl-5 space-y-0.5 text-xs">
+                    @foreach ($transformationsDisclosed as $tx)
+                        <li>{{ is_array($tx) ? ($tx['detail'] ?? ($tx['type'] ?? '')) : (string) $tx }}</li>
+                    @endforeach
+                </ul>
+            </div>
+        @endif
+
+        @if ($textDiffSummary !== [])
+            <div class="rounded-md border border-primary-200 bg-primary-50/40 p-3 dark:border-primary-900 dark:bg-primary-950/20 space-y-2">
+                <div class="font-semibold text-primary-900 dark:text-primary-200">Targeted Text Patch Hunks</div>
+                @foreach ($textDiffSummary as $td)
+                    <div class="text-xs space-y-1">
+                        <div>
+                            <span class="font-semibold">{{ $td['field'] ?? '' }}</span>
+                            ({{ $td['matched_count'] ?? 1 }} occurrence(s), mode: <code>{{ $td['occurrence_mode'] ?? 'single' }}</code>, outside bytes exact: <strong>{{ ! empty($td['outside_bytes_preserved_exact']) ? 'Yes' : 'No' }}</strong>):
+                            <code>{{ $td['find'] ?? '' }}</code> &rarr; <code>{{ $td['replace'] ?? '' }}</code>
+                        </div>
+                        @foreach ((array) ($td['hunks'] ?? []) as $hk)
+                            <div class="rounded bg-white/80 dark:bg-gray-900/70 p-2 border border-gray-200 dark:border-gray-700">
+                                <div class="text-[11px] text-gray-500">Container: <code>{{ $hk['container'] ?? 'root' }}</code> (byte {{ $hk['byte_offset'] ?? 0 }})</div>
+                                <div class="text-red-700 dark:text-red-300">- {{ $hk['before_snippet'] ?? '' }}</div>
+                                <div class="text-green-700 dark:text-green-300">+ {{ $hk['after_snippet'] ?? '' }}</div>
+                            </div>
+                        @endforeach
+                    </div>
+                @endforeach
             </div>
         @endif
 

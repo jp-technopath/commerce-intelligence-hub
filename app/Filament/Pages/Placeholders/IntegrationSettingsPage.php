@@ -11,6 +11,11 @@ class IntegrationSettingsPage extends BasePlaceholderPage
     protected static ?string $title = 'Platform Integration Settings';
     protected static ?string $slug = 'administration/integration-settings';
 
+    public static function getRequiredPermission(): ?string
+    {
+        return 'integrations.view_any';
+    }
+
     public function getModuleTitle(): string
     {
         return 'Integration Settings';

@@ -11,6 +11,11 @@ class AiSpendPage extends BasePlaceholderPage
     protected static ?string $title = 'AI Spend & Model Usage';
     protected static ?string $slug = 'financials/ai-spend';
 
+    public static function getRequiredPermission(): ?string
+    {
+        return 'financials.view_internal';
+    }
+
     public function getModuleTitle(): string
     {
         return 'AI Spend & Usage';

@@ -106,11 +106,14 @@ class McpPhase3ContentProposalAndWriteSecurityTest extends TestCase
         $this->readOnlyUser = User::factory()->create(['email' => 'noor@technopath.co', 'name' => 'Noor ReadOnly', 'is_admin' => true]);
 
         $proposerRole = Role::where('name', Role::ROLE_MCP_CONTENT_PROPOSER)->firstOrFail();
+        $analystRole = Role::where('name', Role::ROLE_ANALYST)->firstOrFail();
         $approverRole = Role::where('name', Role::ROLE_MCP_CONTENT_APPROVER)->firstOrFail();
         $publisherRole = Role::where('name', Role::ROLE_MCP_CONTENT_PUBLISHER)->firstOrFail();
         $poRole = Role::where('name', Role::ROLE_PRODUCT_OWNER)->firstOrFail();
         $superAdminRole = Role::where('name', Role::ROLE_SUPER_ADMIN)->firstOrFail();
 
+        // Grant proposer explicit internal staff role (analyst) plus tenant-scoped mcp_content_proposer.
+        UserRoleAssignment::create(['user_id' => $this->proposer->id, 'role_id' => $analystRole->id, 'client_id' => null, 'is_active' => true]);
         UserRoleAssignment::create(['user_id' => $this->proposer->id, 'role_id' => $proposerRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
         UserRoleAssignment::create(['user_id' => $this->approver->id, 'role_id' => $approverRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
         UserRoleAssignment::create(['user_id' => $this->publisher->id, 'role_id' => $publisherRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);

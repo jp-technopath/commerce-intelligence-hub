@@ -66,6 +66,20 @@ class BusinessInitiativesUiAndLifecycleTest extends TestCase
             'platform_type' => 'Magento',
             'status'        => 'active',
         ]);
+
+        $analystRole = Role::where('name', Role::ROLE_ANALYST)->firstOrFail();
+        UserRoleAssignment::create([
+            'user_id'   => $this->salesUser->id,
+            'role_id'   => $analystRole->id,
+            'client_id' => $this->goldkamp->id,
+            'is_active' => true,
+        ]);
+        UserRoleAssignment::create([
+            'user_id'   => $this->salesUser->id,
+            'role_id'   => $analystRole->id,
+            'client_id' => $this->cambro->id,
+            'is_active' => true,
+        ]);
     }
 
     public function test_business_initiatives_widget_renders_consolidated_initiatives(): void

@@ -653,8 +653,8 @@ class BusinessOpportunityEngineTest extends TestCase
 
     public function test_finding_lifecycle_transitions_record_audit_trail_and_attribution(): void
     {
-        $admin = \App\Models\User::factory()->create(['name' => 'Admin Reviewer']);
-        $lead = \App\Models\User::factory()->create(['name' => 'Account Executive']);
+        $admin = \App\Models\User::factory()->create(['name' => 'Admin Reviewer', 'is_admin' => true]);
+        $lead = \App\Models\User::factory()->create(['name' => 'Account Executive', 'is_admin' => true]);
 
         $finding = Finding::create([
             'client_id'                  => $this->client->id,

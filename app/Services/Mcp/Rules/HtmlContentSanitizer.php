@@ -33,12 +33,25 @@ class HtmlContentSanitizer
     /**
      * Validate and normalize plain-text fields (name, meta_title, meta_description).
      *
-     * @return array{sanitized: string, violations: list<array{rule: string, field: string, message: string}>}
+     * @return array{
+     *     sanitized: string,
+     *     violations: list<array{rule: string, field: string, message: string}>,
+     *     transformations_disclosed: list<array{type: string, field: string, detail: string}>
+     * }
      */
     public function sanitizePlainText(string $field, string $value): array
     {
         $clean = (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', trim($value));
         $violations = [];
+        $transformations = [];
+
+        if ($clean !== $value) {
+            $transformations[] = [
+                'type' => 'plain_text_trimmed_or_control_chars_removed',
+                'field' => $field,
+                'detail' => "Outer whitespace or control characters were normalized on plain-text field [{$field}].",
+            ];
+        }
 
         if (preg_match('/<[^>]+>|<!--|-->/', $clean) === 1) {
             $violations[] = [
@@ -59,16 +72,22 @@ class HtmlContentSanitizer
         return [
             'sanitized' => $clean,
             'violations' => $violations,
+            'transformations_disclosed' => $transformations,
         ];
     }
 
     /**
      * Validate and sanitize rich HTML descriptions (short_description, description).
      * Blocks dangerous tags, event handlers, scriptable URIs, inline CSS, and Magento directives.
+     * Always discloses any DOM normalization, attribute stripping, or entity changes.
      *
      * @param  list<string>|null  $allowedTags
      * @param  list<string>  $forbiddenPatterns
-     * @return array{sanitized: string, violations: list<array{rule: string, field: string, message: string}>}
+     * @return array{
+     *     sanitized: string,
+     *     violations: list<array{rule: string, field: string, message: string}>,
+     *     transformations_disclosed: list<array{type: string, field: string, detail: string}>
+     * }
      */
     public function sanitizeHtml(
         string $field,
@@ -79,6 +98,15 @@ class HtmlContentSanitizer
     ): array {
         $clean = (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', trim($html));
         $violations = [];
+        $transformations = [];
+
+        if ($clean !== $html) {
+            $transformations[] = [
+                'type' => 'outer_whitespace_or_control_chars_removed',
+                'field' => $field,
+                'detail' => "Outer whitespace or control characters were stripped on [{$field}].",
+            ];
+        }
 
         if (preg_match('/\{\{.*?\}\}/s', $clean) === 1 || preg_match('/<!--\s*\/?\s*ko\b/i', $clean) === 1) {
             $violations[] = [
@@ -137,6 +165,7 @@ class HtmlContentSanitizer
             return [
                 'sanitized' => $clean,
                 'violations' => $violations,
+                'transformations_disclosed' => $transformations,
             ];
         }
 
@@ -144,7 +173,12 @@ class HtmlContentSanitizer
             ? array_values(array_diff(array_map('strtolower', $allowedTags), self::FORBIDDEN_TAGS))
             : self::DEFAULT_ALLOWED_TAGS;
 
-        $normalizedHtml = $this->filterDomHtml($clean, $effectiveTags, $disallowedTagsFound);
+        $transformMeta = [
+            'stripped_attributes' => [],
+            'removed_comments' => 0,
+            'rel_added' => false,
+        ];
+        $normalizedHtml = $this->filterDomHtml($clean, $effectiveTags, $disallowedTagsFound, false, $transformMeta);
         if ($disallowedTagsFound !== []) {
             $violations[] = [
                 'rule' => 'description_formatting.allowed_html_tags',
@@ -153,9 +187,39 @@ class HtmlContentSanitizer
             ];
         }
 
+        if ($transformMeta['stripped_attributes'] !== []) {
+            $transformations[] = [
+                'type' => 'attributes_stripped',
+                'field' => $field,
+                'detail' => 'Full-field HTML sanitizer removed attribute(s): ' . implode(', ', array_unique($transformMeta['stripped_attributes'])) . '.',
+            ];
+        }
+        if ($transformMeta['removed_comments'] > 0) {
+            $transformations[] = [
+                'type' => 'html_comments_removed',
+                'field' => $field,
+                'detail' => "Removed {$transformMeta['removed_comments']} HTML comment node(s).",
+            ];
+        }
+        if ($transformMeta['rel_added']) {
+            $transformations[] = [
+                'type' => 'link_rel_enforced',
+                'field' => $field,
+                'detail' => 'Added rel="noopener noreferrer" on anchor link(s).',
+            ];
+        }
+        if ($normalizedHtml !== $clean) {
+            $transformations[] = [
+                'type' => 'dom_html_normalized',
+                'field' => $field,
+                'detail' => "DOMDocument normalized HTML serialization/entities (e.g. CRLF, &nbsp;, or whitespace) on [{$field}]. Use text_replacements mode if byte-exact source preservation is required.",
+            ];
+        }
+
         return [
             'sanitized' => $normalizedHtml,
             'violations' => $violations,
+            'transformations_disclosed' => $transformations,
         ];
     }
 
@@ -178,12 +242,14 @@ class HtmlContentSanitizer
     /**
      * @param  list<string>  $allowedTags
      * @param  list<string>  $disallowedTagsFound
+     * @param  array<string, mixed>  $transformMeta
      */
     private function filterDomHtml(
         string $html,
         array $allowedTags,
         ?array &$disallowedTagsFound = [],
         bool $stripUnknownTags = false,
+        array &$transformMeta = [],
     ): string {
         $disallowedTagsFound = [];
         $doc = new DOMDocument('1.0', 'UTF-8');
@@ -199,7 +265,7 @@ class HtmlContentSanitizer
             return strip_tags($html);
         }
 
-        $this->walkAndCleanNode($doc, $root, $allowedTags, $disallowedTagsFound, $stripUnknownTags);
+        $this->walkAndCleanNode($doc, $root, $allowedTags, $disallowedTagsFound, $stripUnknownTags, $transformMeta);
 
         $out = '';
         foreach ($root->childNodes as $child) {
@@ -212,6 +278,7 @@ class HtmlContentSanitizer
     /**
      * @param  list<string>  $allowedTags
      * @param  list<string>  $disallowedTagsFound
+     * @param  array<string, mixed>  $transformMeta
      */
     private function walkAndCleanNode(
         DOMDocument $doc,
@@ -219,6 +286,7 @@ class HtmlContentSanitizer
         array $allowedTags,
         array &$disallowedTagsFound,
         bool $stripUnknownTags,
+        array &$transformMeta = [],
     ): void {
         $children = [];
         foreach ($node->childNodes as $child) {
@@ -228,6 +296,7 @@ class HtmlContentSanitizer
         foreach ($children as $child) {
             if ($child->nodeType === XML_COMMENT_NODE) {
                 $node->removeChild($child);
+                $transformMeta['removed_comments'] = ((int) ($transformMeta['removed_comments'] ?? 0)) + 1;
 
                 continue;
             }
@@ -253,7 +322,7 @@ class HtmlContentSanitizer
                 }
 
                 if ($stripUnknownTags) {
-                    $this->walkAndCleanNode($doc, $child, $allowedTags, $disallowedTagsFound, $stripUnknownTags);
+                    $this->walkAndCleanNode($doc, $child, $allowedTags, $disallowedTagsFound, $stripUnknownTags, $transformMeta);
                     while ($child->firstChild !== null) {
                         $node->insertBefore($child->firstChild, $child);
                     }
@@ -276,6 +345,7 @@ class HtmlContentSanitizer
                     $isSafeHref = str_starts_with(strtolower($href), 'https://') || (str_starts_with($href, '/') && ! str_starts_with($href, '//'));
                     if (! $isSafeHref) {
                         $child->removeAttribute($attrName);
+                        $transformMeta['stripped_attributes'][] = "{$tag}@{$attrName}";
                     }
 
                     continue;
@@ -286,13 +356,17 @@ class HtmlContentSanitizer
                 }
 
                 $child->removeAttribute($attrName);
+                $transformMeta['stripped_attributes'][] = "{$tag}@{$attrName}";
             }
 
             if ($tag === 'a' && $child->hasAttribute('href')) {
+                if ($child->getAttribute('rel') !== 'noopener noreferrer') {
+                    $transformMeta['rel_added'] = true;
+                }
                 $child->setAttribute('rel', 'noopener noreferrer');
             }
 
-            $this->walkAndCleanNode($doc, $child, $allowedTags, $disallowedTagsFound, $stripUnknownTags);
+            $this->walkAndCleanNode($doc, $child, $allowedTags, $disallowedTagsFound, $stripUnknownTags, $transformMeta);
         }
     }
 }

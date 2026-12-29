@@ -16,6 +16,7 @@ class Role extends Model
     public const ROLE_ANALYST = 'analyst';
     public const ROLE_CLIENT_USER = 'client_user';
     public const ROLE_ENGINEER = 'engineer';
+    public const ROLE_OPERATIONS_FINANCE = 'operations_finance';
     public const ROLE_MCP_CONTENT_PROPOSER = 'mcp_content_proposer';
     public const ROLE_MCP_CONTENT_REVIEWER = 'mcp_content_reviewer';
     public const ROLE_MCP_CONTENT_APPROVER = 'mcp_content_approver';
@@ -32,6 +33,7 @@ class Role extends Model
         'Super Admin',
         self::ROLE_ENGINEER,
         self::ROLE_ANALYST,
+        self::ROLE_OPERATIONS_FINANCE,
     ];
 
     /**

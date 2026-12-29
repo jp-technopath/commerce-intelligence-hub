@@ -126,15 +126,7 @@ class McpAuthorizationService
         $policy = is_array($activeConfig?->policy_json) ? $activeConfig->policy_json : [];
 
         if (! empty($policy['internal_staff_only'])) {
-            $email = strtolower(trim((string) ($user->email ?? '')));
-            $atPos = strrpos($email, '@');
-            $domain = $atPos !== false ? substr($email, $atPos + 1) : '';
-            $allowedDomains = array_map(
-                static fn ($d): string => strtolower(trim((string) $d)),
-                (array) config('mcp.internal_staff_domains', ['technopath.co']),
-            );
-
-            if ($domain === '' || ! in_array($domain, $allowedDomains, true)) {
+            if (! $user->isInternalStaff() || ! $user->hasInternalEmailDomain()) {
                 return false;
             }
         }
@@ -165,6 +157,13 @@ class McpAuthorizationService
      */
     public function userHasMcpPermission(User $user, Client $client, string $permission): bool
     {
+        if (in_array($permission, ['mcp.catalog_read', 'mcp.diagnostics'], true)) {
+            $effectiveClient = $client->exists ? ($client->fresh() ?? $client) : $client;
+            if (! (bool) config('mcp.enabled', true) || ! $effectiveClient->isMcpEnabled()) {
+                return false;
+            }
+        }
+
         if (! $this->isUserAuthorizedForClient($user, $client)) {
             return false;
         }

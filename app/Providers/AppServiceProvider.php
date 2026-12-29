@@ -181,9 +181,24 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(ClientMeeting::class, ClientMeetingPolicy::class);
         Gate::policy(DevelopmentRequest::class, DevelopmentRequestPolicy::class);
 
-        // Bypass all permission checks for users with Super Admin privileges
-        Gate::before(function ($user, $ability) {
-            return $user->isSuperAdmin() ? true : null;
+        // Bypass non-MCP permission checks for explicit Super Admins only.
+        // Global administrative privileges must NEVER override MCP customer isolation,
+        // approval separation, or write/publication governance.
+        Gate::before(function ($user, string $ability, array $arguments = []) {
+            if (str_starts_with($ability, 'mcp.')) {
+                if (! $user instanceof User) {
+                    return false;
+                }
+
+                $clientArg = $arguments[0] ?? null;
+                $clientId = $clientArg instanceof Client
+                    ? (int) $clientArg->id
+                    : (is_numeric($clientArg) ? (int) $clientArg : null);
+
+                return $user->hasPermission($ability, $clientId);
+            }
+
+            return $user instanceof User && $user->isSuperAdmin() ? true : null;
         });
 
         // Register dynamic gates for permissions with optional scope arguments

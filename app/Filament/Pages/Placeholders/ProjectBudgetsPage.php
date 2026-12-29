@@ -11,6 +11,11 @@ class ProjectBudgetsPage extends BasePlaceholderPage
     protected static ?string $title = 'Project Budgets';
     protected static ?string $slug = 'financials/budgets';
 
+    public static function getRequiredPermission(): ?string
+    {
+        return 'financials.view_internal';
+    }
+
     public function getModuleTitle(): string
     {
         return 'Project Budgets';

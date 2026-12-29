@@ -31,6 +31,7 @@ class EngineerDashboardMeetingReadinessTest extends TestCase
             'name' => 'Jean Paul Hanna',
             'email' => 'jp@technopath.co',
             'password' => Hash::make('password123'),
+            'is_admin' => true,
         ]);
 
         $this->client = Client::create([

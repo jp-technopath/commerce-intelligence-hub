@@ -35,6 +35,45 @@ class UserRoleAssignment extends Model
         'is_active'      => 'boolean',
     ];
 
+    protected static function booted(): void
+    {
+        static::updating(function (self $assignment): void {
+            $wasActive = (bool) $assignment->getOriginal('is_active');
+            $origRoleId = (int) $assignment->getOriginal('role_id');
+            $origClientId = $assignment->getOriginal('client_id');
+
+            $isDeactivating = $wasActive && ! $assignment->is_active;
+            $isChangingRole = $wasActive && (int) $assignment->role_id !== $origRoleId;
+            $isScopingToClient = $wasActive && $origClientId === null && $assignment->client_id !== null;
+
+            if (($isDeactivating || $isChangingRole || $isScopingToClient) && $origClientId === null) {
+                $origRoleName = Role::query()->whereKey($origRoleId)->value('name');
+                if (in_array($origRoleName, [Role::ROLE_SUPER_ADMIN, 'Super Admin'], true)) {
+                    $ownerUser = User::query()->find($assignment->user_id);
+                    if (! $ownerUser?->is_admin) {
+                        User::assertRemainsAtLeastOneSuperAdmin(
+                            excludingAssignmentId: (int) $assignment->id,
+                        );
+                    }
+                }
+            }
+        });
+
+        static::deleting(function (self $assignment): void {
+            if ($assignment->is_active && $assignment->client_id === null) {
+                $roleName = Role::query()->whereKey($assignment->role_id)->value('name');
+                if (in_array($roleName, [Role::ROLE_SUPER_ADMIN, 'Super Admin'], true)) {
+                    $ownerUser = User::query()->find($assignment->user_id);
+                    if (! $ownerUser?->is_admin) {
+                        User::assertRemainsAtLeastOneSuperAdmin(
+                            excludingAssignmentId: (int) $assignment->id,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);

@@ -33,6 +33,7 @@ class CustomerSpaceFilterReportingTest extends TestCase
             'name'     => 'Jane Developer',
             'email'    => 'jane@technopath.ai',
             'password' => Hash::make('password123'),
+            'is_admin' => true,
         ]);
 
         $this->validClientA = Client::create([

@@ -11,6 +11,11 @@ class AgentSettingsPage extends BasePlaceholderPage
     protected static ?string $title = 'Global Agent Settings';
     protected static ?string $slug = 'administration/agent-settings';
 
+    public static function getRequiredPermission(): ?string
+    {
+        return 'platform_settings.view';
+    }
+
     public function getModuleTitle(): string
     {
         return 'Agent Settings';

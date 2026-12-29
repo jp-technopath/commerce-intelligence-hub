@@ -179,38 +179,28 @@ class MagentoProductContentWriteExecutor
             ];
         }
 
-        // 3. Revalidate content, PageBuilder protection & customer rules immediately before execution.
-        if ($proposal->proposal_type !== McpContentProposal::TYPE_ROLLBACK) {
-            $reval = $this->proposalValidator->validate(
-                $proposedValues,
-                $liveStore,
-                $liveGlobal,
-                $rules,
-                $policy,
-                $storeCode,
-            );
-            if (! $reval['valid']) {
-                $firstMsg = $reval['blocking_errors'][0]['message'] ?? 'Customer rules rejected the proposal on preflight revalidation.';
+        // 3. Mode-aware pre-execution revalidation (supports text_replacements, full-field proposed_fields, and rollback safety).
+        $reval = $this->proposalValidator->revalidateProposal(
+            $proposal,
+            $liveStore,
+            $liveGlobal,
+            $rules,
+            $policy,
+            $storeCode,
+        );
 
-                return [
-                    'outcome' => 'failed',
-                    'message' => $firstMsg,
-                ];
-            }
-            $approvedDelta = $reval['sanitized_proposed_values'];
-        } else {
-            // Rollback must never overwrite newly discovered PageBuilder content either.
-            $storeFields = $this->proposalValidator->extractFields($liveStore);
-            $globalFields = $this->proposalValidator->extractFields($liveGlobal);
-            $pbCheck = (new \App\Services\Mcp\Rules\PageBuilderProtectionGuard())->evaluate($storeFields, $globalFields, $changedFields);
-            if ($pbCheck['violations'] !== []) {
-                return [
-                    'outcome' => 'failed',
-                    'message' => $pbCheck['violations'][0]['message'],
-                ];
-            }
-            $approvedDelta = $proposedValues;
+        if (! $reval['valid']) {
+            $firstMsg = $reval['blocking_errors'][0]['message'] ?? 'Customer rules or safety checks rejected the proposal on preflight revalidation.';
+
+            return [
+                'outcome' => 'failed',
+                'message' => $firstMsg,
+            ];
         }
+
+        $approvedDelta = $proposal->proposal_type === McpContentProposal::TYPE_ROLLBACK
+            ? $proposedValues
+            : $reval['sanitized_proposed_values'];
 
         // 4. Construct minimal delta PUT payload and validate via MagentoContentWriteGuard.
         $writeTransport = new MagentoApiTransport($integration, MagentoApiTransport::MODE_MCP_WRITE);

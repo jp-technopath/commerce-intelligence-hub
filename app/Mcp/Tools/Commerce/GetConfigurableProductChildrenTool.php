@@ -16,7 +16,7 @@ use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 #[Name('get_configurable_product_children')]
 #[Title('Get Configurable Product Variations')]
-#[Description('Resolve configurable parent variation options and associated child variation SKUs with bounded slicing.')]
+#[Description('Resolve configurable parent variation options, option labels, child SKUs, child SEO metadata, pricing spreads, fitment conflicts, and SKU inconsistencies with bounded pagination (use offset/limit to continue past 20 or 50 children).')]
 #[IsReadOnly]
 #[IsIdempotent]
 class GetConfigurableProductChildrenTool extends AbstractCommerceReadTool

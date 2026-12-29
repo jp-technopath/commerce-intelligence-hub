@@ -210,12 +210,13 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
     /**
      * @return array<string, mixed>
      */
-    public function getProductDetails(Client $client, string $sku, ?string $storeCode = null): array
+    public function getProductDetails(Client $client, string $sku, ?string $storeCode = null, ?bool $includeVariations = null): array
     {
         $ctx = $this->contextService->resolveForClient($client);
         $allowShared = (bool) ($ctx['policy']['allow_shared_magento_token'] ?? false);
         $effectiveStore = $this->contextService->resolveEffectiveStoreCode($client, $storeCode);
-        $encodedSku = rawurlencode(trim($sku));
+        $cleanSku = trim($sku);
+        $encodedSku = rawurlencode($cleanSku);
         $ttl = (int) config('mcp.catalog_limits.entity_cache_ttl_seconds', 180);
 
         $raw = $this->rememberScoped(
@@ -234,16 +235,114 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         );
 
         $normalized = $this->normalizeProduct($raw);
+        $isConfigurable = ($normalized['type_id'] ?? '') === 'configurable';
+
+        if (! $isConfigurable) {
+            $compliance = $this->ruleValidator->evaluateProductCompliance(
+                $normalized,
+                $ctx['rules'],
+                $effectiveStore,
+            );
+
+            return [
+                'platform' => $this->platformKey(),
+                'store_code' => $effectiveStore,
+                'audit_complete' => true,
+                'variation_analysis_complete' => true,
+                'analyzed_children_count' => 0,
+                'total_children_count' => 0,
+                'variation_analysis_note' => null,
+                'product' => $normalized,
+                'rule_compliance' => $compliance,
+                '_content_trust' => 'untrusted_external_catalog_data',
+            ];
+        }
+
+        $shouldAnalyze = $includeVariations ?? true;
+        if (! $shouldAnalyze) {
+            $compliance = $this->ruleValidator->evaluateProductCompliance(
+                $normalized,
+                $ctx['rules'],
+                $effectiveStore,
+            );
+
+            return [
+                'platform' => $this->platformKey(),
+                'store_code' => $effectiveStore,
+                'audit_complete' => false,
+                'variation_analysis_complete' => false,
+                'analyzed_children_count' => 0,
+                'total_children_count' => null,
+                'variation_analysis_note' => "Configurable variation analysis was skipped (include_variations=false). Product audit is incomplete; pass include_variations=true or call get_configurable_product_children(sku=\"{$normalized['sku']}\") to inspect child pricing, fitment, and SEO metadata.",
+                'product' => $normalized,
+                'rule_compliance' => $compliance,
+                '_content_trust' => 'untrusted_external_catalog_data',
+            ];
+        }
+
+        $autoChildLimit = 20;
+        $childData = $this->loadAndNormalizeConfigurableChildren(
+            client: $client,
+            ctx: $ctx,
+            sku: $cleanSku,
+            effectiveStore: $effectiveStore,
+            limit: $autoChildLimit,
+            offset: 0,
+            includeOptionLabels: null,
+            hydrateChildMetadata: true,
+        );
+
+        $totalChildren = $childData['total_children'];
+        $analyzedChildren = $childData['children'];
+        $analyzedCount = count($analyzedChildren);
+        $variationComplete = $analyzedCount >= $totalChildren;
+        $note = $variationComplete
+            ? "Automatically analyzed all {$totalChildren} configurable variation child product(s), including pricing, dropdown option labels, descriptions, and SEO metadata."
+            : "Analyzed first {$analyzedCount} of {$totalChildren} configurable variation children (bounded 20-child auto-audit cap). Product audit is incomplete; call get_configurable_product_children(sku=\"{$normalized['sku']}\", offset={$analyzedCount}, limit=50) to inspect remaining variations.";
+
+        // Pass full normalized option metadata (with resolved labels) so structure + fitment rules run accurately.
+        $productForCompliance = $normalized;
+        $productForCompliance['configurable_product_options'] = $childData['options'];
+
         $compliance = $this->ruleValidator->evaluateProductCompliance(
-            $normalized,
+            $productForCompliance,
             $ctx['rules'],
             $effectiveStore,
+            $analyzedChildren,
         );
+
+        // Also run per-child compliance summaries (hidden/visible SEO, spelling, metadata) without extra HTTP calls.
+        $childSummaries = array_map(function (array $child) use ($ctx, $effectiveStore): array {
+            $childComp = $this->ruleValidator->evaluateProductCompliance($child, $ctx['rules'], $effectiveStore);
+
+            return [
+                'id' => $child['id'] ?? null,
+                'sku' => $child['sku'] ?? '',
+                'name' => $child['name'] ?? '',
+                'price' => $child['price'] ?? null,
+                'status' => $child['status'] ?? null,
+                'visibility' => $child['visibility'] ?? null,
+                'variation_option_labels' => $child['variation_option_labels'] ?? [],
+                'meta_title' => $child['custom_attributes']['meta_title'] ?? null,
+                'meta_description' => $child['custom_attributes']['meta_description'] ?? null,
+                'advisory_recommendations' => $childComp['advisory_recommendations'] ?? [],
+                'catalog_inconsistencies' => $childComp['catalog_inconsistencies'] ?? [],
+            ];
+        }, $analyzedChildren);
 
         return [
             'platform' => $this->platformKey(),
             'store_code' => $effectiveStore,
+            'audit_complete' => $variationComplete,
+            'variation_analysis_complete' => $variationComplete,
+            'analyzed_children_count' => $analyzedCount,
+            'total_children_count' => $totalChildren,
+            'variation_analysis_note' => $note,
             'product' => $normalized,
+            'variation_summary' => [
+                'variation_options' => $childData['options'],
+                'analyzed_children' => $childSummaries,
+            ],
             'rule_compliance' => $compliance,
             '_content_trust' => 'untrusted_external_catalog_data',
         ];
@@ -354,16 +453,29 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
                 $effectiveStore,
             );
 
-            $items[] = [
+            $isConfig = ($normalized['type_id'] ?? '') === 'configurable';
+            $itemEntry = [
                 'sku' => $normalized['sku'] !== '' ? $normalized['sku'] : $this->clean($sku),
                 'product' => $normalized,
                 'rule_compliance' => $compliance,
+                'audit_complete' => ! $isConfig,
+                'variation_analysis_complete' => ! $isConfig,
+                'analyzed_children_count' => 0,
+                'total_children_count' => $isConfig ? null : 0,
+                'variation_analysis_note' => $isConfig
+                    ? "Bulk SKU lookup omits configurable child variation analysis to protect Magento API concurrency. Call get_product_details(sku=\"{$normalized['sku']}\") or get_configurable_product_children(sku=\"{$normalized['sku']}\") for complete variation pricing, fitment, and SEO metadata analysis."
+                    : null,
             ];
+
+            $items[] = $itemEntry;
         }
+
+        $anyIncomplete = collect($items)->contains(static fn (array $i): bool => empty($i['variation_analysis_complete']));
 
         return [
             'platform' => $this->platformKey(),
             'store_code' => $effectiveStore,
+            'audit_complete' => ! $anyIncomplete && $errors === [],
             'requested_count' => count($cleanSkus),
             'found_count' => count($items),
             'error_count' => count($errors),
@@ -385,12 +497,96 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
         ?bool $includeOptionLabels = null,
     ): array {
         $ctx = $this->contextService->resolveForClient($client);
-        $allowShared = (bool) ($ctx['policy']['allow_shared_magento_token'] ?? false);
         $maxChildren = (int) ($ctx['policy']['max_configurable_children'] ?? config('mcp.catalog_limits.max_configurable_children', 100));
         $effectiveLimit = max(1, min($limit, $maxChildren));
         $effectiveOffset = max(0, $offset);
         $effectiveStore = $this->contextService->resolveEffectiveStoreCode($client, $storeCode);
-        $encodedSku = rawurlencode(trim($sku));
+
+        $childData = $this->loadAndNormalizeConfigurableChildren(
+            client: $client,
+            ctx: $ctx,
+            sku: trim($sku),
+            effectiveStore: $effectiveStore,
+            limit: $effectiveLimit,
+            offset: $effectiveOffset,
+            includeOptionLabels: $includeOptionLabels,
+            hydrateChildMetadata: true,
+        );
+
+        $children = $childData['children'];
+        $options = $childData['options'];
+        $totalCount = $childData['total_children'];
+
+        $childRuleSubset = array_intersect_key(
+            $ctx['rules'],
+            array_flip(['product_structure', 'catalog_inconsistency_rules', 'terminology_rules', 'spelling_and_quality_rules', 'seo_rules']),
+        );
+
+        $compliance = $this->ruleValidator->evaluateProductCompliance(
+            [
+                'sku' => $this->clean(trim($sku)),
+                'name' => $this->clean(trim($sku)),
+                'type_id' => 'configurable',
+                'configurable_product_options' => $options,
+            ],
+            $childRuleSubset,
+            $effectiveStore,
+            $children,
+        );
+
+        $truncated = ($effectiveOffset + count($children)) < $totalCount;
+        $variationComplete = $effectiveOffset === 0 && ! $truncated;
+        $nextOffset = $effectiveOffset + count($children);
+        $note = $variationComplete
+            ? "Analyzed all {$totalCount} variation children."
+            : "Showing variations [{$effectiveOffset}.." . ($nextOffset - 1) . "] of {$totalCount} total children. Call get_configurable_product_children(sku=\"" . $this->clean(trim($sku)) . "\", offset={$nextOffset}, limit={$effectiveLimit}) to inspect remaining variations.";
+
+        return [
+            'platform' => $this->platformKey(),
+            'store_code' => $effectiveStore,
+            'parent_sku' => $this->clean(trim($sku)),
+            'audit_complete' => $variationComplete,
+            'variation_analysis_complete' => $variationComplete,
+            'analyzed_children_count' => count($children),
+            'total_children_count' => $totalCount,
+            'variation_analysis_note' => $note,
+            'variation_options' => $options,
+            'pagination' => [
+                'offset' => $effectiveOffset,
+                'limit' => $effectiveLimit,
+                'total_children' => $totalCount,
+                'returned_children' => count($children),
+                'truncated' => $truncated,
+            ],
+            'children' => $children,
+            'rule_compliance' => $compliance,
+            '_content_trust' => 'untrusted_external_catalog_data',
+        ];
+    }
+
+    /**
+     * Shared bounded loader for configurable product children, option labels, and
+     * single-call batched full-attribute metadata hydration (meta_title / meta_description).
+     *
+     * @param  array<string, mixed>  $ctx
+     * @return array{
+     *     total_children: int,
+     *     children: list<array<string, mixed>>,
+     *     options: list<array<string, mixed>>
+     * }
+     */
+    private function loadAndNormalizeConfigurableChildren(
+        Client $client,
+        array $ctx,
+        string $sku,
+        string $effectiveStore,
+        int $limit,
+        int $offset,
+        ?bool $includeOptionLabels,
+        bool $hydrateChildMetadata,
+    ): array {
+        $allowShared = (bool) ($ctx['policy']['allow_shared_magento_token'] ?? false);
+        $encodedSku = rawurlencode($sku);
         $ttl = (int) config('mcp.catalog_limits.entity_cache_ttl_seconds', 180);
         $metaTtl = (int) config('mcp.catalog_limits.metadata_cache_ttl_seconds', 900);
 
@@ -435,57 +631,103 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
 
             if ($attrIds !== []) {
                 sort($attrIds);
-                $attrsRaw = $this->rememberScoped(
-                    $client,
-                    $effectiveStore,
-                    'configurable_attr_defs',
-                    ['attribute_ids' => $attrIds],
-                    $metaTtl,
-                    function () use ($client, $effectiveStore, $attrIds, $allowShared): array {
-                        $query = [
-                            'searchCriteria[currentPage]' => 1,
-                            'searchCriteria[pageSize]' => count($attrIds),
-                        ];
-                        foreach ($attrIds as $idx => $id) {
-                            $query["searchCriteria[filter_groups][0][filters][{$idx}][field]"] = 'attribute_id';
-                            $query["searchCriteria[filter_groups][0][filters][{$idx}][value]"] = $id;
-                            $query["searchCriteria[filter_groups][0][filters][{$idx}][condition_type]"] = 'eq';
-                        }
+                try {
+                    $attrsRaw = $this->rememberScoped(
+                        $client,
+                        $effectiveStore,
+                        'configurable_attr_defs',
+                        ['attribute_ids' => $attrIds],
+                        $metaTtl,
+                        function () use ($client, $effectiveStore, $attrIds, $allowShared): array {
+                            $query = [
+                                'searchCriteria[currentPage]' => 1,
+                                'searchCriteria[pageSize]' => count($attrIds),
+                            ];
+                            foreach ($attrIds as $idx => $id) {
+                                $query["searchCriteria[filter_groups][0][filters][{$idx}][field]"] = 'attribute_id';
+                                $query["searchCriteria[filter_groups][0][filters][{$idx}][value]"] = $id;
+                                $query["searchCriteria[filter_groups][0][filters][{$idx}][condition_type]"] = 'eq';
+                            }
 
-                        return $this->httpClient($client)->getJson(
-                            "/rest/{$effectiveStore}/V1/products/attributes",
-                            $query,
-                            $client,
-                            $allowShared,
-                            'configurable_attribute_defs',
-                        );
-                    }
-                );
+                            return $this->httpClient($client)->getJson(
+                                "/rest/{$effectiveStore}/V1/products/attributes",
+                                $query,
+                                $client,
+                                $allowShared,
+                                'configurable_attribute_defs',
+                            );
+                        }
+                    );
 
-                foreach ((array) ($attrsRaw['items'] ?? []) as $attrDef) {
-                    if (! is_array($attrDef)) {
-                        continue;
-                    }
-                    $attrId = (string) ($attrDef['attribute_id'] ?? '');
-                    $attrCode = $this->clean((string) ($attrDef['attribute_code'] ?? ''));
-                    if ($attrId === '' || $attrCode === '') {
-                        continue;
-                    }
-                    $attrCodeById[$attrId] = $attrCode;
-                    foreach ((array) ($attrDef['options'] ?? []) as $optDef) {
-                        if (is_array($optDef) && isset($optDef['value']) && $optDef['value'] !== '') {
-                            $optionLabelsByAttrId[$attrId][(string) $optDef['value']] = $this->clean((string) ($optDef['label'] ?? ''));
+                    foreach ((array) ($attrsRaw['items'] ?? []) as $attrDef) {
+                        if (! is_array($attrDef)) {
+                            continue;
+                        }
+                        $attrId = (string) ($attrDef['attribute_id'] ?? '');
+                        $attrCode = $this->clean((string) ($attrDef['attribute_code'] ?? ''));
+                        if ($attrId === '' || $attrCode === '') {
+                            continue;
+                        }
+                        $attrCodeById[$attrId] = $attrCode;
+                        foreach ((array) ($attrDef['options'] ?? []) as $optDef) {
+                            if (is_array($optDef) && isset($optDef['value']) && $optDef['value'] !== '') {
+                                $optionLabelsByAttrId[$attrId][(string) $optDef['value']] = $this->clean((string) ($optDef['label'] ?? ''));
+                            }
                         }
                     }
+                } catch (\Throwable $e) {
+                    // Non-fatal fallback: option labels remain raw option indices if attribute definition endpoint is unavailable.
                 }
             }
         }
 
         $allChildren = array_values(array_filter((array) ($bundle['children'] ?? []), 'is_array'));
         $totalCount = count($allChildren);
-        $sliced = array_slice($allChildren, $effectiveOffset, $effectiveLimit);
+        $sliced = array_slice($allChildren, max(0, $offset), max(1, $limit));
 
-        $children = array_map(function (array $child) use ($attrCodeById, $optionLabelsByAttrId): array {
+        // Hydrate full custom attributes (including meta_title / meta_description omitted by /children)
+        // in ONE bounded batch query for any sliced child SKUs not already in per-SKU scoped cache.
+        $hydratedByLowerSku = [];
+        if ($hydrateChildMetadata && $sliced !== []) {
+            $slicedSkus = array_values(array_unique(array_filter(array_map(
+                static fn (array $c): string => trim((string) ($c['sku'] ?? '')),
+                $sliced,
+            ), static fn (string $s): bool => $s !== '')));
+
+            $hydratedByLowerSku = $this->hydrateFullChildRecordsInSingleBatch(
+                client: $client,
+                effectiveStore: $effectiveStore,
+                childSkus: $slicedSkus,
+                allowShared: $allowShared,
+                ttl: $ttl,
+            );
+        }
+
+        $children = array_map(function (array $child) use ($attrCodeById, $optionLabelsByAttrId, $hydratedByLowerSku): array {
+            $lowerChildSku = strtolower(trim((string) ($child['sku'] ?? '')));
+            if (isset($hydratedByLowerSku[$lowerChildSku]) && is_array($hydratedByLowerSku[$lowerChildSku])) {
+                // Merge full custom_attributes (meta_title, meta_description, etc.) onto child record.
+                $mergedRaw = $child;
+                $fullAttrs = is_array($hydratedByLowerSku[$lowerChildSku]['custom_attributes'] ?? null)
+                    ? $hydratedByLowerSku[$lowerChildSku]['custom_attributes']
+                    : [];
+                if ($fullAttrs !== []) {
+                    $byCode = [];
+                    foreach ((array) ($child['custom_attributes'] ?? []) as $ca) {
+                        if (is_array($ca) && isset($ca['attribute_code'])) {
+                            $byCode[(string) $ca['attribute_code']] = $ca;
+                        }
+                    }
+                    foreach ($fullAttrs as $fa) {
+                        if (is_array($fa) && isset($fa['attribute_code'])) {
+                            $byCode[(string) $fa['attribute_code']] = $fa;
+                        }
+                    }
+                    $mergedRaw['custom_attributes'] = array_values($byCode);
+                }
+                $child = $mergedRaw;
+            }
+
             $normalized = $this->normalizeProduct($child, summaryOnly: true);
             if ($attrCodeById !== []) {
                 $resolvedLabels = [];
@@ -533,39 +775,92 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
             return $mapped;
         }, $rawOptions));
 
-        $childRuleSubset = array_intersect_key(
-            $ctx['rules'],
-            array_flip(['product_structure', 'catalog_inconsistency_rules', 'terminology_rules']),
-        );
-
-        $compliance = $this->ruleValidator->evaluateProductCompliance(
-            [
-                'sku' => $this->clean(trim($sku)),
-                'name' => $this->clean(trim($sku)),
-                'type_id' => 'configurable',
-                'configurable_product_options' => $options,
-            ],
-            $childRuleSubset,
-            $effectiveStore,
-            $children,
-        );
-
         return [
-            'platform' => $this->platformKey(),
-            'store_code' => $effectiveStore,
-            'parent_sku' => $this->clean(trim($sku)),
-            'variation_options' => $options,
-            'pagination' => [
-                'offset' => $effectiveOffset,
-                'limit' => $effectiveLimit,
-                'total_children' => $totalCount,
-                'returned_children' => count($children),
-                'truncated' => ($effectiveOffset + count($children)) < $totalCount,
-            ],
+            'total_children' => $totalCount,
             'children' => $children,
-            'rule_compliance' => $compliance,
-            '_content_trust' => 'untrusted_external_catalog_data',
+            'options' => $options,
         ];
+    }
+
+    /**
+     * Bounded single-batch /V1/products?searchCriteria hydration for uncached child SKUs.
+     *
+     * @param  list<string>  $childSkus
+     * @return array<string, array<string, mixed>>
+     */
+    private function hydrateFullChildRecordsInSingleBatch(
+        Client $client,
+        string $effectiveStore,
+        array $childSkus,
+        bool $allowShared,
+        int $ttl,
+    ): array {
+        $byLower = [];
+        $uncached = [];
+
+        foreach (array_slice($childSkus, 0, 25) as $cSku) {
+            $cacheKey = $this->buildScopedCacheKey($client, $effectiveStore, 'product_detail', ['sku' => rawurlencode($cSku)]);
+            $cached = Cache::get($cacheKey);
+            if (is_array($cached)) {
+                McpRequestTelemetry::current()->recordCacheHit(1);
+                $byLower[strtolower($cSku)] = $cached;
+            } else {
+                // Check negative sentinel so repeated tool calls in the same window do not re-fetch mocked/missing child batch rows.
+                $missKey = $this->buildScopedCacheKey($client, $effectiveStore, 'product_detail_batch_miss', ['sku' => rawurlencode($cSku)]);
+                if (Cache::has($missKey)) {
+                    McpRequestTelemetry::current()->recordCacheHit(1);
+                } else {
+                    $uncached[] = $cSku;
+                }
+            }
+        }
+
+        if ($uncached !== []) {
+            McpRequestTelemetry::current()->recordCacheMiss(count($uncached));
+            $queryParams = [
+                'searchCriteria[currentPage]' => 1,
+                'searchCriteria[pageSize]' => count($uncached),
+            ];
+            foreach ($uncached as $idx => $uSku) {
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][field]"] = 'sku';
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][value]"] = $uSku;
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][condition_type]"] = 'eq';
+            }
+
+            try {
+                $batchRaw = $this->httpClient($client)->getJson(
+                    "/rest/{$effectiveStore}/V1/products",
+                    $queryParams,
+                    $client,
+                    $allowShared,
+                    'configurable_children_metadata_batch',
+                );
+
+                foreach ((array) ($batchRaw['items'] ?? []) as $item) {
+                    if (! is_array($item)) {
+                        continue;
+                    }
+                    $iSku = trim((string) ($item['sku'] ?? ''));
+                    if ($iSku !== '') {
+                        $lower = strtolower($iSku);
+                        $byLower[$lower] = $item;
+                        $cacheKey = $this->buildScopedCacheKey($client, $effectiveStore, 'product_detail', ['sku' => rawurlencode($iSku)]);
+                        Cache::put($cacheKey, $item, max(1, $ttl));
+                    }
+                }
+
+                foreach ($uncached as $reqSku) {
+                    if (! isset($byLower[strtolower($reqSku)])) {
+                        $missKey = $this->buildScopedCacheKey($client, $effectiveStore, 'product_detail_batch_miss', ['sku' => rawurlencode($reqSku)]);
+                        Cache::put($missKey, true, min(60, max(1, $ttl)));
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Non-fatal fallback: /children data is still available for core price & option label checks.
+            }
+        }
+
+        return $byLower;
     }
 
     /**
@@ -904,16 +1199,31 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
             }
         }
 
+        $defaultStore = $this->contextService->resolveEffectiveStoreCode($client, null);
+        $productTypesByLowerSku = $this->resolveProductTypesForInventory($client, $defaultStore, $cleanSkus, $allowShared, $ttl);
+        $storeDefaultManageStock = $this->resolveStoreDefaultManageStock($client, $ctx, $allowShared);
+
         $items = [];
         foreach ($cleanSkus as $sku) {
+            $productType = $productTypesByLowerSku[strtolower($sku)] ?? null;
+            $isConfigurableParent = $productType === 'configurable';
+
             if (! empty($msiBySku[$sku])) {
                 $totalQty = array_sum(array_map(static fn (array $r): float => (float) $r['quantity'], $msiBySku[$sku]));
                 $inStock = collect($msiBySku[$sku])->contains(static fn (array $r): bool => ((int) ($r['status'] ?? 0)) === 1 && $r['quantity'] > 0);
                 $items[] = [
                     'sku' => $this->clean($sku),
                     'mode' => 'msi_source_items',
+                    'product_type' => $productType,
                     'total_quantity' => $totalQty,
                     'is_in_stock' => $inStock,
+                    'effective_purchasability_known' => ! $isConfigurableParent,
+                    'availability_status' => $isConfigurableParent
+                        ? 'configurable_parent_inspect_children'
+                        : ($inStock ? 'salable_in_stock' : 'out_of_stock'),
+                    'availability_note' => $isConfigurableParent
+                        ? 'Configurable parent SKU does not hold physical sellable stock directly; inspect child variation SKUs.'
+                        : null,
                     'sources' => $msiBySku[$sku],
                 ];
                 continue;
@@ -935,14 +1245,78 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
                 ),
             );
 
+            $qty = isset($legacy['qty']) ? (float) $legacy['qty'] : 0.0;
+            $minQty = isset($legacy['min_qty']) ? (float) $legacy['min_qty'] : 0.0;
+            $isInStock = (bool) ($legacy['is_in_stock'] ?? false);
+            $rawManageStock = isset($legacy['manage_stock']) ? (bool) $legacy['manage_stock'] : null;
+            $useConfigManageStock = array_key_exists('use_config_manage_stock', $legacy)
+                ? (bool) $legacy['use_config_manage_stock']
+                : false;
+            $useConfigBackorders = array_key_exists('use_config_backorders', $legacy)
+                ? (bool) $legacy['use_config_backorders']
+                : false;
+            $rawBackorders = isset($legacy['backorders']) ? (int) $legacy['backorders'] : null;
+
+            if ($useConfigManageStock) {
+                $effectiveManageStock = $storeDefaultManageStock;
+                $manageStockResolution = $storeDefaultManageStock !== null
+                    ? 'resolved_from_store_config'
+                    : 'inherited_store_config_unresolved_via_rest';
+            } else {
+                $effectiveManageStock = $rawManageStock;
+                $manageStockResolution = 'explicit_product_override';
+            }
+
+            if ($isConfigurableParent) {
+                $availabilityStatus = 'configurable_parent_inspect_children';
+                $purchasabilityKnown = false;
+                $availabilityNote = 'Configurable parent SKU aggregates variations and does not hold sellable stock directly; inspect child SKUs via get_configurable_product_children.';
+            } elseif (! $isInStock) {
+                $availabilityStatus = 'out_of_stock';
+                $purchasabilityKnown = true;
+                $availabilityNote = null;
+            } elseif ($effectiveManageStock === null) {
+                $availabilityStatus = 'in_stock_flag_true_manage_stock_inheritance_unresolved';
+                $purchasabilityKnown = false;
+                $availabilityNote = 'Magento reports is_in_stock=true, but use_config_manage_stock=true inherits store-level Catalog Inventory settings that cannot be verified from stockItems alone. Do not infer purchasability solely from qty or raw manage_stock=false.';
+            } elseif ($effectiveManageStock === false) {
+                $availabilityStatus = 'in_stock_manage_stock_disabled';
+                $purchasabilityKnown = true;
+                $availabilityNote = 'Effective manage_stock is false; item remains orderable regardless of qty.';
+            } elseif ($qty > $minQty) {
+                $availabilityStatus = 'salable_in_stock';
+                $purchasabilityKnown = true;
+                $availabilityNote = null;
+            } elseif ($useConfigBackorders) {
+                $availabilityStatus = 'in_stock_zero_qty_backorder_inheritance_unresolved';
+                $purchasabilityKnown = false;
+                $availabilityNote = 'Quantity is at or below min_qty with is_in_stock=true and use_config_backorders=true; effective backorder policy is inherited and cannot be confirmed from stockItems alone.';
+            } elseif ($rawBackorders !== null && $rawBackorders > 0) {
+                $availabilityStatus = 'in_stock_backorders_enabled';
+                $purchasabilityKnown = true;
+                $availabilityNote = 'Quantity is at or below min_qty with explicit product backorders enabled.';
+            } else {
+                $availabilityStatus = 'ambiguous_in_stock_flag_with_zero_qty';
+                $purchasabilityKnown = false;
+                $availabilityNote = 'Magento reports is_in_stock=true with manage_stock=true, qty<=min_qty, and backorders=0; effective storefront availability requires live index verification.';
+            }
+
             $items[] = [
                 'sku' => $this->clean($sku),
                 'mode' => $msiSupported ? 'legacy_stock_fallback' : 'legacy_stock',
-                'total_quantity' => isset($legacy['qty']) ? (float) $legacy['qty'] : 0.0,
-                'is_in_stock' => (bool) ($legacy['is_in_stock'] ?? false),
+                'product_type' => $productType,
+                'total_quantity' => $qty,
+                'is_in_stock' => $isInStock,
                 'min_qty' => isset($legacy['min_qty']) ? (float) $legacy['min_qty'] : null,
-                'manage_stock' => isset($legacy['manage_stock']) ? (bool) $legacy['manage_stock'] : null,
-                'backorders' => isset($legacy['backorders']) ? (int) $legacy['backorders'] : null,
+                'manage_stock' => $effectiveManageStock,
+                'raw_manage_stock' => $rawManageStock,
+                'use_config_manage_stock' => $useConfigManageStock,
+                'manage_stock_resolution' => $manageStockResolution,
+                'backorders' => $rawBackorders,
+                'use_config_backorders' => $useConfigBackorders,
+                'effective_purchasability_known' => $purchasabilityKnown,
+                'availability_status' => $availabilityStatus,
+                'availability_note' => $availabilityNote,
             ];
         }
 
@@ -952,6 +1326,126 @@ class MagentoCatalogReadService implements CommerceCatalogReaderInterface
             'items' => $items,
             '_content_trust' => 'untrusted_external_catalog_data',
         ];
+    }
+
+    /**
+     * Resolve product type_id for inventory SKUs using cached product details first
+     * and one bounded batch lookup for any uncached SKUs (failing softly if restricted).
+     *
+     * @param  list<string>  $skus
+     * @return array<string, string>
+     */
+    private function resolveProductTypesForInventory(
+        Client $client,
+        string $defaultStore,
+        array $skus,
+        bool $allowShared,
+        int $ttl,
+    ): array {
+        $types = [];
+        $uncached = [];
+
+        foreach ($skus as $sku) {
+            $found = null;
+            foreach ([$defaultStore, 'all'] as $sc) {
+                $cached = Cache::get($this->buildScopedCacheKey($client, $sc, 'product_detail', ['sku' => rawurlencode($sku)]));
+                if (is_array($cached) && isset($cached['type_id'])) {
+                    $found = (string) $cached['type_id'];
+                    break;
+                }
+            }
+            if ($found !== null) {
+                $types[strtolower($sku)] = $found;
+            } else {
+                $uncached[] = $sku;
+            }
+        }
+
+        if ($uncached !== []) {
+            $queryParams = [
+                'searchCriteria[currentPage]' => 1,
+                'searchCriteria[pageSize]' => count($uncached),
+            ];
+            foreach ($uncached as $idx => $uSku) {
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][field]"] = 'sku';
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][value]"] = $uSku;
+                $queryParams["searchCriteria[filter_groups][0][filters][{$idx}][condition_type]"] = 'eq';
+            }
+
+            try {
+                $res = $this->rememberScoped(
+                    $client,
+                    $defaultStore,
+                    'inventory_product_types',
+                    ['skus' => $uncached],
+                    $ttl,
+                    fn (): array => $this->httpClient($client)->getJson(
+                        "/rest/{$defaultStore}/V1/products",
+                        $queryParams,
+                        $client,
+                        $allowShared,
+                        'inventory_product_types',
+                    ),
+                );
+                foreach ((array) ($res['items'] ?? []) as $item) {
+                    if (is_array($item) && isset($item['sku'], $item['type_id'])) {
+                        $types[strtolower(trim((string) $item['sku']))] = (string) $item['type_id'];
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Soft fallback if store product search mock isn't configured in a minimal stock-only test.
+            }
+        }
+
+        return $types;
+    }
+
+    /**
+     * Resolve inherited store-level default manage_stock setting from customer config
+     * or Magento /V1/store/storeConfigs if exposed (standard Magento REST typically omits
+     * cataloginventory keys, in which case null triggers explicit unresolved-inheritance disclosure).
+     *
+     * @param  array<string, mixed>  $ctx
+     */
+    private function resolveStoreDefaultManageStock(Client $client, array $ctx, bool $allowShared): ?bool
+    {
+        $configured = $ctx['rules']['inventory_rules']['store_default_manage_stock'] ?? null;
+        if (is_bool($configured)) {
+            return $configured;
+        }
+
+        $metaTtl = (int) config('mcp.catalog_limits.metadata_cache_ttl_seconds', 900);
+        try {
+            $configs = $this->rememberScoped(
+                $client,
+                'all',
+                'store_configs_inventory',
+                [],
+                $metaTtl,
+                fn (): array => $this->httpClient($client)->getJson(
+                    '/rest/all/V1/store/storeConfigs',
+                    [],
+                    $client,
+                    $allowShared,
+                    'store_configs_inventory',
+                ),
+            );
+            foreach ((array) $configs as $cfg) {
+                if (! is_array($cfg)) {
+                    continue;
+                }
+                if (array_key_exists('cataloginventory_item_options_manage_stock', $cfg)) {
+                    return (bool) $cfg['cataloginventory_item_options_manage_stock'];
+                }
+                if (isset($cfg['cataloginventory']['item_options']['manage_stock'])) {
+                    return (bool) $cfg['cataloginventory']['item_options']['manage_stock'];
+                }
+            }
+        } catch (\Throwable $e) {
+            // Non-fatal: Magento /V1/store/storeConfigs may be absent or unmocked.
+        }
+
+        return null;
     }
 
     /**

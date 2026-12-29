@@ -17,7 +17,7 @@ use Laravel\Mcp\Server\Tools\Annotations\IsReadOnly;
 
 #[Name('get_product_inventory')]
 #[Title('Get Product Inventory & Stock')]
-#[Description('Check stock availability and quantities across Magento MSI source items or legacy stock items for up to 10 SKUs.')]
+#[Description('Check stock availability, effective manage_stock inheritance (use_config_manage_stock), configurable parent status, and quantities across Magento MSI source items or legacy stock items for up to 10 SKUs. Always check availability_status and effective_purchasability_known before concluding stock status.')]
 #[IsReadOnly]
 #[IsIdempotent]
 class GetProductInventoryTool extends AbstractCommerceReadTool

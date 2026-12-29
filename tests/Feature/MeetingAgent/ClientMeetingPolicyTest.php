@@ -260,6 +260,12 @@ class ClientMeetingPolicyTest extends TestCase
     public function test_owner_can_update_their_meeting(): void
     {
         $owner = User::factory()->create(['is_admin' => false]);
+        $analystRole = Role::where('name', Role::ROLE_ANALYST)->firstOrFail();
+        UserRoleAssignment::create([
+            'user_id'   => $owner->id,
+            'role_id'   => $analystRole->id,
+            'is_active' => true,
+        ]);
         $meeting = ClientMeeting::create([
             'title'             => 'Test Meeting',
             'meeting_start_at'  => now()->addDay(),

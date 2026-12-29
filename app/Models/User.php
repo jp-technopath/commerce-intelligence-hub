@@ -57,12 +57,79 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
         ];
     }
 
+    protected static function booted(): void
+    {
+        static::updating(function (self $user): void {
+            if ($user->isDirty('is_admin') && $user->getOriginal('is_admin') && ! $user->is_admin) {
+                $stillHasGlobalSuperAdminRow = $user->activeRoleAssignments()
+                    ->whereNull('client_id')
+                    ->whereHas('role', fn ($q) => $q->whereIn('name', [Role::ROLE_SUPER_ADMIN, 'Super Admin']))
+                    ->exists();
+
+                if (! $stillHasGlobalSuperAdminRow) {
+                    static::assertRemainsAtLeastOneSuperAdmin(excludingUserId: (int) $user->id);
+                }
+            }
+        });
+    }
+
     /**
-     * Allow all authenticated users to access the Filament admin panel.
+     * Deployment & administration lockout prevention guard: ensures at least one
+     * explicit active Super Admin remains before removing admin privileges.
+     *
+     * @throws \DomainException
+     */
+    public static function assertRemainsAtLeastOneSuperAdmin(?int $excludingUserId = null, ?int $excludingAssignmentId = null): void
+    {
+        $hasOtherIsAdmin = static::query()
+            ->where('is_admin', true)
+            ->when($excludingUserId !== null, fn ($q) => $q->where('id', '!=', $excludingUserId))
+            ->exists();
+
+        if ($hasOtherIsAdmin) {
+            return;
+        }
+
+        $hasOtherSuperAdminRow = UserRoleAssignment::query()
+            ->currentlyActive()
+            ->whereNull('client_id')
+            ->when($excludingUserId !== null, fn ($q) => $q->where('user_id', '!=', $excludingUserId))
+            ->when($excludingAssignmentId !== null, fn ($q) => $q->where('id', '!=', $excludingAssignmentId))
+            ->whereHas('role', fn ($q) => $q->whereIn('name', [Role::ROLE_SUPER_ADMIN, 'Super Admin']))
+            ->exists();
+
+        if (! $hasOtherSuperAdminRow) {
+            throw new \DomainException('Cannot remove or deactivate the last active Super Admin account in Forge.');
+        }
+    }
+
+    /**
+     * Restrict Filament admin panel access to explicit internal staff or customer portal
+     * users holding at least one active, non-expired panel-capable role assignment.
      */
     public function canAccessPanel(Panel $panel): bool
     {
-        return true;
+        if ($this->isInternalStaff()) {
+            return true;
+        }
+
+        $panelPermissions = [
+            'dashboard.view',
+            'mcp.content_review',
+            'mcp.content_approve',
+            'mcp.content_publish',
+        ];
+
+        $assignments = $this->activeRoleAssignments()->with('role.permissions')->get();
+        foreach ($assignments as $assignment) {
+            if ($assignment->role && $assignment->role->permissions->whereIn('name', $panelPermissions)->isNotEmpty()) {
+                return true;
+            }
+        }
+
+        return $this->roles()
+            ->whereHas('permissions', fn ($q) => $q->whereIn('name', $panelPermissions))
+            ->exists();
     }
 
     // ── Meeting Agent Relationships ──────────────────────────────────────
@@ -151,7 +218,8 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
     }
 
     /**
-     * Check direct super-admin privileges without invoking the empty-assignments bootstrap fallback.
+     * Check direct super-admin privileges (explicit `is_admin` flag or active `super_admin` assignment).
+     * Never grants implicit super-admin privileges by email domain or empty-table fallback.
      */
     private function hasDirectSuperAdminPrivilege(): bool
     {
@@ -159,30 +227,18 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
             return true;
         }
 
-        $hasSuperAdminRole = $this->activeRoleAssignments()
+        return $this->activeRoleAssignments()
+            ->whereNull('client_id')
             ->whereHas('role', function ($q) {
                 $q->where('name', Role::ROLE_SUPER_ADMIN)
                     ->orWhere('name', 'Super Admin');
             })
             ->exists();
-
-        if ($hasSuperAdminRole) {
-            return true;
-        }
-
-        // Fallback for Technopath internal staff and unassigned users:
-        // Grant super admin access if user email is @technopath.co and no explicit role assignments exist yet.
-        if ($this->email && str_ends_with(strtolower($this->email), '@technopath.co')) {
-            if (! $this->activeRoleAssignments()->exists() && ! $this->roles()->exists()) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**
-     * Check internal staff privilege without invoking the empty-assignments bootstrap fallback.
+     * Check explicit internal Technopath staff role assignments.
+     * Never infers internal staff from email domain alone or customer/MCP roles.
      */
     private function hasDirectInternalStaffPrivilege(): bool
     {
@@ -190,41 +246,18 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
             return true;
         }
 
-        if ($this->activeRoleAssignments()
+        return $this->activeRoleAssignments()
             ->whereHas('role', fn ($q) => $q->whereIn('name', Role::INTERNAL_STAFF_ROLES))
             ->exists()
-            || $this->roles()->whereIn('name', Role::INTERNAL_STAFF_ROLES)->exists()
-        ) {
-            return true;
-        }
-
-        if ($this->hasInternalEmailDomain()) {
-            $nonClientRoles = [Role::ROLE_CLIENT_USER, 'Client'];
-
-            return $this->activeRoleAssignments()
-                ->whereHas('role', fn ($q) => $q->whereNotIn('name', $nonClientRoles))
-                ->exists()
-                || $this->roles()->whereNotIn('name', $nonClientRoles)->exists();
-        }
-
-        return false;
+            || $this->roles()->whereIn('name', Role::INTERNAL_STAFF_ROLES)->exists();
     }
 
     /**
-     * Check if user is a Super Admin (via is_admin flag or super_admin role assignment).
+     * Check if user is an explicit Super Admin (via is_admin flag or active super_admin assignment).
      */
     public function isSuperAdmin(): bool
     {
-        if ($this->hasDirectSuperAdminPrivilege()) {
-            return true;
-        }
-
-        // Global fallback: If no role assignments exist across the system yet, default unassigned non-client users to super admin
-        if (\App\Models\UserRoleAssignment::count() === 0 && ! $this->roles()->exists() && ! $this->isClientOnly()) {
-            return true;
-        }
-
-        return false;
+        return $this->hasDirectSuperAdminPrivilege();
     }
 
     /**
@@ -331,9 +364,27 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
 
     /**
      * Check if the user has a specific permission (via scoped roles or legacy roles).
+     *
+     * Global Super Admin never overrides MCP customer isolation, approval separation,
+     * or opt-in MCP write-governance permissions.
      */
     public function hasPermission(string $permission, ?int $clientId = null, ?int $projectId = null): bool
     {
+        $isMcpPermission = str_starts_with($permission, 'mcp.');
+
+        if ($isMcpPermission) {
+            if ($clientId === null) {
+                return false;
+            }
+
+            $client = Client::query()->find($clientId);
+            if (! $client instanceof Client) {
+                return false;
+            }
+
+            return app(\App\Services\Mcp\McpAuthorizationService::class)->userHasMcpPermission($this, $client, $permission);
+        }
+
         if ($this->isSuperAdmin()) {
             return true;
         }
@@ -345,11 +396,11 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
 
         foreach ($assignments as $assignment) {
             // Check scope match
-            if ($clientId !== null && $assignment->client_id !== null && (int)$assignment->client_id !== (int)$clientId) {
+            if ($clientId !== null && $assignment->client_id !== null && (int) $assignment->client_id !== (int) $clientId) {
                 continue;
             }
 
-            if ($projectId !== null && $assignment->project_id !== null && (int)$assignment->project_id !== (int)$projectId) {
+            if ($projectId !== null && $assignment->project_id !== null && (int) $assignment->project_id !== (int) $projectId) {
                 continue;
             }
 
@@ -472,53 +523,27 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
     public static function getAuthorizedUsersForClient(int $clientId): \Illuminate\Support\Collection
     {
         $users = static::with(['activeRoleAssignments.role', 'roles'])->get();
-        $hasAnyRoleAssignments = UserRoleAssignment::query()->exists();
         $clientProjectIds = Project::where('client_id', $clientId)
             ->pluck('id')
             ->map(fn ($id) => (int) $id)
             ->flip()
             ->all();
 
-        return $users->filter(function (User $user) use ($clientId, $hasAnyRoleAssignments, $clientProjectIds) {
+        return $users->filter(function (User $user) use ($clientId, $clientProjectIds) {
             if ($user->is_admin) {
                 return true;
             }
 
             $activeAssignments = $user->activeRoleAssignments;
-            $legacyRoles = $user->roles;
 
-            $hasSuperAdminRole = $activeAssignments->contains(function ($assignment) {
-                $name = $assignment->role?->name;
-                return $name === Role::ROLE_SUPER_ADMIN || $name === 'Super Admin';
-            });
-
-            if ($hasSuperAdminRole) {
-                return true;
-            }
-
-            if ($user->email && str_ends_with(strtolower($user->email), '@technopath.co')) {
-                if ($activeAssignments->isEmpty() && $legacyRoles->isEmpty()) {
-                    return true;
-                }
-            }
-
-            $nonClientRoles = array_merge(
-                [Role::ROLE_CLIENT_USER, 'Client', Role::ROLE_CUSTOMER_ADMIN, Role::ROLE_PRODUCT_OWNER],
-                Role::MCP_ADDITIVE_ROLES,
-            );
-
-            $hasNonClientRole = $activeAssignments->contains(function ($assignment) use ($nonClientRoles) {
+            $hasGlobalSuperAdminRole = $activeAssignments->contains(function ($assignment) {
                 $name = $assignment->role?->name;
 
-                return $name !== null && ! in_array($name, $nonClientRoles, true);
+                return $assignment->client_id === null
+                    && ($name === Role::ROLE_SUPER_ADMIN || $name === 'Super Admin');
             });
 
-            $isClientOnly = ! $hasNonClientRole && (
-                $activeAssignments->contains(fn ($a) => in_array($a->role?->name, $nonClientRoles, true))
-                || $legacyRoles->contains(fn ($r) => in_array($r->name, $nonClientRoles, true))
-            );
-
-            if (! $hasAnyRoleAssignments && ! $isClientOnly && $legacyRoles->isEmpty()) {
+            if ($hasGlobalSuperAdminRole) {
                 return true;
             }
 

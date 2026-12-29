@@ -45,6 +45,7 @@ class ForgeOperationalDashboardsTest extends TestCase
             'name'     => 'Alice Engineer',
             'email'    => 'alice@technopath.ai',
             'password' => Hash::make('secret123'),
+            'is_admin' => true,
         ]);
 
         $this->manager = User::create([

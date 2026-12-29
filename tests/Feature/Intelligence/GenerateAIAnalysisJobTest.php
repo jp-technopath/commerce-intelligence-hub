@@ -42,7 +42,8 @@ class GenerateAIAnalysisJobTest extends TestCase
         ]);
 
         $this->user = User::factory()->create([
-            'email' => 'admin@technopath.test',
+            'email'    => 'admin@technopath.test',
+            'is_admin' => true,
         ]);
 
         $this->finding = Finding::create([

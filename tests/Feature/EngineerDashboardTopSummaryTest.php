@@ -31,6 +31,7 @@ class EngineerDashboardTopSummaryTest extends TestCase
             'name'     => 'Test Engineer',
             'email'    => 'engineer@technopath.co',
             'password' => \Illuminate\Support\Facades\Hash::make('secret123'),
+            'is_admin' => true,
         ]);
 
         $this->client = Client::create([

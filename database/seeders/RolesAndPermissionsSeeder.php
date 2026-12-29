@@ -152,6 +152,16 @@ class RolesAndPermissionsSeeder extends Seeder
                     'mcp.catalog_read', 'mcp.config_view',
                 ],
             ],
+            Role::ROLE_OPERATIONS_FINANCE => [
+                'label' => 'Operations & Finance',
+                'description' => 'Internal agency operations, finance, budgeting, billing review, meetings, and executive reporting without engineering, integration-credential, or MCP write access.',
+                'permissions' => [
+                    'dashboard.view', 'clients.view', 'clients.view_any', 'projects.view', 'projects.view_any',
+                    'findings.view', 'findings.view_any', 'recommendations.view', 'recommendations.view_any',
+                    'meetings.view', 'meetings.view_any', 'meetings.create', 'meetings.update',
+                    'financials.view_customer', 'financials.view_internal', 'financials.manage_budget', 'financials.manage_billing',
+                ],
+            ],
             Role::ROLE_MCP_CONTENT_PROPOSER => [
                 'label' => 'MCP Content Proposer',
                 'description' => 'Opt-in customer or operator role allowed to propose AI-assisted Magento product content updates.',

@@ -11,6 +11,11 @@ class InfrastructureSpendPage extends BasePlaceholderPage
     protected static ?string $title = 'Cloud & Infrastructure Spend';
     protected static ?string $slug = 'financials/infrastructure-spend';
 
+    public static function getRequiredPermission(): ?string
+    {
+        return 'financials.view_internal';
+    }
+
     public function getModuleTitle(): string
     {
         return 'Infrastructure Spend';
