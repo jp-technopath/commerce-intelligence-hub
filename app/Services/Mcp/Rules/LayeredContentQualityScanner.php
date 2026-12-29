@@ -7,9 +7,10 @@ namespace App\Services\Mcp\Rules;
 /**
  * Deterministic 6-layer advisory spelling and content-quality scanner.
  *
- * Uses a permissively licensed SCOWL Level-60 American English lexicon
- * (resources/data/scowl_en_us_level60.txt) indexed by 3-character prefix string
- * buckets (~1.0 MB PHP memory overhead) layered underneath protected product
+ * Uses a permissively licensed SCOWL Level-60 American English lexicon derived
+ * from Ubuntu's `wamerican` (`/usr/share/dict/american-english`; notice preserved in
+ * `resources/data/LICENSE-scowl-wordlist.txt`), indexed by 3-character prefix string
+ * buckets (~1.1 MB PHP memory overhead) layered underneath protected product
  * identifiers, mechanical/technical vocabulary, configurable industry profiles,
  * approved brands, and customer terminology.
  *

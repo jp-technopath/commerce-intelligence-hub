@@ -796,6 +796,20 @@ class McpPhase4a1CustomerReadinessTest extends TestCase
         });
 
         $svc = app(McpContentProposalService::class);
+        // Create two v7 proposals before v8 activation:
+        // (A) pending_approval full-field proposal (like b590fe38) approved AFTER v8 activation,
+        // (B) already-approved proposal before v8 activation to verify material drift publish block.
+        $pendingV7Res = $svc->propose(
+            client: $this->transpart,
+            proposer: $this->nour,
+            sku: 'BK107WS',
+            storeCode: 'transparts',
+            proposedFields: ['short_description' => '<p>Please identify your kit.</p>'],
+            rationale: 'v7 full-field pending proposal prior to v8',
+            idempotencyKey: 'drift-pending-v7',
+        );
+        $pendingV7 = McpContentProposal::where('uuid', $pendingV7Res['proposal_uuid'])->firstOrFail();
+
         $res = $svc->propose(
             client: $this->transpart,
             proposer: $this->nour,
@@ -804,13 +818,14 @@ class McpPhase4a1CustomerReadinessTest extends TestCase
             proposedFields: [],
             rationale: 'v7 text replacement proposal',
             textReplacements: [['field' => 'short_description', 'find' => 'idenitfy', 'replace' => 'identify']],
+            idempotencyKey: 'drift-approved-v7',
         );
 
         $proposal = McpContentProposal::where('uuid', $res['proposal_uuid'])->firstOrFail();
         $approved = $svc->approve($proposal, $this->jp, 'Approved under v7');
         $this->assertSame(McpContentProposal::STATUS_APPROVED, $approved->status);
 
-        // Activate v8 with materially changed rules/restrictions after approval!
+        // Activate v8 with materially changed rules/restrictions!
         $v8 = $builder->createAndActivateV8($this->transpart, $this->jp);
         $v8Policy = $v8->policy_json;
         $v8Policy['writes_enabled'] = true;
@@ -820,6 +835,12 @@ class McpPhase4a1CustomerReadinessTest extends TestCase
         $v8->save();
         Cache::forget("mcp_ctx:v1:c{$this->transpart->id}");
 
+        // Case A: Pending v7 proposal approved AFTER v8 activation revalidates cleanly against v8 and stamps v8 hash.
+        $approvedPendingAfterV8 = $svc->approve($pendingV7->fresh(), $this->jp, 'Approved after v8');
+        $this->assertSame(McpContentProposal::STATUS_APPROVED, $approvedPendingAfterV8->status);
+        $this->assertSame($v8->config_hash, $approvedPendingAfterV8->approved_config_hash);
+
+        // Case B: Already-approved v7 proposal CANNOT publish silently after v8 drift — returns to pending_approval.
         $caught = false;
         try {
             $svc->publish($approved->fresh(), $this->jp);
@@ -856,5 +877,145 @@ class McpPhase4a1CustomerReadinessTest extends TestCase
         $this->assertSame(2, $summary['billable_invocations']);
         $this->assertGreaterThanOrEqual(1, $summary['total_throttled']);
         $this->assertGreaterThanOrEqual(1, $summary['consumable_tools']['throttled']);
+
+        // Usage diagnostics tool surfaces separate throttled count while excluding rejected requests from billing.
+        config(['mcp.rate_limits.requests_per_minute' => 20]);
+        $diagResp = $this->callTool($token, 'transpart', 'connection_diagnostics', ['days' => 30])->assertStatus(200);
+        $this->assertSame(2, $diagResp->json('result.structuredContent.usage_summary.billable_invocations'));
+        $this->assertGreaterThanOrEqual(1, $diagResp->json('result.structuredContent.usage_summary.total_throttled'));
+    }
+
+    public function test_targeted_staff_role_provisioning_nick_and_nour_least_privilege_and_rollback(): void
+    {
+        // Remove existing Nick/Nour test roles so we start from the real Cloud baseline (Nick=[], Nour=super_admin+is_admin+transpart proposer).
+        UserRoleAssignment::query()->where('user_id', $this->nick->id)->delete();
+        UserRoleAssignment::query()->where('user_id', $this->nour->id)->delete();
+        $this->nour->is_admin = true;
+        $this->nour->save();
+
+        $saRole = Role::where('name', Role::ROLE_SUPER_ADMIN)->firstOrFail();
+        $analystRole = Role::where('name', Role::ROLE_ANALYST)->firstOrFail();
+        $engineerRole = Role::where('name', Role::ROLE_ENGINEER)->firstOrFail();
+        $proposerRole = Role::where('name', Role::ROLE_MCP_CONTENT_PROPOSER)->firstOrFail();
+
+        UserRoleAssignment::create(['user_id' => $this->nour->id, 'role_id' => $saRole->id, 'client_id' => null, 'is_active' => true]);
+        UserRoleAssignment::create(['user_id' => $this->nour->id, 'role_id' => $proposerRole->id, 'client_id' => $this->transpart->id, 'is_active' => true]);
+
+        $analystBefore = $analystRole->permissions()->pluck('permissions.name')->sort()->values()->all();
+        $engineerBefore = $engineerRole->permissions()->pluck('permissions.name')->sort()->values()->all();
+        $saBefore = $saRole->permissions()->pluck('permissions.name')->sort()->values()->all();
+
+        $recordPath = storage_path('framework/testing_phase4a1_rbac_record.json');
+        @unlink($recordPath);
+
+        // 1. Dry-run mutates nothing.
+        Artisan::call('mcp:provision-phase4a1-staff-roles', ['--json' => true]);
+        $dry = json_decode(Artisan::output(), true);
+        $this->assertFalse($dry['applied']);
+        $this->nick->refresh();
+        $this->assertFalse($this->nick->isInternalStaff());
+
+        // 2. Apply targeted Operations & Finance provisioning for Nick only (zero seeder side effects, idempotent).
+        Artisan::call('mcp:provision-phase4a1-staff-roles', [
+            '--apply' => true,
+            '--record-out' => $recordPath,
+            '--actor-id' => $this->jp->id,
+            '--json' => true,
+        ]);
+        $appliedNick = json_decode(Artisan::output(), true);
+        $this->assertTrue($appliedNick['applied']);
+        $this->assertFileExists($recordPath);
+
+        // Idempotent second run creates no duplicate assignments.
+        Artisan::call('mcp:provision-phase4a1-staff-roles', ['--apply' => true, '--actor-id' => $this->jp->id, '--json' => true]);
+        $idempotentNick = json_decode(Artisan::output(), true);
+        $this->assertFalse($idempotentNick['nick_assignment']['needs_create']);
+
+        $this->assertSame($analystBefore, $analystRole->fresh()->permissions()->pluck('permissions.name')->sort()->values()->all());
+        $this->assertSame($engineerBefore, $engineerRole->fresh()->permissions()->pluck('permissions.name')->sort()->values()->all());
+        $this->assertSame($saBefore, $saRole->fresh()->permissions()->pluck('permissions.name')->sort()->values()->all());
+
+        $this->nick->refresh();
+        $this->assertTrue($this->nick->isInternalStaff());
+        $this->assertFalse($this->nick->isSuperAdmin());
+        $this->assertContains($this->transpart->id, $this->nick->getAssignedClientIds());
+        $this->assertContains($this->cambro->id, $this->nick->getAssignedClientIds());
+        $this->assertTrue($this->nick->hasPermission('financials.view_customer'));
+        $this->assertTrue($this->nick->hasPermission('financials.view_internal'));
+        $this->assertTrue($this->nick->hasPermission('financials.manage_budget'));
+        $this->assertTrue($this->nick->hasPermission('financials.manage_billing'));
+        $this->assertTrue($this->nick->hasPermission('meetings.view'));
+        $this->assertTrue($this->nick->hasPermission('meetings.view_any'));
+        $this->assertTrue($this->nick->hasPermission('meetings.create'));
+        $this->assertTrue($this->nick->hasPermission('meetings.update'));
+        $this->assertFalse($this->nick->hasPermission('integrations.view_any'));
+        $this->assertFalse($this->nick->hasPermission('users.view_any'));
+        $this->assertFalse($this->nick->hasPermission('roles.view_any'));
+        $this->assertFalse($this->nick->hasPermission('deployments.view_any'));
+        $this->assertFalse($this->nick->hasPermission('mcp.catalog_read', $this->transpart->id));
+
+        $nickMeeting = \App\Models\ClientMeeting::create([
+            'title' => 'Biz Planning',
+            'meeting_start_at' => now(),
+            'internal_owner_id' => $this->nick->id,
+            'client_id' => null,
+            'status' => \App\Enums\MeetingStatus::Completed,
+        ]);
+        $meetingPolicy = new \App\Policies\ClientMeetingPolicy();
+        $this->assertTrue($meetingPolicy->viewAny($this->nick));
+        $this->assertTrue($meetingPolicy->view($this->nick, $nickMeeting));
+        $this->assertTrue($meetingPolicy->create($this->nick));
+        $this->assertTrue($meetingPolicy->update($this->nick, $nickMeeting));
+        $this->actingAs($this->nick);
+        $this->assertTrue(\App\Filament\Pages\Placeholders\ProjectBudgetsPage::canAccess());
+        $this->assertTrue(\App\Filament\Pages\Placeholders\AiSpendPage::canAccess());
+        $this->assertTrue(\App\Filament\Pages\Placeholders\InfrastructureSpendPage::canAccess());
+        $this->assertTrue(\App\Filament\Pages\Placeholders\BillingReviewPage::canAccess());
+        $this->assertFalse(\App\Filament\Resources\IntegrationResource::canViewAny());
+        $this->assertFalse(\App\Filament\Resources\PmConnectionResource::canViewAny());
+        $this->assertFalse(\App\Filament\Pages\Placeholders\SystemSettingsPage::canAccess());
+
+        // 3. Apply least-privilege Nour transition scoped strictly to Transparts (no super_admin, no is_admin, no Cambro).
+        @unlink($recordPath);
+        Artisan::call('mcp:provision-phase4a1-staff-roles', [
+            '--apply' => true,
+            '--include-nour' => true,
+            '--nour-clients' => (string) $this->transpart->id,
+            '--record-out' => $recordPath,
+            '--actor-id' => $this->jp->id,
+            '--json' => true,
+        ]);
+        $appliedNour = json_decode(Artisan::output(), true);
+        $this->assertTrue($appliedNour['applied']);
+
+        $this->nour->refresh();
+        $this->assertFalse($this->nour->isSuperAdmin());
+        $this->assertFalse((bool) $this->nour->is_admin);
+        $this->assertTrue($this->nour->isInternalStaff());
+        $this->assertFalse($this->nour->isClientOnly());
+        $this->assertSame([$this->transpart->id], $this->nour->getAssignedClientIds());
+        $this->assertFalse($this->nour->canAccessClient($this->cambro->id));
+
+        $auth = app(McpAuthorizationService::class);
+        $this->assertTrue($auth->userHasMcpPermission($this->nour, $this->transpart, 'mcp.content_propose'));
+        $this->assertFalse($auth->userHasMcpPermission($this->nour, $this->transpart, 'mcp.content_approve'));
+        $this->assertFalse($auth->userHasMcpPermission($this->nour, $this->cambro, 'mcp.catalog_read'));
+
+        $this->actingAs($this->nour);
+        $this->assertTrue(\App\Filament\Pages\EngineerDashboard::canAccess());
+        $this->assertFalse(\App\Filament\Resources\IntegrationResource::canViewAny());
+        $this->assertFalse(\App\Filament\Resources\UserResource::canViewAny());
+        $this->assertFalse(\App\Filament\Pages\Placeholders\BillingReviewPage::canAccess());
+
+        // 4. Rollback record restores prior state cleanly without locking out Super Admin.
+        Artisan::call('mcp:provision-phase4a1-staff-roles', [
+            '--apply' => true,
+            '--rollback-file' => $recordPath,
+            '--actor-id' => $this->jp->id,
+            '--json' => true,
+        ]);
+        @unlink($recordPath);
+        $this->nour->refresh();
+        $this->assertTrue($this->nour->isSuperAdmin());
     }
 }

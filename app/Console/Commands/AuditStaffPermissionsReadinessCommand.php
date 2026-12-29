@@ -23,13 +23,17 @@ class AuditStaffPermissionsReadinessCommand extends Command
     {
         $users = User::query()
             ->with(['activeRoleAssignments.role', 'activeRoleAssignments.client', 'roles'])
-            ->where(function ($q): void {
-                $q->where('is_admin', true)
-                    ->orWhereHas('activeRoleAssignments')
-                    ->orWhere('email', 'like', '%@technopath.%');
-            })
             ->orderBy('id')
             ->get();
+
+        $inactiveCountsByUser = UserRoleAssignment::withTrashed()
+            ->where(function ($q): void {
+                $q->whereNotNull('deleted_at')
+                    ->orWhere('is_active', false);
+            })
+            ->selectRaw('user_id, COUNT(*) as cnt')
+            ->groupBy('user_id')
+            ->pluck('cnt', 'user_id');
 
         $explicitSuperAdmins = [];
         $rows = [];
@@ -54,12 +58,15 @@ class AuditStaffPermissionsReadinessCommand extends Command
                 'is_admin' => (bool) $user->is_admin,
                 'is_super_admin_after_hardening' => $user->isSuperAdmin(),
                 'is_internal_staff_after_hardening' => $user->isInternalStaff(),
+                'is_client_only_after_hardening' => $user->isClientOnly(),
                 'active_assignments' => $assignments,
+                'historical_inactive_or_deleted_assignments' => (int) ($inactiveCountsByUser[$user->id] ?? 0),
             ];
         }
 
         $report = [
             'mutated' => false,
+            'total_users' => count($rows),
             'explicit_super_admin_count' => count($explicitSuperAdmins),
             'explicit_super_admins' => $explicitSuperAdmins,
             'lockout_risk' => count($explicitSuperAdmins) === 0,

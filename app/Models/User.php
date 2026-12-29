@@ -427,6 +427,18 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
             return ['*'];
         }
 
+        if ($roleName === null) {
+            $hasGlobalClientPortfolioRead = $this->activeRoleAssignments()
+                ->whereNull('client_id')
+                ->whereNull('project_id')
+                ->whereHas('role.permissions', static fn ($q) => $q->where('name', 'clients.view_any'))
+                ->exists();
+
+            if ($hasGlobalClientPortfolioRead) {
+                return Client::query()->pluck('id')->map(static fn ($id): int => (int) $id)->all();
+            }
+        }
+
         $query = $this->activeRoleAssignments();
 
         if ($roleName) {
@@ -459,7 +471,7 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
             $query->whereHas('role', fn ($q) => $q->where('name', $roleName));
         }
 
-        $assignments = $query->get();
+        $assignments = $query->with('role.permissions')->get();
         $projectIds = [];
 
         foreach ($assignments as $assignment) {
@@ -469,6 +481,11 @@ class User extends Authenticatable implements FilamentUser, OAuthenticatable
                 // Client-level assignment grants access to all projects under that client
                 $ids = Project::where('client_id', $assignment->client_id)->pluck('id')->toArray();
                 $projectIds = array_merge($projectIds, $ids);
+            } elseif ($roleName === null
+                && $assignment->role
+                && $assignment->role->permissions->contains('name', 'projects.view_any')
+            ) {
+                return Project::query()->pluck('id')->map(static fn ($id): int => (int) $id)->all();
             }
         }
 
