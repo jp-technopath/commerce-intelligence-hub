@@ -73,4 +73,22 @@ class MeetingFollowUp extends Model
     {
         return $this->edited_followup_email_body ?? $this->generated_followup_email_body;
     }
+
+    /**
+     * Post-meeting follow-up is only visible to external users once its parent meeting is
+     * customer-authorized and a follow-up email has been explicitly sent.
+     */
+    public function isVisibleTo(User $user): bool
+    {
+        $meeting = $this->meeting;
+        if (! $meeting instanceof ClientMeeting || ! $meeting->isVisibleTo($user)) {
+            return false;
+        }
+
+        if ($user->isInternalStaff()) {
+            return true;
+        }
+
+        return $this->email_sent_at !== null && filled($this->effectiveBody());
+    }
 }

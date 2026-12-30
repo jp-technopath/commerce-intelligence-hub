@@ -1,11 +1,14 @@
 @php
+    use App\Services\MeetingAgent\MeetingAuthorizationService;
     use App\Services\MeetingAgent\MeetingContentPresenter;
 
     $user = auth()->user();
-    $isClientUser = $user?->isClientOnly() ?? false;
+    $isInternalStaff = $user?->isInternalStaff() ?? false;
+    $isClientUser = ! $isInternalStaff;
+    $authService = app(MeetingAuthorizationService::class);
 
     $meetLink = $meeting->metadata['meet_link'] ?? null;
-    $htmlLink = $meeting->metadata['html_link'] ?? null;
+    $htmlLink = $isInternalStaff ? ($meeting->metadata['html_link'] ?? null) : null;
     $isUpcoming = $meeting->meeting_start_at && $meeting->meeting_start_at >= now();
 
     // Pre-Meeting Prep from Sent Email
@@ -16,10 +19,12 @@
     $prepBody = MeetingContentPresenter::formatEmailBody($rawPrepBody);
     $prepSubject = $prep?->effectiveSubject() ?? 'Pre-Meeting Status Update';
     $prepTo = $prep?->email_to;
-    $prepCc = $prep?->email_cc;
+    $prepCc = $isInternalStaff ? $prep?->email_cc : null;
     $hasPrepContent = !empty($prepBody);
-    $canShowPrep = $isPrepSent || (!$isClientUser && $hasPrepContent);
-    $agenda = MeetingContentPresenter::parseAgenda($prep?->recommended_agenda);
+    $canShowPrep = $isInternalStaff ? ($isPrepSent || $hasPrepContent) : $authService->canViewCustomerSentPrep($user, $meeting);
+    $agenda = $isInternalStaff
+        ? MeetingContentPresenter::parseAgenda($prep?->recommended_agenda)
+        : ['count' => 0, 'items' => [], 'total_duration' => null];
 
     // Post-Meeting Follow-Up from Sent Email
     $followUp = $meeting->followUp;
@@ -29,18 +34,23 @@
     $followUpBody = MeetingContentPresenter::formatEmailBody($rawFollowUpBody);
     $followUpSubject = $followUp?->effectiveSubject() ?? 'Meeting Follow-Up & Next Steps';
     $followUpTo = $followUp?->email_to;
-    $followUpCc = $followUp?->email_cc;
-    $decisions = MeetingContentPresenter::parseDecisions($followUp?->decisions);
+    $followUpCc = $isInternalStaff ? $followUp?->email_cc : null;
+    $decisions = $isInternalStaff
+        ? MeetingContentPresenter::parseDecisions($followUp?->decisions)
+        : [];
     $hasFollowUpContent = !empty($followUpBody);
-    $canShowFollowUp = $isFollowUpSent || (!$isClientUser && $hasFollowUpContent);
+    $canShowFollowUp = $isInternalStaff ? ($isFollowUpSent || $hasFollowUpContent) : $authService->canViewCustomerSentFollowUp($user, $meeting);
 
-    // Action Items
-    $actionItemsCount = $meeting->actionItems->count();
+    // Action Items strictly filtered by MeetingAuthorizationService
+    $visibleActionItems = $authService->visibleActionItemsQuery($user, $meeting)
+        ->orderBy('created_at', 'desc')
+        ->get();
+    $actionItemsCount = $visibleActionItems->count();
 
     // Default tab logic
-    if (!$isUpcoming && ($isFollowUpSent || $canShowFollowUp)) {
+    if (!$isUpcoming && $canShowFollowUp) {
         $defaultTab = 'followup';
-    } elseif ($isPrepSent || $canShowPrep || $agenda['count'] > 0) {
+    } elseif ($canShowPrep || $agenda['count'] > 0) {
         $defaultTab = 'prep';
     } elseif ($actionItemsCount > 0) {
         $defaultTab = 'actions';
@@ -117,9 +127,11 @@
             <div class="text-sm font-semibold text-gray-900 dark:text-gray-100 mt-1">
                 👤 {{ $meeting->owner?->name ?? 'Technopath Team' }}
             </div>
-            <div class="text-xs text-gray-500 dark:text-gray-400 truncate mt-0.5">
-                {{ $meeting->metadata['organizer_email'] ?? $meeting->owner?->email ?? '' }}
-            </div>
+            @if($isInternalStaff)
+                <div class="text-xs text-gray-500 dark:text-gray-400 truncate mt-0.5">
+                    {{ $meeting->metadata['organizer_email'] ?? $meeting->owner?->email ?? '' }}
+                </div>
+            @endif
         </div>
 
         <div class="p-3.5 rounded-xl border border-gray-200 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-900/40">
@@ -401,7 +413,7 @@
                 </div>
 
                 <div class="space-y-2">
-                    @foreach($meeting->actionItems as $item)
+                    @foreach($visibleActionItems as $item)
                         @php
                             $isDone = in_array(strtolower($item->status?->value ?? ''), ['completed', 'resolved']);
                         @endphp
@@ -439,7 +451,7 @@
     </div>
 
     {{-- Admin Quick Link --}}
-    @if(auth()->user()?->isSuperAdmin() || !auth()->user()?->isClientOnly())
+    @if($isInternalStaff)
         <div class="pt-3 border-t border-gray-100 dark:border-gray-800 flex justify-end">
             <a href="/admin/client-meetings/{{ $meeting->id }}?tab=-summary-tab" target="_blank" class="text-xs text-primary-600 dark:text-primary-400 hover:underline inline-flex items-center gap-1 font-medium">
                 Open in Full Admin View &rarr;

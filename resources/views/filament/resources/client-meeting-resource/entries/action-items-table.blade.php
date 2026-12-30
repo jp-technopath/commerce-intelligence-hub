@@ -1,8 +1,13 @@
 @php
     $record = $getRecord();
-    $actionItems = $record->actionItems()->orderBy('created_at', 'desc')->get();
-    $isClientUser = auth()->user()?->isClientOnly() ?? false;
-    $canUpdate = auth()->user()?->can('update', $record) ?? false;
+    $user = auth()->user();
+    $isInternalStaff = $user?->isInternalStaff() ?? false;
+    $isClientUser = ! $isInternalStaff;
+    $canUpdate = $user?->can('update', $record) ?? false;
+    $actionItems = app(\App\Services\MeetingAgent\MeetingAuthorizationService::class)
+        ->visibleActionItemsQuery($user, $record)
+        ->orderBy('created_at', 'desc')
+        ->get();
 @endphp
 
 <div>
@@ -17,9 +22,11 @@
                         <th class="px-3 py-2 text-left font-medium text-gray-700 dark:text-gray-300">Owner</th>
                         <th class="px-3 py-2 text-left font-medium text-gray-700 dark:text-gray-300">Due Date</th>
                         <th class="px-3 py-2 text-left font-medium text-gray-700 dark:text-gray-300">Status</th>
-                        <th class="px-3 py-2 text-left font-medium text-gray-700 dark:text-gray-300">Source</th>
-                        <th class="px-3 py-2 text-left font-medium text-gray-700 dark:text-gray-300">Jira</th>
-                        <th class="px-3 py-2 text-center font-medium text-gray-700 dark:text-gray-300">Customer‑Facing</th>
+                        @if ($isInternalStaff)
+                            <th class="px-3 py-2 text-left font-medium text-gray-700 dark:text-gray-300">Source</th>
+                            <th class="px-3 py-2 text-left font-medium text-gray-700 dark:text-gray-300">Jira</th>
+                            <th class="px-3 py-2 text-center font-medium text-gray-700 dark:text-gray-300">Customer‑Facing</th>
+                        @endif
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-gray-200 dark:divide-gray-700">
@@ -45,58 +52,59 @@
                                     {{ $item->status->label() }}
                                 </span>
                             </td>
-                            <td class="px-3 py-2">
-                                <span @class([
-                                    'inline-flex items-center rounded-md px-2 py-1 text-xs font-medium ring-1 ring-inset',
-                                    'bg-blue-50 text-blue-700 ring-blue-600/20 dark:bg-blue-400/10 dark:text-blue-400 dark:ring-blue-400/30' => $item->source === \App\Enums\ActionItemSource::Ai,
-                                    'bg-gray-50 text-gray-700 ring-gray-600/20 dark:bg-gray-400/10 dark:text-gray-400 dark:ring-gray-400/30' => $item->source === \App\Enums\ActionItemSource::Manual,
-                                ])>
-                                    {{ $item->source->label() }}
-                                </span>
-                            </td>
-                            <td class="px-3 py-2 font-mono text-xs text-gray-600 dark:text-gray-400">
-                                @if ($item->jira_issue_key)
-                                    @php
-                                        $user = auth()->user();
-                                        $jiraAccount = $user?->jiraAccount();
-                                        $siteUrl = $jiraAccount ? ($jiraAccount->getCredential('site_url') ?: config('meeting_agent.jira.base_url')) : config('meeting_agent.jira.base_url');
-                                    @endphp
-                                    @if ($siteUrl)
-                                        <a href="{{ rtrim($siteUrl, '/') }}/browse/{{ $item->jira_issue_key }}" target="_blank" class="text-primary-600 underline hover:no-underline dark:text-primary-400 inline-flex items-center gap-x-0.5">
-                                            <x-heroicon-m-arrow-top-right-on-square class="h-3 w-3" />
+                            @if ($isInternalStaff)
+                                <td class="px-3 py-2">
+                                    <span @class([
+                                        'inline-flex items-center rounded-md px-2 py-1 text-xs font-medium ring-1 ring-inset',
+                                        'bg-blue-50 text-blue-700 ring-blue-600/20 dark:bg-blue-400/10 dark:text-blue-400 dark:ring-blue-400/30' => $item->source === \App\Enums\ActionItemSource::Ai,
+                                        'bg-gray-50 text-gray-700 ring-gray-600/20 dark:bg-gray-400/10 dark:text-gray-400 dark:ring-gray-400/30' => $item->source === \App\Enums\ActionItemSource::Manual,
+                                    ])>
+                                        {{ $item->source->label() }}
+                                    </span>
+                                </td>
+                                <td class="px-3 py-2 font-mono text-xs text-gray-600 dark:text-gray-400">
+                                    @if ($item->jira_issue_key)
+                                        @php
+                                            $jiraAccount = $user?->jiraAccount();
+                                            $siteUrl = $jiraAccount ? ($jiraAccount->getCredential('site_url') ?: config('meeting_agent.jira.base_url')) : config('meeting_agent.jira.base_url');
+                                        @endphp
+                                        @if ($siteUrl)
+                                            <a href="{{ rtrim($siteUrl, '/') }}/browse/{{ $item->jira_issue_key }}" target="_blank" class="text-primary-600 underline hover:no-underline dark:text-primary-400 inline-flex items-center gap-x-0.5">
+                                                <x-heroicon-m-arrow-top-right-on-square class="h-3 w-3" />
+                                                {{ $item->jira_issue_key }}
+                                            </a>
+                                        @else
                                             {{ $item->jira_issue_key }}
-                                        </a>
+                                        @endif
+                                    @elseif ($canUpdate)
+                                        <button type="button"
+                                                wire:click="createJiraTaskForActionItem({{ $item->id }})"
+                                                wire:loading.attr="disabled"
+                                                wire:target="createJiraTaskForActionItem({{ $item->id }})"
+                                                class="inline-flex items-center gap-x-1 rounded bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700 shadow-sm ring-1 ring-inset ring-blue-600/20 hover:bg-blue-100 disabled:opacity-50 dark:bg-blue-900/30 dark:text-blue-300 dark:ring-blue-400/20 dark:hover:bg-blue-900/50">
+                                            <svg class="h-3 w-3 animate-spin" wire:loading wire:target="createJiraTaskForActionItem({{ $item->id }})" style="display: none;" fill="none" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                                                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                            </svg>
+                                            <span wire:loading.remove wire:target="createJiraTaskForActionItem({{ $item->id }})">
+                                                Create Task
+                                            </span>
+                                            <span wire:loading wire:target="createJiraTaskForActionItem({{ $item->id }})">
+                                                Creating...
+                                            </span>
+                                        </button>
                                     @else
-                                        {{ $item->jira_issue_key }}
+                                        —
                                     @endif
-                                @elseif ($canUpdate)
-                                    <button type="button"
-                                            wire:click="createJiraTaskForActionItem({{ $item->id }})"
-                                            wire:loading.attr="disabled"
-                                            wire:target="createJiraTaskForActionItem({{ $item->id }})"
-                                            class="inline-flex items-center gap-x-1 rounded bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700 shadow-sm ring-1 ring-inset ring-blue-600/20 hover:bg-blue-100 disabled:opacity-50 dark:bg-blue-900/30 dark:text-blue-300 dark:ring-blue-400/20 dark:hover:bg-blue-900/50">
-                                        <svg class="h-3 w-3 animate-spin" wire:loading wire:target="createJiraTaskForActionItem({{ $item->id }})" style="display: none;" fill="none" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-                                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                                        </svg>
-                                        <span wire:loading.remove wire:target="createJiraTaskForActionItem({{ $item->id }})">
-                                            Create Task
-                                        </span>
-                                        <span wire:loading wire:target="createJiraTaskForActionItem({{ $item->id }})">
-                                            Creating...
-                                        </span>
-                                    </button>
-                                @else
-                                    —
-                                @endif
-                            </td>
-                            <td class="px-3 py-2 text-center">
-                                @if ($item->is_customer_facing)
-                                    <x-heroicon-m-check-circle class="inline h-5 w-5 text-green-500" />
-                                @else
-                                    <x-heroicon-m-minus-circle class="inline h-5 w-5 text-gray-300 dark:text-gray-600" />
-                                @endif
-                            </td>
+                                </td>
+                                <td class="px-3 py-2 text-center">
+                                    @if ($item->is_customer_facing)
+                                        <x-heroicon-m-check-circle class="inline h-5 w-5 text-green-500" />
+                                    @else
+                                        <x-heroicon-m-minus-circle class="inline h-5 w-5 text-gray-300 dark:text-gray-600" />
+                                    @endif
+                                </td>
+                            @endif
                         </tr>
                     @endforeach
                 </tbody>

@@ -3,7 +3,7 @@
     $followUp = $record->followUp;
     $rawNotes = old('raw_notes', $followUp?->raw_notes ?? '');
     $transcriptText = old('transcript_text', $followUp?->transcript_text ?? '');
-    $isClientUser = auth()->user()?->isClientOnly() ?? false;
+    $isClientUser = ! (auth()->user()?->isInternalStaff() ?? false);
     $canUpdate = auth()->user()?->can('update', $record) ?? false;
 @endphp
 

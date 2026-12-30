@@ -33,7 +33,7 @@
     $user = auth()->user();
     $gmailScope = config('meeting_agent.google.scopes.gmail_compose');
     $hasGmailScope = $user?->hasMeetingAgentScope($gmailScope) ?? false;
-    $isClientUser = $user?->isClientOnly() ?? false;
+    $isClientUser = ! ($user?->isInternalStaff() ?? false);
     $canUpdate = $user?->can('update', $record) ?? false;
 @endphp
 

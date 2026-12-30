@@ -32,6 +32,13 @@ class ClientMeetingPolicyTest extends TestCase
     public function test_owner_can_view_their_meeting(): void
     {
         $owner = User::factory()->create(['is_admin' => false]);
+        $analystRole = Role::where('name', Role::ROLE_ANALYST)->firstOrFail();
+        UserRoleAssignment::create([
+            'user_id'   => $owner->id,
+            'role_id'   => $analystRole->id,
+            'is_active' => true,
+        ]);
+
         $meeting = ClientMeeting::create([
             'title'             => 'Test Meeting',
             'meeting_start_at'  => now()->addDay(),
@@ -40,6 +47,21 @@ class ClientMeetingPolicyTest extends TestCase
         ]);
 
         $this->assertTrue($this->policy->view($owner, $meeting));
+    }
+
+    public function test_external_non_staff_owner_id_cannot_view_internal_meeting(): void
+    {
+        $externalUser = User::factory()->create(['is_admin' => false]);
+        $meeting = ClientMeeting::create([
+            'title'                     => 'Legacy External Owner Internal Meeting',
+            'meeting_start_at'          => now()->addDay(),
+            'internal_owner_id'         => $externalUser->id,
+            'visibility_classification' => 'internal',
+            'is_customer_visible'       => false,
+            'status'                    => MeetingStatus::Detected,
+        ]);
+
+        $this->assertFalse($this->policy->view($externalUser, $meeting));
     }
 
     public function test_admin_can_view_any_meeting(): void
@@ -83,7 +105,7 @@ class ClientMeetingPolicyTest extends TestCase
         $this->assertFalse($this->policy->view($user, $meeting));
     }
 
-    public function test_client_user_can_view_meeting_when_granted_view_permission(): void
+    public function test_client_user_can_view_meeting_only_when_granted_permission_and_explicitly_shared(): void
     {
         $client = Client::create(['name' => 'Acme Inc', 'industry' => 'Retail', 'platform_type' => 'Shopify', 'status' => 'active']);
         $user = User::factory()->create(['is_admin' => false]);
@@ -102,15 +124,29 @@ class ClientMeetingPolicyTest extends TestCase
 
         $owner = User::factory()->create(['is_admin' => false]);
 
-        $meeting = ClientMeeting::create([
-            'title'             => 'Client Meeting',
-            'client_id'         => $client->id,
-            'meeting_start_at'  => now()->addDay(),
-            'internal_owner_id' => $owner->id,
-            'status'            => MeetingStatus::Detected,
+        $unsharedMeeting = ClientMeeting::create([
+            'title'                     => 'Internal Client Meeting',
+            'client_id'                 => $client->id,
+            'meeting_start_at'          => now()->addDay(),
+            'internal_owner_id'         => $owner->id,
+            'visibility_classification' => 'internal',
+            'is_customer_visible'       => false,
+            'status'                    => MeetingStatus::Detected,
         ]);
 
-        $this->assertTrue($this->policy->view($user, $meeting));
+        $this->assertFalse($this->policy->view($user, $unsharedMeeting));
+
+        $sharedMeeting = ClientMeeting::create([
+            'title'                     => 'Shared Customer Meeting',
+            'client_id'                 => $client->id,
+            'meeting_start_at'          => now()->addDay(),
+            'internal_owner_id'         => $owner->id,
+            'visibility_classification' => 'customer_visible',
+            'is_customer_visible'       => true,
+            'status'                    => MeetingStatus::Detected,
+        ]);
+
+        $this->assertTrue($this->policy->view($user, $sharedMeeting));
     }
 
     public function test_client_user_cannot_view_meeting_of_different_client(): void

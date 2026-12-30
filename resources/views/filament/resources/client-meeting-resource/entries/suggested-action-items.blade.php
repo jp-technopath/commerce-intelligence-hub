@@ -1,7 +1,7 @@
 @php
     $record = $getRecord();
     $suggestions = $record->followUp?->suggested_action_items ?? [];
-    $isClientUser = auth()->user()?->isClientOnly() ?? false;
+    $isClientUser = ! (auth()->user()?->isInternalStaff() ?? false);
     $canUpdate = auth()->user()?->can('update', $record) ?? false;
 @endphp
 

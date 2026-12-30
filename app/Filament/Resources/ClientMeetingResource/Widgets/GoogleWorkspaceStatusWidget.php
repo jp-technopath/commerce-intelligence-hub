@@ -13,7 +13,7 @@ class GoogleWorkspaceStatusWidget extends Widget
 
     public static function canView(): bool
     {
-        return ! auth()->user()?->isClientOnly();
+        return auth()->user()?->isInternalStaff() ?? false;
     }
 
     /**

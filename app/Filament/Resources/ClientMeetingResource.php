@@ -38,17 +38,8 @@ class ClientMeetingResource extends Resource
 
     public static function canViewAny(): bool
     {
-        /** @var \App\Models\User|null $user */
-        $user = auth()->user();
-        if (! $user) {
-            return false;
-        }
-
-        if ($user->isSuperAdmin()) {
-            return true;
-        }
-
-        return $user->hasPermission('meetings.view_any') || $user->hasPermission('meetings.view');
+        return app(\App\Services\MeetingAgent\MeetingAuthorizationService::class)
+            ->canViewAny(auth()->user());
     }
 
     public static function canCreate(): bool
@@ -168,12 +159,14 @@ class ClientMeetingResource extends Resource
 
                 Tables\Columns\TextColumn::make('owner.name')
                     ->label('Owner')
+                    ->visible(fn (): bool => auth()->user()?->isInternalStaff() ?? false)
                     ->toggleable(isToggledHiddenByDefault: true),
 
                 Tables\Columns\TextColumn::make('source')
                     ->badge()
                     ->color(fn (MeetingSource $state) => $state->color())
                     ->formatStateUsing(fn (MeetingSource $state) => $state->label())
+                    ->visible(fn (): bool => auth()->user()?->isInternalStaff() ?? false)
                     ->toggleable(isToggledHiddenByDefault: true),
 
                 Tables\Columns\TextColumn::make('status')
@@ -184,22 +177,26 @@ class ClientMeetingResource extends Resource
                 Tables\Columns\IconColumn::make('has_prep')
                     ->label('Prep')
                     ->boolean()
+                    ->visible(fn (): bool => auth()->user()?->isInternalStaff() ?? false)
                     ->getStateUsing(fn ($record) => $record->prep !== null),
 
                 Tables\Columns\IconColumn::make('has_followup')
                     ->label('Follow-Up')
                     ->boolean()
+                    ->visible(fn (): bool => auth()->user()?->isInternalStaff() ?? false)
                     ->getStateUsing(fn ($record) => $record->followUp !== null),
 
                 Tables\Columns\IconColumn::make('has_gmail_draft')
                     ->label('Draft')
                     ->boolean()
+                    ->visible(fn (): bool => auth()->user()?->isInternalStaff() ?? false)
                     ->getStateUsing(fn ($record) => ($record->prep?->gmail_draft_id || $record->followUp?->gmail_draft_id) !== null)
                     ->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
                 Tables\Filters\SelectFilter::make('view_scope')
                     ->label('View Scope')
+                    ->visible(fn (): bool => auth()->user()?->isInternalStaff() ?? false)
                     ->options([
                         'my_meetings' => 'My Meetings (Creator / Owner)',
                         'all_team' => 'All Team Meetings',
@@ -210,7 +207,7 @@ class ClientMeetingResource extends Resource
                         /** @var \App\Models\User|null $user */
                         $user = Auth::user();
 
-                        if (! $user) {
+                        if (! $user || ! $user->isInternalStaff()) {
                             return;
                         }
 
@@ -245,9 +242,11 @@ class ClientMeetingResource extends Resource
 
                 Tables\Filters\SelectFilter::make('internal_owner_id')
                     ->relationship('owner', 'name')
+                    ->visible(fn (): bool => auth()->user()?->isInternalStaff() ?? false)
                     ->label('Owner'),
 
                 Tables\Filters\SelectFilter::make('source')
+                    ->visible(fn (): bool => auth()->user()?->isInternalStaff() ?? false)
                     ->options(collect(MeetingSource::cases())->mapWithKeys(
                         fn ($case) => [$case->value => $case->label()]
                     )),

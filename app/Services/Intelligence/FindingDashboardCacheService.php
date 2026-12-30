@@ -228,7 +228,7 @@ class FindingDashboardCacheService
         }
 
         $liveActor = $actor->getKey() ? User::query()->find($actor->getKey()) : $actor;
-        $isClientPortalOnly = $liveActor instanceof User && $liveActor->isClientOnly();
+        $isClientPortalOnly = ! ($liveActor instanceof User && $liveActor->isInternalStaff());
         $audienceTag = $isClientPortalOnly ? 'client' : 'internal';
 
         $inOpenAppTx = DB::transactionLevel() > (app()->runningUnitTests() ? $this->baselineTransactionLevel : 0);

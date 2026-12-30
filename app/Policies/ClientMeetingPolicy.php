@@ -9,17 +9,14 @@ class ClientMeetingPolicy
 {
     public function viewAny(User $user): bool
     {
-        if ($user->isSuperAdmin()) {
-            return true;
-        }
-
-        return $user->hasPermission('meetings.view_any')
-            || $user->hasPermission('meetings.view');
+        return app(\App\Services\MeetingAgent\MeetingAuthorizationService::class)
+            ->canViewAny($user);
     }
 
     public function view(User $user, ClientMeeting $meeting): bool
     {
-        return $meeting->isVisibleTo($user);
+        return app(\App\Services\MeetingAgent\MeetingAuthorizationService::class)
+            ->canView($user, $meeting);
     }
 
     public function create(User $user): bool

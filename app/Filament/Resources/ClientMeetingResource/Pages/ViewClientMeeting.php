@@ -52,6 +52,7 @@ class ViewClientMeeting extends ViewRecord
     public function mount(int | string $record): void
     {
         parent::mount($record);
+        abort_unless(auth()->user()?->can('view', $this->getRecord()), 403);
 
         if (auth()->user()?->can('update', $this->getRecord())) {
             $action = request()->query('action');
@@ -78,13 +79,13 @@ class ViewClientMeeting extends ViewRecord
         $this->getRecord()->refresh();
         $this->getRecord()->load(['prep', 'followUp']);
 
-        $isClientUser = auth()->user()?->isClientOnly() ?? false;
+        $isInternalStaff = auth()->user()?->isInternalStaff() ?? false;
 
         $tabs = [
             $this->summaryTab(),
         ];
 
-        if (! $isClientUser) {
+        if ($isInternalStaff) {
             $tabs[] = $this->meetingInfoTab();
             $tabs[] = $this->preMeetingPrepTab();
             $tabs[] = $this->meetingNotesTab();
@@ -95,14 +96,19 @@ class ViewClientMeeting extends ViewRecord
             ->schema([
                 ViewEntry::make('polling_indicator')
                     ->view('filament.resources.client-meeting-resource.entries.polling-indicator')
-                    ->columnSpanFull(),
+                    ->columnSpanFull()
+                    ->visible($isInternalStaff),
 
                 Tabs::make('MeetingTabs')
                     ->tabs($tabs)
                     ->columnSpanFull()
                     ->contained()
                     ->persistTabInQueryString()
-                    ->activeTab(function () {
+                    ->activeTab(function () use ($isInternalStaff) {
+                        if (! $isInternalStaff) {
+                            return 1;
+                        }
+
                         $tab = request()->query('tab');
                         if (in_array($tab, ['prep', 'pre-meeting-prep', 'pre_meeting_prep', 'pre-meeting-prep-tab', 'meeting-tabs-pre-meeting-prep-tab', '-pre-meeting-prep-tab'], true)) {
                             return 3;
@@ -130,6 +136,103 @@ class ViewClientMeeting extends ViewRecord
             ->schema(function () {
                 /** @var \App\Models\ClientMeeting $record */
                 $record = $this->getRecord();
+                $user = auth()->user();
+                $isInternalStaff = $user?->isInternalStaff() ?? false;
+                $authService = app(\App\Services\MeetingAgent\MeetingAuthorizationService::class);
+
+                if (! $isInternalStaff) {
+                    $canShowPrep = $authService->canViewCustomerSentPrep($user, $record);
+                    $canShowFollowUp = $authService->canViewCustomerSentFollowUp($user, $record);
+                    $hasVisibleActions = $authService->visibleActionItemsQuery($user, $record)->exists();
+
+                    return [
+                        Section::make('Meeting Overview')
+                            ->icon('heroicon-o-information-circle')
+                            ->schema([
+                                Grid::make(4)
+                                    ->schema([
+                                        TextEntry::make('client.name')
+                                            ->label('Client')
+                                            ->badge()
+                                            ->color('primary')
+                                            ->default('—'),
+
+                                        TextEntry::make('meeting_start_at')
+                                            ->label('Meeting Date')
+                                            ->dateTime('M j, Y g:i A'),
+
+                                        TextEntry::make('status')
+                                            ->badge()
+                                            ->color(fn ($state) => $state?->color() ?? 'gray')
+                                            ->formatStateUsing(fn ($state) => $state?->label() ?? '—'),
+
+                                        TextEntry::make('owner.name')
+                                            ->label('Host')
+                                            ->default('Technopath Team'),
+                                    ]),
+                            ]),
+
+                        Section::make('Pre-Meeting Status Update')
+                            ->icon('heroicon-o-clipboard-document-list')
+                            ->schema(
+                                $canShowPrep
+                                    ? [
+                                        TextEntry::make('customer_prep_subject')
+                                            ->label('Subject')
+                                            ->state(fn () => $record->prep?->effectiveSubject() ?? 'Pre-Meeting Status Update')
+                                            ->weight('bold')
+                                            ->columnSpanFull(),
+                                        TextEntry::make('customer_prep_body')
+                                            ->label('')
+                                            ->state(fn () => \App\Services\MeetingAgent\MeetingContentPresenter::formatEmailBody($record->prep?->effectiveBody()))
+                                            ->html()
+                                            ->columnSpanFull(),
+                                    ]
+                                    : [
+                                        TextEntry::make('customer_prep_pending')
+                                            ->label('')
+                                            ->state('No customer-approved pre-meeting status update has been sent yet.')
+                                            ->columnSpanFull(),
+                                    ]
+                            )
+                            ->collapsible(),
+
+                        Section::make('Post-Meeting Follow-Up')
+                            ->icon('heroicon-o-chat-bubble-left-right')
+                            ->schema(
+                                $canShowFollowUp
+                                    ? [
+                                        TextEntry::make('customer_followup_subject')
+                                            ->label('Subject')
+                                            ->state(fn () => $record->followUp?->effectiveSubject() ?? 'Meeting Follow-Up & Next Steps')
+                                            ->weight('bold')
+                                            ->columnSpanFull(),
+                                        TextEntry::make('customer_followup_body')
+                                            ->label('')
+                                            ->state(fn () => \App\Services\MeetingAgent\MeetingContentPresenter::formatEmailBody($record->followUp?->effectiveBody()))
+                                            ->html()
+                                            ->columnSpanFull(),
+                                    ]
+                                    : [
+                                        TextEntry::make('customer_followup_pending')
+                                            ->label('')
+                                            ->state('No customer-approved post-meeting follow-up has been sent yet.')
+                                            ->columnSpanFull(),
+                                    ]
+                            )
+                            ->collapsible(),
+
+                        Section::make('Action Items')
+                            ->icon('heroicon-o-clipboard-document-check')
+                            ->schema([
+                                ViewEntry::make('summary_action_items_table')
+                                    ->view('filament.resources.client-meeting-resource.entries.action-items-table')
+                                    ->columnSpanFull(),
+                            ])
+                            ->collapsible()
+                            ->visible($hasVisibleActions),
+                    ];
+                }
 
                 return [
                     // Top Overview Banner

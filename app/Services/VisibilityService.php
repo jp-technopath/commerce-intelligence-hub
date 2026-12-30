@@ -2,8 +2,13 @@
 
 namespace App\Services;
 
+use App\Models\ClientMeeting;
+use App\Models\MeetingActionItem;
+use App\Models\MeetingFollowUp;
+use App\Models\MeetingPrep;
 use App\Models\Role;
 use App\Models\User;
+use App\Services\MeetingAgent\MeetingAuthorizationService;
 use Illuminate\Database\Eloquent\Model;
 
 class VisibilityService
@@ -18,6 +23,17 @@ class VisibilityService
      */
     public static function canViewRecord(User $user, Model $record): bool
     {
+        if ($record instanceof ClientMeeting) {
+            return app(MeetingAuthorizationService::class)->canView($user, $record);
+        }
+
+        if ($record instanceof MeetingActionItem
+            || $record instanceof MeetingPrep
+            || $record instanceof MeetingFollowUp
+        ) {
+            return $record->isVisibleTo($user);
+        }
+
         if ($user->isSuperAdmin()) {
             return true;
         }

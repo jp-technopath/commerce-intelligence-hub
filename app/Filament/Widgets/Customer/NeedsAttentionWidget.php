@@ -29,7 +29,12 @@ class NeedsAttentionWidget extends BaseWidget
     public static function canView(): bool
     {
         $user = Auth::user();
-        $clientId = $user?->client_id ?? session('current_client_id') ?? 1;
+        $clientId = app(\App\Services\MeetingAgent\MeetingAuthorizationService::class)
+            ->resolveAuthorizedPortalClientId($user);
+
+        if ($clientId === null) {
+            return false;
+        }
 
         self::syncCustomerActionItems($clientId);
 
@@ -39,7 +44,15 @@ class NeedsAttentionWidget extends BaseWidget
     public function table(Table $table): Table
     {
         $user = Auth::user();
-        $clientId = $user?->client_id ?? session('current_client_id') ?? 1;
+        $clientId = app(\App\Services\MeetingAgent\MeetingAuthorizationService::class)
+            ->resolveAuthorizedPortalClientId($user);
+
+        if ($clientId === null) {
+            return $table
+                ->paginated(false)
+                ->query(CustomerAttentionItem::query()->whereRaw('1 = 0'))
+                ->columns([]);
+        }
 
         self::syncCustomerActionItems($clientId);
 
@@ -141,19 +154,28 @@ class NeedsAttentionWidget extends BaseWidget
                             ->required()
                             ->rows(3),
                     ])
-                    ->action(function (CustomerAttentionItem $record, array $data) {
+                    ->action(function (CustomerAttentionItem $record, array $data) use ($clientId) {
+                        $actor = Auth::user();
+                        abort_unless($actor !== null && (int) $record->client_id === (int) $clientId, 403);
+
+                        if ($record->source_type === 'meeting_action_item' && $record->source_id) {
+                            $meetingActionItem = \App\Models\MeetingActionItem::with('meeting')
+                                ->where('id', $record->source_id)
+                                ->first();
+                            abort_unless(
+                                $meetingActionItem !== null && $meetingActionItem->isVisibleTo($actor),
+                                403
+                            );
+
+                            $meetingActionItem->update(['status' => 'completed']);
+                        }
+
                         $note = trim($data['completion_notes'] ?? '');
                         $record->update([
                             'is_resolved' => true,
                             'resolved_at' => now(),
                             'description' => $record->description . "\n\nCompletion Note: " . $note,
                         ]);
-
-                        if ($record->source_type === 'meeting_action_item' && $record->source_id) {
-                            \App\Models\MeetingActionItem::where('id', $record->source_id)
-                                ->whereHas('meeting', fn ($q) => $q->where('client_id', $record->client_id))
-                                ->update(['status' => 'completed']);
-                        }
 
                         Notification::make()->title('Action Item Marked Complete Successfully')->success()->send();
                         $this->dispatch('client-changed');
@@ -351,43 +373,79 @@ class NeedsAttentionWidget extends BaseWidget
 
     public static function syncCustomerActionItems(int $clientId): void
     {
-        // 1. Clean up non-customer-facing or completed/resolved attention items if any exist
-        $cleanedUpIds = \App\Models\MeetingActionItem::whereHas('meeting', fn ($q) => $q->where('client_id', $clientId))
-            ->where(function ($q) {
-                $q->where('is_customer_facing', false)
-                  ->orWhereIn('status', ['completed', 'cancelled', 'resolved']);
-            })
-            ->pluck('id')
-            ->map(fn ($id) => (string) $id);
+        // 1. Reversibly quarantine or resolve existing meeting_action_item attention items without deleting rows.
+        $existingMeetingAttention = CustomerAttentionItem::where('client_id', $clientId)
+            ->where('source_type', 'meeting_action_item')
+            ->where('is_resolved', false)
+            ->get();
 
-        if ($cleanedUpIds->isNotEmpty()) {
-            CustomerAttentionItem::where('client_id', $clientId)
-                ->where('source_type', 'meeting_action_item')
-                ->whereIn('source_id', $cleanedUpIds)
-                ->delete();
+        if ($existingMeetingAttention->isNotEmpty()) {
+            $sourceIds = $existingMeetingAttention->pluck('source_id')->filter()->map(fn ($id) => (int) $id)->all();
+            $actionItemsById = \App\Models\MeetingActionItem::with('meeting')
+                ->whereIn('id', $sourceIds)
+                ->get()
+                ->keyBy('id');
+
+            foreach ($existingMeetingAttention as $att) {
+                $item = $att->source_id !== null ? $actionItemsById->get((int) $att->source_id) : null;
+                $meeting = $item?->meeting;
+                $isAuthorizedMeeting = $meeting instanceof \App\Models\ClientMeeting
+                    && (int) $meeting->client_id === $clientId
+                    && $meeting->isCustomerShared();
+
+                if (! $item || ! $item->is_customer_facing || ! $isAuthorizedMeeting) {
+                    $att->update([
+                        'category'    => CustomerAttentionItem::QUARANTINED_MEETING_CATEGORY,
+                        'is_resolved' => true,
+                        'resolved_at' => $att->resolved_at ?? now(),
+                    ]);
+                    continue;
+                }
+
+                $statusValue = $item->status instanceof \BackedEnum ? (string) $item->status->value : (string) $item->status;
+                if (in_array(strtolower($statusValue), ['completed', 'cancelled', 'resolved'], true)) {
+                    $att->update([
+                        'is_resolved' => true,
+                        'resolved_at' => $att->resolved_at ?? now(),
+                    ]);
+                }
+            }
         }
 
-        // 2. Only sync items where is_customer_facing is true
-        $actionItems = \App\Models\MeetingActionItem::whereHas('meeting', fn ($q) => $q->where('client_id', $clientId))
+        // 2. Only sync items where is_customer_facing is true AND parent meeting is explicitly customer-shared
+        $actionItems = \App\Models\MeetingActionItem::with('meeting')
+            ->whereHas('meeting', fn ($q) => $q->where('client_id', $clientId)->customerShared())
             ->where('is_customer_facing', true)
             ->whereNotIn('status', ['completed', 'cancelled', 'resolved'])
             ->get();
 
         foreach ($actionItems as $item) {
-            CustomerAttentionItem::firstOrCreate(
-                [
-                    'client_id'   => $clientId,
-                    'source_type' => 'meeting_action_item',
-                    'source_id'   => (string) $item->id,
-                ],
-                [
-                    'category'    => 'customer_action_item',
-                    'title'       => $item->title,
-                    'description' => "Assigned to {$item->owner_name} from " . ($item->meeting?->title ?? 'Client Meeting') . ($item->due_date ? " (Due: {$item->due_date->format('M d, Y')})" : ''),
-                    'severity'    => 'high',
-                    'is_resolved' => false,
-                ]
-            );
+            $existing = CustomerAttentionItem::where('client_id', $clientId)
+                ->where('source_type', 'meeting_action_item')
+                ->where('source_id', (string) $item->id)
+                ->first();
+
+            if ($existing) {
+                if ($existing->category === CustomerAttentionItem::QUARANTINED_MEETING_CATEGORY) {
+                    $existing->update([
+                        'category'    => 'customer_action_item',
+                        'is_resolved' => false,
+                        'resolved_at' => null,
+                    ]);
+                }
+                continue;
+            }
+
+            CustomerAttentionItem::create([
+                'client_id'   => $clientId,
+                'source_type' => 'meeting_action_item',
+                'source_id'   => (string) $item->id,
+                'category'    => 'customer_action_item',
+                'title'       => $item->title,
+                'description' => "Assigned to {$item->owner_name} from " . ($item->meeting?->title ?? 'Client Meeting') . ($item->due_date ? " (Due: {$item->due_date->format('M d, Y')})" : ''),
+                'severity'    => 'high',
+                'is_resolved' => false,
+            ]);
         }
 
         // 2b. Check estimate approval needed ONLY for work items with approval-needed or approval_needed label

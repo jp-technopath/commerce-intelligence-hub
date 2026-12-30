@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Enums\ActionItemSource;
 use App\Enums\ActionItemStatus;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -53,5 +54,34 @@ class MeetingActionItem extends Model
     public function pmWorkItem(): BelongsTo
     {
         return $this->belongsTo(PmWorkItem::class, 'jira_issue_key', 'external_item_key');
+    }
+
+    /**
+     * Child action items are never visible externally unless their parent meeting is authorized
+     * and the item itself is explicitly marked customer-facing.
+     */
+    public function isVisibleTo(User $user): bool
+    {
+        $meeting = $this->meeting;
+        if (! $meeting instanceof ClientMeeting || ! $meeting->isVisibleTo($user)) {
+            return false;
+        }
+
+        if ($user->isInternalStaff()) {
+            return true;
+        }
+
+        return (bool) $this->is_customer_facing;
+    }
+
+    public function scopeVisibleTo(Builder $query, User $user): Builder
+    {
+        $query->whereHas('meeting', fn (Builder $mq) => $mq->visibleTo($user));
+
+        if (! $user->isInternalStaff()) {
+            $query->where('is_customer_facing', true);
+        }
+
+        return $query;
     }
 }

@@ -351,6 +351,8 @@ class GoogleOAuthController extends Controller
      */
     public function redirectWorkspace(Request $request)
     {
+        abort_unless(Auth::user()?->isInternalStaff() ?? false, 403);
+
         $nonce = Str::random(40);
         $request->session()->put('google_workspace_nonce', $nonce);
 
@@ -372,6 +374,8 @@ class GoogleOAuthController extends Controller
      */
     private function handleWorkspaceCallback(Request $request, array $state): \Illuminate\Http\RedirectResponse
     {
+        abort_unless(Auth::user()?->isInternalStaff() ?? false, 403);
+
         // Verify nonce against session
         $sessionNonce = $request->session()->pull('google_workspace_nonce');
         if (! $sessionNonce || ($state['nonce'] ?? null) !== $sessionNonce) {
@@ -452,6 +456,8 @@ class GoogleOAuthController extends Controller
      */
     public function revokeWorkspace(Request $request)
     {
+        abort_unless(Auth::user()?->isInternalStaff() ?? false, 403);
+
         $account = ConnectedAccount::where('user_id', Auth::id())
             ->where('provider', 'google_workspace')
             ->first();

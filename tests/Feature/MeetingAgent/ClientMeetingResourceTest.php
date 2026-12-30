@@ -25,13 +25,13 @@ class ClientMeetingResourceTest extends TestCase
     public function test_non_admin_user_can_only_retrieve_owned_meetings(): void
     {
         $client = Client::create(['name' => 'Acme', 'industry' => 'Retail', 'platform_type' => 'Shopify', 'status' => 'active']);
-        $user = User::factory()->create(['is_admin' => false]);
+        $user = User::factory()->create(['email' => 'analyst@technopath.co', 'is_admin' => false]);
         $otherUser = User::factory()->create(['is_admin' => false]);
-        $clientRole = Role::where('name', Role::ROLE_CLIENT_USER)->first();
+        $analystRole = Role::where('name', Role::ROLE_ANALYST)->firstOrFail();
 
         UserRoleAssignment::create([
             'user_id' => $user->id,
-            'role_id' => $clientRole->id,
+            'role_id' => $analystRole->id,
             'client_id' => $client->id,
             'is_active' => true,
         ]);
@@ -64,6 +64,27 @@ class ClientMeetingResourceTest extends TestCase
         $this->assertTrue($results->contains($ownedMeeting));
         $this->assertFalse($results->contains($otherMeeting));
         $this->assertFalse($results->contains($unassignedMeeting));
+
+        // External client_user must NEVER retrieve internal meetings even if internal_owner_id matches
+        $externalClientUser = User::factory()->create(['email' => 'ext@customer.com', 'is_admin' => false]);
+        $clientRole = Role::where('name', Role::ROLE_CLIENT_USER)->firstOrFail();
+        UserRoleAssignment::create([
+            'user_id' => $externalClientUser->id,
+            'role_id' => $clientRole->id,
+            'client_id' => $client->id,
+            'is_active' => true,
+        ]);
+        ClientMeeting::create([
+            'title'             => 'Legacy Owned Unshared Meeting',
+            'client_id'         => $client->id,
+            'meeting_start_at'  => now()->addDay(),
+            'internal_owner_id' => $externalClientUser->id,
+            'visibility_classification' => 'internal',
+            'is_customer_visible'       => false,
+        ]);
+
+        $this->actingAs($externalClientUser);
+        $this->assertCount(0, ClientMeetingResource::getEloquentQuery()->get());
     }
 
     public function test_admin_user_can_retrieve_all_meetings(): void

@@ -19,7 +19,29 @@ class CustomerKpiWidget extends BaseWidget
     protected function getStats(): array
     {
         $user = Auth::user();
-        $clientId = $user?->client_id ?? session('current_client_id') ?? 1;
+        $clientId = app(\App\Services\MeetingAgent\MeetingAuthorizationService::class)
+            ->resolveAuthorizedPortalClientId($user);
+
+        if ($clientId === null) {
+            return [
+                Stat::make('Needs Your Attention', 0)
+                    ->description('All caught up!')
+                    ->descriptionIcon('heroicon-m-check-circle')
+                    ->color('success'),
+                Stat::make('Hours Used This Month', '0 hrs')
+                    ->description('Monthly account usage')
+                    ->descriptionIcon('heroicon-m-clock')
+                    ->color('primary'),
+                Stat::make('Work in Pipeline', '0 Tasks')
+                    ->description('All active tasks in delivery pipeline')
+                    ->descriptionIcon('heroicon-m-rectangle-stack')
+                    ->color('success'),
+                Stat::make('Work in Progress', '0 Tasks')
+                    ->description('Tasks with Jira status In Progress')
+                    ->descriptionIcon('heroicon-m-arrow-path')
+                    ->color('info'),
+            ];
+        }
 
         // 1. Needs Your Attention Count
         $attentionCount = CustomerAttentionItem::where('client_id', $clientId)

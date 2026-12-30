@@ -4,7 +4,10 @@ namespace Tests\Feature\MeetingAgent;
 
 use App\Enums\ConnectedAccountStatus;
 use App\Models\ConnectedAccount;
+use App\Models\Role;
 use App\Models\User;
+use App\Models\UserRoleAssignment;
+use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Tests\TestCase;
@@ -13,11 +16,28 @@ class GoogleWorkspaceOAuthTest extends TestCase
 {
     use RefreshDatabase;
 
+    private function createInternalStaffUser(): User
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+
+        $user = User::factory()->create(['email' => Str::random(8) . '@technopath.co', 'is_admin' => false]);
+        $analystRole = Role::where('name', Role::ROLE_ANALYST)->firstOrFail();
+
+        UserRoleAssignment::create([
+            'user_id'   => $user->id,
+            'role_id'   => $analystRole->id,
+            'client_id' => null,
+            'is_active' => true,
+        ]);
+
+        return $user;
+    }
+
     // ── Workspace connect redirect ─────────────────────────────────────
 
     public function test_workspace_connect_redirects_to_google_with_correct_scopes(): void
     {
-        $user = User::factory()->create();
+        $user = $this->createInternalStaffUser();
 
         $response = $this->actingAs($user)->get(route('google.workspace.connect'));
 
@@ -41,7 +61,7 @@ class GoogleWorkspaceOAuthTest extends TestCase
 
     public function test_workspace_connect_stores_nonce_in_session(): void
     {
-        $user = User::factory()->create();
+        $user = $this->createInternalStaffUser();
 
         $this->actingAs($user)->get(route('google.workspace.connect'));
 
@@ -53,7 +73,7 @@ class GoogleWorkspaceOAuthTest extends TestCase
 
     public function test_workspace_connect_includes_user_id_in_state(): void
     {
-        $user = User::factory()->create();
+        $user = $this->createInternalStaffUser();
 
         $response = $this->actingAs($user)->get(route('google.workspace.connect'));
 
@@ -72,7 +92,7 @@ class GoogleWorkspaceOAuthTest extends TestCase
 
     public function test_workspace_callback_rejects_nonce_mismatch(): void
     {
-        $user = User::factory()->create();
+        $user = $this->createInternalStaffUser();
 
         // Set a session nonce
         $this->withSession(['google_workspace_nonce' => 'correct-nonce']);
@@ -94,8 +114,8 @@ class GoogleWorkspaceOAuthTest extends TestCase
 
     public function test_workspace_callback_rejects_user_id_mismatch(): void
     {
-        $user = User::factory()->create();
-        $otherUser = User::factory()->create();
+        $user = $this->createInternalStaffUser();
+        $otherUser = $this->createInternalStaffUser();
         $nonce = Str::random(40);
 
         $this->withSession(['google_workspace_nonce' => $nonce]);
@@ -119,7 +139,7 @@ class GoogleWorkspaceOAuthTest extends TestCase
 
     public function test_workspace_revoke_updates_connected_account_status_to_revoked(): void
     {
-        $user = User::factory()->create();
+        $user = $this->createInternalStaffUser();
 
         $account = ConnectedAccount::create([
             'user_id'          => $user->id,
@@ -148,7 +168,7 @@ class GoogleWorkspaceOAuthTest extends TestCase
 
     public function test_workspace_revoke_returns_error_when_no_account(): void
     {
-        $user = User::factory()->create();
+        $user = $this->createInternalStaffUser();
 
         $response = $this->actingAs($user)->get(route('google.workspace.revoke'));
 
